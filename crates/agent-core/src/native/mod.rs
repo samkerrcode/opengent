@@ -7,7 +7,8 @@
 //! granted folder. `paths` is the single resolver every tool goes through.
 //!
 //! Permissions use the regular scopes (`mcp::permissions`) under the reserved server id
-//! `NATIVE_SERVER_ID`; the global default comes from Settings → Native tools.
+//! `NATIVE_SERVER_ID`; the global policies (a default plus per-tool entries, where Disable
+//! is a ceiling) come from Settings → Native tools.
 
 mod files;
 mod folders;
@@ -118,7 +119,7 @@ pub struct NativeToolsStatus {
     pub enabled: bool,
     pub server_id: String,
     pub name: String,
-    /// Each tool with the Settings default policy.
+    /// Each tool with its policy from Settings (`Block` = disabled for every chat and agent).
     pub tools: Vec<ToolInfo>,
     /// Where chat workspaces live (shown in Settings).
     pub workspaces_dir: String,
@@ -165,7 +166,7 @@ impl NativeTools {
                     exposed: t.name.into(),
                     title: Some(t.title.into()),
                     description: Some(t.description.into()),
-                    policy: settings.default_policy,
+                    policy: settings.policy(t.name),
                     access: t.access,
                     changed: false,
                 })

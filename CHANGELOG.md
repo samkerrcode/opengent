@@ -21,8 +21,9 @@ under *Unreleased*.
   Each chat gets a private workspace with copies of its attachments in `inputs/`, and you can
   grant folders (read-only or read-write) from the ⚒ Tools menu or, for agents, the agent
   editor. Paths are relative and can't leave the workspace or a granted folder. Turn them on
-  in the new *Settings → Native tools* section, which also sets their default permission;
-  agents use them only when you add them — see the
+  in the new *Settings → Native tools* section, which also sets the default permission and
+  each tool's permission for every chat and agent (a tool disabled there stays off
+  everywhere); agents use them only when you add them — see the
   [feature guide](docs/features.md#native-tools--workspace).
 
 - **Platform**: An `opengent` command line for headless use: list models and MCP connections,

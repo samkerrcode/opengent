@@ -11,6 +11,11 @@ export type NativeToolsSettings = {
  */
 enabled: boolean, 
 /**
- * Policy of each built-in tool a chat or agent hasn't set itself (Allow or Ask).
+ * Policy of each built-in tool without its own entry in `tool_policies` (Allow or Ask).
  */
-default_policy: ToolPolicy, };
+default_policy: ToolPolicy, 
+/**
+ * Per-tool policies, the defaults for every chat and agent. `Block` is a ceiling: no
+ * chat or agent can turn that tool on. Names this build doesn't know are kept, unused.
+ */
+tool_policies: Record<string, ToolPolicy>, };

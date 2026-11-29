@@ -10,7 +10,7 @@ export type NativeToolsStatus = {
  */
 enabled: boolean, server_id: string, name: string, 
 /**
- * Each tool with the Settings default policy.
+ * Each tool with its policy from Settings (`Block` = disabled for every chat and agent).
  */
 tools: Array<ToolInfo>, 
 /**

@@ -1,6 +1,6 @@
 // Built-in native tools as the UI sees them. Rust (`agent-core/src/native`) owns them and
 // enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
-import type { NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo } from "$lib/ipc/commands";
+import type { NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
 
 /** Reserved server id of the built-in tools in chat overrides and agent access. */
 export const NATIVE_SERVER_ID = "builtin:native";
@@ -14,6 +14,18 @@ export function nativeSource(status: NativeToolsStatus): ToolSource {
 
 export function nativeView(views: ScopedServerView[] | undefined): ScopedServerView | undefined {
   return views?.find((v) => v.server_id === NATIVE_SERVER_ID);
+}
+
+/** Settings → Native tools per-tool policies with one tool set, or reset to the default (`null`). */
+export function withToolPolicy(
+  policies: Partial<Record<string, ToolPolicy>>,
+  name: string,
+  policy: ToolPolicy | null,
+): Record<string, ToolPolicy> {
+  const next = { ...policies } as Record<string, ToolPolicy>;
+  if (policy === null) delete next[name];
+  else next[name] = policy;
+  return next;
 }
 
 /** Built-in tools a scope's runs are offered: none when off in Settings or in the scope. */

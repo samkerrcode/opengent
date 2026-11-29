@@ -11,6 +11,7 @@
 //! fields: a partial update only accepts keys that appear in the serialized settings.
 //! Secrets never go here; use `SecretRef` + `SecretStore`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,6 +22,7 @@ use ts_rs::TS;
 
 use crate::config::{write_private, DataRoot};
 use crate::domain::ToolPolicy;
+use crate::mcp::permissions::{clean_tool_name, MAX_SCOPE_TOOLS};
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -44,8 +46,12 @@ pub struct Settings {
 pub struct NativeToolsSettings {
     /// Off until the user turns them on: tool calls send file contents to the provider.
     pub enabled: bool,
-    /// Policy of each built-in tool a chat or agent hasn't set itself (Allow or Ask).
+    /// Policy of each built-in tool without its own entry in `tool_policies` (Allow or Ask).
     pub default_policy: ToolPolicy,
+    /// Per-tool policies, the defaults for every chat and agent. `Block` is a ceiling: no
+    /// chat or agent can turn that tool on. Names this build doesn't know are kept, unused.
+    #[ts(type = "Record<string, ToolPolicy>")]
+    pub tool_policies: BTreeMap<String, ToolPolicy>,
 }
 
 impl Default for NativeToolsSettings {
@@ -53,7 +59,18 @@ impl Default for NativeToolsSettings {
         Self {
             enabled: false,
             default_policy: ToolPolicy::AlwaysAllow,
+            tool_policies: BTreeMap::new(),
         }
+    }
+}
+
+impl NativeToolsSettings {
+    /// The global policy of one built-in tool, before any chat or agent applies its own.
+    pub fn policy(&self, tool: &str) -> ToolPolicy {
+        self.tool_policies
+            .get(tool)
+            .copied()
+            .unwrap_or(self.default_policy)
     }
 }
 
@@ -115,6 +132,14 @@ impl Validate for NativeToolsSettings {
             return Err(Error::InvalidInput(
                 "the native tools default must be Allow or Ask".into(),
             ));
+        }
+        if self.tool_policies.len() > MAX_SCOPE_TOOLS {
+            return Err(Error::InvalidInput("too many native tool policies".into()));
+        }
+        for name in self.tool_policies.keys() {
+            if clean_tool_name(name)? != *name {
+                return Err(Error::InvalidInput(format!("invalid tool name `{name}`")));
+            }
         }
         Ok(())
     }
@@ -404,7 +429,8 @@ mod tests {
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
         expected["appearance"] = json!({ "theme": "system" });
-        expected["native_tools"] = json!({ "enabled": false, "default_policy": "always_allow" });
+        expected["native_tools"] =
+            json!({ "enabled": false, "default_policy": "always_allow", "tool_policies": {} });
         assert_eq!(on_disk, expected);
         assert_eq!(SettingsStore::load(&root).unwrap().get(), store.get());
         assert!(store.update(&json!({ "general": { "nope": 1 } })).is_err());
@@ -562,6 +588,34 @@ mod tests {
             ),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn native_tool_policies_override_the_default_and_may_disable() {
+        let base = Settings::default();
+        let next = apply_patch(
+            &base,
+            &json!({ "native_tools": { "default_policy": "ask", "tool_policies": {
+                "read_file": "always_allow", "write_file": "block", "future_tool": "ask"
+            } } }),
+        )
+        .unwrap()
+        .native_tools;
+        assert_eq!(next.policy("read_file"), ToolPolicy::AlwaysAllow);
+        assert_eq!(next.policy("write_file"), ToolPolicy::Block);
+        assert_eq!(next.policy("edit_file"), ToolPolicy::Ask, "falls back");
+        assert!(next.tool_policies.contains_key("future_tool"), "kept");
+        for bad in [
+            json!({ " read_file": "ask" }),
+            json!({ "": "ask" }),
+            json!({ "read_file": "sometimes" }),
+            json!(["read_file"]),
+        ] {
+            assert!(
+                apply_patch(&base, &json!({ "native_tools": { "tool_policies": bad } })).is_err(),
+                "accepted {bad}"
+            );
+        }
     }
 
     #[test]

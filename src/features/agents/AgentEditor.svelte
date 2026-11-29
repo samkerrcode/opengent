@@ -218,7 +218,7 @@
         <h2>Tools</h2>
         <button type="button" class="btn-ghost btn-sm" onclick={onopenconnections}>Manage connections…</button>
       </div>
-      {#snippet toolEditor(s: ToolSource, cur: ServerSel, resetTitle: string, resetLabel: string)}
+      {#snippet toolEditor(s: ToolSource, cur: ServerSel, resetTitle: string, resetLabel: string, ceilingIn: string)}
         <div class="tools">
           {#each s.tools as t (t.name)}
             {@const on = toolOn(cur.access, t.name)}
@@ -226,7 +226,7 @@
               {#if t.policy === "block"}
                 <span class="tname">{t.title ?? t.name}</span>
                 <ToolAccessBadge access={t.access} />
-                <span class="tag" title="Disabled in Connections — it stays disabled for every chat and agent">disabled in Connections</span>
+                <span class="tag" title="Disabled in {ceilingIn} — it stays disabled for every chat and agent">disabled in {ceilingIn}</span>
               {:else}
                 <Switch small checked={on} label="Use {t.name}" onchange={(v) => editTool(s, t, v ? "on" : "block")} />
                 <span class="tname">{t.title ?? t.name}</span>
@@ -248,7 +248,7 @@
       <p class="hint">
         Choose the tools this agent may use, and whether each runs without asking. Permissions here apply only to this
         agent. Adding tools copies their defaults — read-only tools keep <em>Allow</em>, everything else starts at
-        <em>Ask</em> because agents can run unattended. Tools disabled in Connections stay disabled.
+        <em>Ask</em> because agents can run unattended. Tools disabled in Connections or Settings stay disabled.
       </p>
       <ul class="servers">
         {#if native && nativeStore.status}
@@ -274,7 +274,7 @@
                 </p>
               {/if}
               {#if openTools === native.id}
-                {@render toolEditor(native, cur, "Copy the default permissions from Settings again", "Reset to defaults")}
+                {@render toolEditor(native, cur, "Copy the default permissions from Settings again", "Reset to defaults", "Settings")}
               {:else}
                 <button type="button" class="btn-ghost btn-sm expand" onclick={() => (openTools = native.id)}>Edit tools &amp; permissions…</button>
               {/if}
@@ -326,7 +326,7 @@
                   </p>
                 {/if}
                 {#if openTools === s.id}
-                  {@render toolEditor(s, cur, "Copy the current permissions from Connections again", "Reset to connection defaults")}
+                  {@render toolEditor(s, cur, "Copy the current permissions from Connections again", "Reset to connection defaults", "Connections")}
                 {:else}
                   <button type="button" class="btn-ghost btn-sm expand" onclick={() => (openTools = s.id)}>Edit tools &amp; permissions…</button>
                 {/if}

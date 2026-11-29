@@ -111,7 +111,7 @@ impl BuiltinHost {
         let mut entries = Vec::new();
         let mut disabled = Vec::new();
         for t in &TOOLS {
-            let Some(r) = policies.resolve(NATIVE_SERVER_ID, t.name, settings.default_policy)
+            let Some(r) = policies.resolve(NATIVE_SERVER_ID, t.name, settings.policy(t.name))
             else {
                 continue;
             };
@@ -158,7 +158,7 @@ impl ToolHost for BuiltinHost {
         }
         self.mcp
             .scope_policies(&self.scope)
-            .resolve(NATIVE_SERVER_ID, tool, settings.default_policy)
+            .resolve(NATIVE_SERVER_ID, tool, settings.policy(tool))
             .map_or(ToolPolicy::Block, |r| r.policy)
     }
 
@@ -196,7 +196,7 @@ impl ToolHost for BuiltinHost {
 }
 
 /// The built-in tools as seen from `scope` (Tools menu, agent editor), in the shape of an
-/// MCP server's view. Disabled in Settings shows as a ceiling on every tool.
+/// MCP server's view. Native tools off in Settings, or a tool disabled there, is a ceiling.
 pub fn scoped_view(
     mcp: &McpManager,
     scope: &PermissionScope,
@@ -217,13 +217,13 @@ pub fn scoped_view(
         tools: TOOLS
             .iter()
             .map(|t| {
-                let r = policies.policy_for(NATIVE_SERVER_ID, t.name, settings.default_policy);
+                let r = policies.policy_for(NATIVE_SERVER_ID, t.name, settings.policy(t.name));
                 ScopedToolView {
                     name: t.name.into(),
                     in_scope: policies.allows_tool(NATIVE_SERVER_ID, t.name),
                     policy: r.policy,
                     overridden: r.overridden,
-                    ceiling: !settings.enabled,
+                    ceiling: !settings.enabled || r.ceiling,
                     changed: false,
                 }
             })

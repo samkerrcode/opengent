@@ -104,13 +104,16 @@
         {#each status.tools as t (t.name)}
           {@const st = view?.tools.find((x) => x.name === t.name)}
           {@const agentOn = own ? toolOn(own, t.name) : false}
-          <div class="tool" class:off={isAgent ? !agentOn : st?.policy === "block"} title={t.description ?? t.name}>
-            {#if isAgent && own}
+          {@const ceiling = t.policy === "block"}
+          <div class="tool" class:off={ceiling || (isAgent ? !agentOn : st?.policy === "block")} title={t.description ?? t.name}>
+            {#if isAgent && own && !ceiling}
               <Switch small checked={agentOn} label="Use {t.name}" onchange={(v) => setAgentTool(t, v ? "on" : "block")} />
             {/if}
             <span class="tname">{t.title ?? t.name}</span>
             <ToolAccessBadge access={t.access} />
-            {#if isAgent && own}
+            {#if ceiling}
+              <span class="ceil" title="Disabled in Settings → Native tools — no chat or agent can turn it on">off in Settings</span>
+            {:else if isAgent && own}
               {#if agentOn}
                 <ToolPolicySelect value={toolPolicy(own, t.name)} allowDisable={false} label="Permission for {t.name}" onchange={(p) => setAgentTool(t, p)} />
               {/if}
@@ -216,6 +219,11 @@
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .ceil {
+    flex: none;
+    font-size: 11px;
+    color: var(--fg-faint);
   }
   .ovr {
     flex: none;

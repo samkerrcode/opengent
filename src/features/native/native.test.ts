@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
-import { activeBuiltins, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID } from "./native";
+import { activeBuiltins, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy } from "./native";
 import { snapshotAccess } from "$features/mcp/permissions";
 
 const status: NativeToolsStatus = {
@@ -55,5 +55,17 @@ describe("native tools", () => {
     const access = snapshotAccess(nativeSource(status));
     expect(access.server_id).toBe(NATIVE_SERVER_ID);
     expect(access.policies).toEqual({ read_file: "always_allow", write_file: "ask" });
+  });
+
+  it("keeps a tool disabled in Settings off for a new agent", () => {
+    const blocked = { ...status, tools: status.tools.map((t) => (t.name === "write_file" ? { ...t, policy: "block" as const } : t)) };
+    expect(snapshotAccess(nativeSource(blocked)).policies.write_file).toBe("block");
+  });
+
+  it("sets and resets per-tool policies without touching the input", () => {
+    const base = { read_file: "ask" as const };
+    expect(withToolPolicy(base, "write_file", "block")).toEqual({ read_file: "ask", write_file: "block" });
+    expect(withToolPolicy(base, "read_file", null)).toEqual({});
+    expect(base).toEqual({ read_file: "ask" });
   });
 });

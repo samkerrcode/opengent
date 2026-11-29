@@ -192,7 +192,8 @@ isn't ready is left out with a warning on stderr and the run goes on without its
 **Native tools.** The built-in file tools (`read_file`, `write_file`, …) are offered when
 they are turned on in the app's *Settings → Native tools*, under the same rules: a chat uses
 them unless its ⚒ Tools menu turns them off, an agent only if it was given them, and each
-tool's *Allow* / *Ask* / *Disable* applies as in the table above. They work in the chat's
+tool's *Allow* / *Ask* / *Disable* applies as in the table above (a tool disabled in
+*Settings → Native tools* stays off for every chat and agent). They work in the chat's
 workspace and the folders granted in the app; folders can't be granted from the command
 line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave native tools as
 the chat has them.

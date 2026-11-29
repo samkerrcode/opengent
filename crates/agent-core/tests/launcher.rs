@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use agent_core::agent::launcher::{launch, RunParams, RunServices, RunStarted, MAX_PROMPT_CHARS};
 use agent_core::agent::{RunCoordinator, RunSink};
-use agent_core::agents::{AgentInput, ModelRef};
+use agent_core::agents::{AgentInput, AgentServerAccess, ModelRef};
 use agent_core::config::{product, resolve_data_root};
-use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload};
+use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
 use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore};
 use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
 use agent_core::providers::capabilities::ImageSupport;
@@ -537,4 +537,86 @@ async fn native_tools_are_offered_only_where_allowed() {
     run(model, chat.id).await;
     assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
     assert!(!h.services.native.workspace_path(chat.id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
+    let h = harness();
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "write_file": "block" }
+        } }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let run = |model: ModelRef, chat: ChatId| {
+        let sink = Collector::default();
+        let services = h.services.clone();
+        async move {
+            launch(
+                &services,
+                params(chat, Some(model), "hi"),
+                sink.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            sink.wait().await;
+        }
+    };
+    let assert_ceiling = |raw: &str| {
+        let offered = offered_tools(raw);
+        assert!(!offered.iter().any(|t| t == "write_file"), "{offered:?}");
+        assert!(offered.iter().any(|t| t == "read_file"), "{offered:?}");
+        let system = common::request_json(raw)["messages"][0]["content"].to_string();
+        assert!(system.contains("write_file"), "named as disabled: {system}");
+    };
+
+    // A chat that allows it itself.
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let id = chat.id;
+    db.call(move |c| {
+        let mut o = ChatToolOverrides::default();
+        o.set_tool(
+            NATIVE_SERVER_ID,
+            "write_file",
+            Some(ToolPolicy::AlwaysAllow),
+        );
+        repo::set_tool_overrides(c, id, &o)
+    })
+    .await
+    .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    run(model, chat.id).await;
+    assert_ceiling(&requests.await.unwrap()[0]);
+
+    // An agent that allows it itself.
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let default_model = model.clone();
+    let chat = db
+        .call(move |c| {
+            let agent = agents_repo::save_agent(
+                c,
+                AgentInput {
+                    id: None,
+                    name: "Writer".into(),
+                    description: String::new(),
+                    default_model,
+                    fallback_model: None,
+                    system_prompt: String::new(),
+                    servers: vec![AgentServerAccess {
+                        server_id: NATIVE_SERVER_ID.into(),
+                        tools: None,
+                        default_policy: Some(ToolPolicy::AlwaysAllow),
+                        policies: [("write_file".to_owned(), ToolPolicy::AlwaysAllow)].into(),
+                    }],
+                },
+            )?;
+            repo::create_chat_with(c, "t", Some(agent.id), None)
+        })
+        .await
+        .unwrap();
+    run(model, chat.id).await;
+    assert_ceiling(&requests.await.unwrap()[0]);
 }

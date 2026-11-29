@@ -444,9 +444,12 @@ also grant folders from your disk, read-only or read-write.
 
 **How to use.**
 
-1. Turn on **Enable native tools** in *Settings → Native tools*. *Default permission*
-   (*Allow* or *Ask*, default *Allow*) applies to each tool unless a chat or agent sets its
-   own.
+1. Turn on **Enable native tools** in *Settings → Native tools*. Under *Tool permissions*,
+   *Default permission* (*Allow* or *Ask*, default *Allow*) applies to each tool without its
+   own setting, and each tool can be set to *Allow*, *Ask* or *Disable* (● marks a tool's own
+   setting; click it, or *Reset all*, to follow the default again). These are the defaults
+   for every chat and agent: a chat or agent can choose *Allow* or *Ask* for itself, but a
+   tool disabled here stays off everywhere.
 2. In a chat, open ⚒ **Tools**: *Native tools* is listed first. Turn it off for the chat,
    expand it to set each tool to *Allow* / *Ask* / *Disable*, and manage **Folders**:
    **Add folder…** opens a folder picker; new folders are read-only until you switch them to
@@ -853,7 +856,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 |---|---|
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
-| **Native tools** | **Enable native tools**, their *Default permission* (Allow or Ask) and where chat workspaces live (see [Native tools & workspace](#native-tools--workspace)) |
+| **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 

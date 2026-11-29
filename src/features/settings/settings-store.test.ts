@@ -17,7 +17,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "always_allow" },
+      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { appearance: { theme: "light" } }).appearance.theme).toBe("light");
     expect(settings.appearance.theme).toBe("system");
@@ -27,8 +27,8 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "ask" },
+      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" } },
     };
-    expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({ enabled: true, default_policy: "ask" });
+    expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({ enabled: true, default_policy: "ask", tool_policies: { write_file: "block" } });
   });
 });
