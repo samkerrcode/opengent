@@ -180,7 +180,17 @@ fn where_(root: &Root) -> String {
 /// the one at that path inside the root — closing a swap between resolving and opening.
 pub(crate) fn open_read(r: &Resolved<'_>) -> PathResult<File> {
     let fail = || format!("`{}` can't be read", r.display);
-    let file = File::open(&r.path).map_err(|e| match e.kind() {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO read-only can otherwise wait forever for a writer. The handle is
+        // validated as a regular file immediately below, so nonblocking mode only affects
+        // special files (it is ignored for regular files).
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(&r.path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("`{}` doesn't exist", r.display),
         _ => fail(),
     })?;
@@ -350,5 +360,18 @@ pub(crate) mod tests {
         assert_eq!(open_read(&r).unwrap_err(), "`nope.txt` doesn't exist");
         let r = t.roots.resolve("sub", Access::Read).unwrap();
         assert!(open_read(&r).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_rejected_without_blocking_on_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tree();
+        let fifo = t.base.join("ws/input.fifo");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let r = t.roots.resolve("input.fifo", Access::Read).unwrap();
+        let err = open_read(&r).unwrap_err();
+        assert!(err.contains("is not a file"), "{err}");
     }
 }

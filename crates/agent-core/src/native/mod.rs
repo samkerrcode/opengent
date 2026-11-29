@@ -17,8 +17,9 @@ mod paths;
 pub mod preview;
 mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -133,6 +134,9 @@ pub struct NativeTools {
     data_root: PathBuf,
     /// Canonical home directory (if known): it and its ancestors may not be granted.
     home: Option<PathBuf>,
+    /// Serializes workspace lifecycle operations with filesystem work in that workspace.
+    /// Tool calls hold a read lock; deletion and orphan pruning hold the write lock.
+    workspace_locks: Mutex<HashMap<ChatId, Arc<RwLock<()>>>>,
 }
 
 impl NativeTools {
@@ -142,6 +146,7 @@ impl NativeTools {
             workspaces: canonical(&root.workspaces_dir()),
             data_root: canonical(root.path()),
             home: dirs::home_dir().map(|h| canonical(&h)),
+            workspace_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -206,9 +211,30 @@ impl NativeTools {
         (roots, notices)
     }
 
+    /// The lifecycle lock for one chat workspace. Filesystem work takes a read lock;
+    /// deletion takes the write lock, so cleanup cannot remove a workspace while a blocking
+    /// tool call is still operating in it.
+    pub(crate) fn workspace_lock(&self, chat_id: ChatId) -> Arc<RwLock<()>> {
+        self.workspace_locks
+            .lock()
+            .expect("workspace lock map poisoned")
+            .entry(chat_id)
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
+    /// Opens/creates the workspace as a validated filesystem boundary object. The caller
+    /// must hold the chat's lifecycle read lock (`ensure_workspace` does so for standalone
+    /// callers; `BuiltinHost` holds one for the whole tool call).
+    pub(crate) fn open_workspace(&self, chat_id: ChatId) -> Result<workspace::Workspace> {
+        workspace::ensure(self, chat_id)
+    }
+
     /// Creates the chat's workspace (and `inputs/`) if needed. Returns its canonical path.
     pub fn ensure_workspace(&self, chat_id: ChatId) -> Result<PathBuf> {
-        workspace::ensure(self, chat_id)
+        let lock = self.workspace_lock(chat_id);
+        let _read = lock.read().expect("workspace lock poisoned");
+        self.open_workspace(chat_id).map(|w| w.path().to_path_buf())
     }
 
     /// Deletes a chat's workspace; best effort.

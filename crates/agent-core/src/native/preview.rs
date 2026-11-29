@@ -1,7 +1,17 @@
 //! Tabular data previews: a first-party CSV/TSV reader (quoted fields, embedded newlines,
 //! CRLF), JSON-array and JSON Lines loaders, and per-column type inference. Kept free of
 //! tool plumbing so other features (charts) can reuse it.
+//!
+//! Readers are streaming accumulators rather than table materializers: column types are
+//! updated as rows pass, only the columns that can be displayed are inspected, and only the
+//! five sample rows are retained. The input byte cap therefore bounds the working set too —
+//! a wide ragged CSV or sparse JSON document cannot multiply into rows × columns cells.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use serde::de::{SeqAccess, Visitor};
+use serde::Deserializer as _;
 use serde_json::Value;
 
 /// Rows included in a preview.
@@ -83,38 +93,32 @@ impl ColumnType {
     }
 }
 
-/// One cell: its text and, if known from the source (JSON), its type.
-#[derive(Debug, Clone, PartialEq)]
-struct Cell {
-    text: String,
-    kind: ColumnType,
+fn json_kind(v: &Value) -> ColumnType {
+    match v {
+        Value::Null => ColumnType::Empty,
+        Value::Bool(_) => ColumnType::Boolean,
+        Value::Number(n) if n.is_i64() || n.is_u64() => ColumnType::Integer,
+        Value::Number(_) => ColumnType::Number,
+        Value::String(s) => {
+            if is_date(s) {
+                ColumnType::Date
+            } else if s.is_empty() {
+                ColumnType::Empty
+            } else {
+                ColumnType::Text
+            }
+        }
+        _ => ColumnType::Json,
+    }
 }
 
-impl Cell {
-    fn from_text(text: String) -> Self {
-        let kind = infer_text(&text);
-        Self { text, kind }
-    }
-
-    fn from_json(v: &Value) -> Self {
-        let (text, kind) = match v {
-            Value::Null => (String::new(), ColumnType::Empty),
-            Value::Bool(b) => (b.to_string(), ColumnType::Boolean),
-            Value::Number(n) if n.is_i64() || n.is_u64() => (n.to_string(), ColumnType::Integer),
-            Value::Number(n) => (n.to_string(), ColumnType::Number),
-            Value::String(s) => (
-                s.clone(),
-                if is_date(s) {
-                    ColumnType::Date
-                } else if s.is_empty() {
-                    ColumnType::Empty
-                } else {
-                    ColumnType::Text
-                },
-            ),
-            other => (other.to_string(), ColumnType::Json),
-        };
-        Self { text, kind }
+fn json_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -152,17 +156,46 @@ pub fn infer_text(raw: &str) -> ColumnType {
     ColumnType::Text
 }
 
-/// Parses delimiter-separated text into records (RFC 4180 quoting: `"` around a field,
-/// `""` for a quote inside one; newlines may appear in quoted fields; CRLF or LF rows).
-/// Returns the records and whether a quoted field was left open at the end.
-pub fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
+/// Scans delimiter-separated text row by row. Only the first `keep_fields` field strings of
+/// each row are retained, but `width` is the row's full field count. Returns whether a
+/// quoted field was left open at the end.
+fn scan_delimited(
+    text: &str,
+    delim: char,
+    keep_fields: usize,
+    mut row_out: impl FnMut(Vec<String>, usize),
+) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut records = Vec::new();
     let mut record = Vec::new();
+    let mut width = 0usize;
     let mut field = String::new();
     let mut quoted = false;
     let mut at_start = true;
     let mut chars = text.chars().peekable();
+
+    fn finish_field(record: &mut Vec<String>, field: &mut String, width: &mut usize, keep: usize) {
+        *width += 1;
+        if *width <= keep {
+            record.push(std::mem::take(field));
+        } else {
+            field.clear();
+        }
+    }
+
+    fn finish_row(
+        record: &mut Vec<String>,
+        width: &mut usize,
+        row_out: &mut impl FnMut(Vec<String>, usize),
+    ) {
+        // Blank lines are not rows.
+        if !(*width == 1 && record.first().is_some_and(String::is_empty)) {
+            row_out(std::mem::take(record), *width);
+        } else {
+            record.clear();
+        }
+        *width = 0;
+    }
+
     while let Some(c) = chars.next() {
         if quoted {
             match c {
@@ -181,13 +214,13 @@ pub fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
                 at_start = false;
             }
             c if c == delim => {
-                record.push(std::mem::take(&mut field));
+                finish_field(&mut record, &mut field, &mut width, keep_fields);
                 at_start = true;
             }
             '\r' if chars.peek() == Some(&'\n') => {}
             '\n' | '\r' => {
-                record.push(std::mem::take(&mut field));
-                records.push(std::mem::take(&mut record));
+                finish_field(&mut record, &mut field, &mut width, keep_fields);
+                finish_row(&mut record, &mut width, &mut row_out);
                 at_start = true;
             }
             c => {
@@ -196,13 +229,23 @@ pub fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
             }
         }
     }
-    if !field.is_empty() || !record.is_empty() || quoted {
-        record.push(field);
-        records.push(record);
+    if !field.is_empty() || !record.is_empty() || quoted || width > 0 {
+        finish_field(&mut record, &mut field, &mut width, keep_fields);
+        finish_row(&mut record, &mut width, &mut row_out);
     }
-    // Blank lines are not rows.
-    records.retain(|r| !(r.len() == 1 && r[0].is_empty()));
-    (records, quoted)
+    quoted
+}
+
+/// Parses delimiter-separated text into records (RFC 4180 quoting: `"` around a field,
+/// `""` for a quote inside one; newlines may appear in quoted fields; CRLF or LF rows).
+/// Returns the records and whether a quoted field was left open at the end.
+///
+/// This general-purpose helper materializes every row. `preview` uses the streaming scanner
+/// directly so its working set stays bounded.
+pub fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
+    let mut rows = Vec::new();
+    let open = scan_delimited(text, delim, usize::MAX, |row, _| rows.push(row));
+    (rows, open)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -225,15 +268,16 @@ pub struct Preview {
     pub notes: Vec<String>,
 }
 
-fn build(format: Format, names: Vec<String>, rows: Vec<Vec<Cell>>, notes: Vec<String>) -> Preview {
-    let width = names.len();
-    let mut kinds = vec![ColumnType::Empty; width];
-    for row in &rows {
-        for (k, cell) in kinds.iter_mut().zip(row) {
-            *k = k.unify(cell.kind);
-        }
-    }
-    let shown = width.min(MAX_COLUMNS);
+fn build(
+    format: Format,
+    names: Vec<String>,
+    kinds: Vec<ColumnType>,
+    total_columns: usize,
+    row_count: usize,
+    rows: Vec<Vec<String>>,
+    notes: Vec<String>,
+) -> Preview {
+    let shown = names.len();
     let cut = |s: &str| -> String {
         if s.chars().count() > MAX_CELL_CHARS {
             let mut t: String = s.chars().take(MAX_CELL_CHARS).collect();
@@ -248,111 +292,293 @@ fn build(format: Format, names: Vec<String>, rows: Vec<Vec<Cell>>, notes: Vec<St
         columns: names
             .into_iter()
             .zip(kinds)
-            .take(shown)
             .map(|(name, kind)| Column {
                 name: cut(&name),
                 kind,
             })
             .collect(),
-        more_columns: width - shown,
-        row_count: rows.len(),
+        more_columns: total_columns.saturating_sub(shown),
+        row_count,
         rows: rows
             .iter()
-            .take(PREVIEW_ROWS)
-            .map(|r| r.iter().take(shown).map(|c| cut(&c.text)).collect())
+            .map(|r| r.iter().take(shown).map(|c| cut(c)).collect())
             .collect(),
         notes,
     }
 }
 
+struct DelimitedTable {
+    names: Vec<String>,
+    kinds: Vec<ColumnType>,
+    width: usize,
+    shown: usize,
+    row_count: usize,
+    ragged: usize,
+    samples: Vec<Vec<String>>,
+    seen_header: bool,
+}
+
+impl DelimitedTable {
+    fn new() -> Self {
+        Self {
+            names: Vec::new(),
+            kinds: Vec::new(),
+            width: 0,
+            shown: 0,
+            row_count: 0,
+            ragged: 0,
+            samples: Vec::new(),
+            seen_header: false,
+        }
+    }
+
+    fn row(&mut self, row: Vec<String>, width: usize) {
+        if !self.seen_header {
+            self.seen_header = true;
+            self.width = width;
+            self.shown = width.min(MAX_COLUMNS);
+            self.names = row;
+            self.names.resize(self.shown, String::new());
+            self.kinds = vec![ColumnType::Empty; self.shown];
+            return;
+        }
+        self.row_count += 1;
+        if width != self.width {
+            self.ragged += 1;
+        }
+        for (i, text) in row.iter().enumerate().take(self.shown.min(width)) {
+            self.kinds[i] = self.kinds[i].unify(infer_text(text));
+        }
+        if self.samples.len() < PREVIEW_ROWS {
+            let mut sample = vec![String::new(); self.shown];
+            for (i, text) in row.into_iter().enumerate().take(self.shown.min(width)) {
+                sample[i] = text;
+            }
+            self.samples.push(sample);
+        }
+    }
+
+    fn finish(self, format: Format, notes: &mut Vec<String>) -> Preview {
+        if self.ragged > 0 {
+            notes.push(format!(
+                "{} row(s) have a different number of fields than the header ({})",
+                self.ragged, self.width
+            ));
+        }
+        if !self.seen_header {
+            return build(
+                format,
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                Vec::new(),
+                std::mem::take(notes),
+            );
+        }
+        build(
+            format,
+            self.names,
+            self.kinds,
+            self.width,
+            self.row_count,
+            self.samples,
+            std::mem::take(notes),
+        )
+    }
+}
+
 fn delimited(text: &str, delim: char) -> Preview {
-    let (mut records, open) = parse_delimited(text, delim);
+    let mut table = DelimitedTable::new();
+    let open = scan_delimited(text, delim, MAX_COLUMNS, |row, width| table.row(row, width));
     let mut notes = Vec::new();
     if open {
         notes.push("the file ends inside a quoted field".into());
     }
-    if records.is_empty() {
-        return build(Format::Delimited(delim), Vec::new(), Vec::new(), notes);
-    }
-    let header = records.remove(0);
-    let width = header.len();
-    let ragged = records.iter().filter(|r| r.len() != width).count();
-    if ragged > 0 {
-        notes.push(format!(
-            "{ragged} row(s) have a different number of fields than the header ({width})"
-        ));
-    }
-    let rows = records
-        .into_iter()
-        .map(|mut r| {
-            r.resize(width, String::new());
-            r.into_iter().map(Cell::from_text).collect()
-        })
-        .collect();
-    build(Format::Delimited(delim), header, rows, notes)
+    table.finish(Format::Delimited(delim), &mut notes)
 }
 
-/// Records (objects or scalars) as a table: object keys in first-seen order, or one
-/// `value` column for non-objects.
-fn records(format: Format, items: Vec<Value>, notes: Vec<String>) -> Preview {
-    let mut names: Vec<String> = Vec::new();
-    let mut scalar = false;
-    for item in &items {
-        match item {
-            Value::Object(map) => {
-                for k in map.keys() {
-                    if !names.iter().any(|n| n == k) {
-                        names.push(k.clone());
-                    }
-                }
-            }
-            _ => scalar = true,
+fn key_hash(key: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Debug)]
+struct JsonSampleRow {
+    cells: Vec<String>,
+    scalar: String,
+}
+
+/// Streaming accumulator for JSON records. Object keys are counted once; only the first
+/// `MAX_COLUMNS` keys get type state, and sparse rows never materialize absent cells.
+struct JsonTable {
+    names: Vec<String>,
+    positions: HashMap<String, usize>,
+    seen_keys: HashSet<u64>,
+    kinds: Vec<ColumnType>,
+    scalar_seen: bool,
+    scalar_kind: ColumnType,
+    row_count: usize,
+    samples: Vec<JsonSampleRow>,
+}
+
+impl JsonTable {
+    fn new() -> Self {
+        Self {
+            names: Vec::new(),
+            positions: HashMap::new(),
+            seen_keys: HashSet::new(),
+            kinds: Vec::new(),
+            scalar_seen: false,
+            scalar_kind: ColumnType::Empty,
+            row_count: 0,
+            samples: Vec::new(),
         }
     }
-    if scalar {
-        names.push("value".into());
+
+    fn remember_key(&mut self, key: &str) {
+        if self.seen_keys.insert(key_hash(key)) && self.names.len() < MAX_COLUMNS {
+            let index = self.names.len();
+            self.names.push(key.to_owned());
+            self.positions.insert(key.to_owned(), index);
+            self.kinds.push(ColumnType::Empty);
+        }
     }
-    let rows = items
-        .iter()
-        .map(|item| {
-            names
-                .iter()
-                .map(|n| match item {
-                    Value::Object(map) => Cell::from_json(map.get(n).unwrap_or(&Value::Null)),
-                    other if n == "value" => Cell::from_json(other),
-                    _ => Cell::from_json(&Value::Null),
-                })
-                .collect()
+
+    fn push(&mut self, item: Value) {
+        self.row_count += 1;
+        let sample = self.samples.len() < PREVIEW_ROWS;
+        match item {
+            Value::Object(map) => {
+                let mut cells = sample.then(|| vec![String::new(); self.names.len()]);
+                for (key, value) in map {
+                    self.remember_key(&key);
+                    let Some(&index) = self.positions.get(&key) else {
+                        continue;
+                    };
+                    self.kinds[index] = self.kinds[index].unify(json_kind(&value));
+                    if let Some(cells) = cells.as_mut() {
+                        if cells.len() <= index {
+                            cells.resize(index + 1, String::new());
+                        }
+                        cells[index] = json_text(&value);
+                    }
+                }
+                if let Some(cells) = cells {
+                    self.samples.push(JsonSampleRow {
+                        cells,
+                        scalar: String::new(),
+                    });
+                }
+            }
+            other => {
+                self.scalar_seen = true;
+                self.scalar_kind = self.scalar_kind.unify(json_kind(&other));
+                if sample {
+                    self.samples.push(JsonSampleRow {
+                        cells: vec![String::new(); self.names.len()],
+                        scalar: json_text(&other),
+                    });
+                }
+            }
+        }
+    }
+
+    fn finish(self, format: Format, notes: Vec<String>) -> Preview {
+        let object_columns = self.seen_keys.len();
+        let total_columns = object_columns + usize::from(self.scalar_seen);
+        let shown = total_columns.min(MAX_COLUMNS);
+        let mut names = self.names;
+        let mut kinds = self.kinds;
+        if self.scalar_seen && names.len() < shown {
+            names.push("value".into());
+            kinds.push(self.scalar_kind);
+        }
+        let object_shown = object_columns.min(MAX_COLUMNS).min(names.len());
+        let rows = self
+            .samples
+            .into_iter()
+            .map(|mut row| {
+                row.cells.resize(object_shown, String::new());
+                if self.scalar_seen && names.len() == shown && shown > object_shown {
+                    row.cells.push(row.scalar);
+                }
+                row.cells
+            })
+            .collect();
+        build(
+            format,
+            names,
+            kinds,
+            total_columns,
+            self.row_count,
+            rows,
+            notes,
+        )
+    }
+}
+
+struct ArrayVisitor {
+    table: JsonTable,
+}
+
+impl<'de> Visitor<'de> for ArrayVisitor {
+    type Value = JsonTable;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while let Some(item) = seq.next_element::<Value>()? {
+            self.table.push(item);
+        }
+        Ok(self.table)
+    }
+}
+
+fn json_array(text: &str) -> Result<Preview, String> {
+    if !text.trim_start().starts_with('[') {
+        return Err("the JSON is not an array of records".into());
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let table = de
+        .deserialize_seq(ArrayVisitor {
+            table: JsonTable::new(),
         })
-        .collect();
-    build(format, names, rows, notes)
+        .map_err(|e| format!("the JSON can't be parsed: {e}"))?;
+    de.end()
+        .map_err(|e| format!("the JSON can't be parsed: {e}"))?;
+    Ok(table.finish(Format::JsonArray, Vec::new()))
+}
+
+fn json_lines(text: &str) -> Preview {
+    let mut table = JsonTable::new();
+    let mut bad = 0usize;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(v) => table.push(v),
+            Err(_) => bad += 1,
+        }
+    }
+    let notes = if bad > 0 {
+        vec![format!("{bad} line(s) are not valid JSON and were skipped")]
+    } else {
+        Vec::new()
+    };
+    table.finish(Format::JsonLines, notes)
 }
 
 /// Previews `text` in `format`. Errors describe why the data couldn't be read.
 pub fn preview(text: &str, format: Format) -> Result<Preview, String> {
     match format {
         Format::Delimited(d) => Ok(delimited(text, d)),
-        Format::JsonArray => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(items)) => Ok(records(format, items, Vec::new())),
-            Ok(_) => Err("the JSON is not an array of records".into()),
-            Err(e) => Err(format!("the JSON can't be parsed: {e}")),
-        },
-        Format::JsonLines => {
-            let mut items = Vec::new();
-            let mut bad = 0usize;
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                match serde_json::from_str::<Value>(line) {
-                    Ok(v) => items.push(v),
-                    Err(_) => bad += 1,
-                }
-            }
-            let notes = if bad > 0 {
-                vec![format!("{bad} line(s) are not valid JSON and were skipped")]
-            } else {
-                Vec::new()
-            };
-            Ok(records(format, items, notes))
-        }
+        Format::JsonArray => json_array(text),
+        Format::JsonLines => Ok(json_lines(text)),
     }
 }
 
@@ -483,5 +709,40 @@ mod tests {
         assert!(ragged.notes[0].contains("2 row(s)"));
         assert_eq!(Format::from_name("x.TSV"), Some(Format::Delimited('\t')));
         assert_eq!(Format::from_name("x.txt"), None);
+    }
+
+    #[test]
+    fn wide_ragged_csv_and_sparse_json_keep_bounded_sample_rows() {
+        let header = (0..150)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut csv = format!("{header}\n");
+        for i in 0..30 {
+            csv.push_str(if i % 2 == 0 { "1\n" } else { "1,2,3\n" });
+        }
+        let p = preview(&csv, Format::Delimited(',')).unwrap();
+        assert_eq!(p.row_count, 30);
+        assert_eq!(p.columns.len(), MAX_COLUMNS);
+        assert_eq!(p.more_columns, 50);
+        assert_eq!(p.rows.len(), PREVIEW_ROWS);
+        assert!(p.rows.iter().all(|r| r.len() == MAX_COLUMNS));
+        assert!(p.notes.iter().any(|n| n.contains("30 row(s)")));
+
+        let mut json = String::from("[");
+        for i in 0..150 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{{\"k{i}\":{i}}}"));
+        }
+        json.push(']');
+        let p = preview(&json, Format::JsonArray).unwrap();
+        assert_eq!(p.row_count, 150);
+        assert_eq!(p.columns.len(), MAX_COLUMNS);
+        assert_eq!(p.more_columns, 50);
+        assert_eq!(p.rows.len(), PREVIEW_ROWS);
+        assert!(p.rows.iter().all(|r| r.len() == MAX_COLUMNS));
+        assert!(p.rows.iter().flatten().filter(|c| !c.is_empty()).count() <= PREVIEW_ROWS);
     }
 }

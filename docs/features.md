@@ -468,7 +468,8 @@ Absolute paths, `..`, `~` and drive letters are rejected, and a symlink can't le
 of the workspace or a granted folder, so tools never touch anything else on your disk — and
 your folder paths aren't shown to the model. Write tools need a read-write folder (the
 workspace always is); writes go to a temporary file first and replace the target in one
-step. Granted folders are checked again whenever a reply starts: a folder that was moved,
+step, keeping the replaced file's permissions and access controls instead of resetting them.
+Granted folders are checked again whenever a reply starts: a folder that was moved,
 deleted or replaced is left out with a notice. Your home folder, a drive root, the app's
 data folder and any folder containing them can't be granted. The workspace is created on the
 first tool call; files the model writes stay there for the rest of the chat. **Deleting a

@@ -735,6 +735,16 @@ async fn execute_call<S: RunSink>(
         ToolPolicy::AlwaysAllow => {}
     }
 
+    // Permission state is live, and an approval can sit open while the user turns a tool
+    // off. An allow-once answer authorizes the call only if it is still permitted now.
+    if host.policy(&server_id, &tool_name) == ToolPolicy::Block {
+        return CallEnd::Emit {
+            content: serde_json::json!([{ "type": "text", "text": DISABLED_TOOL_MSG }]),
+            is_error: true,
+            status: ToolCallStatus::Blocked,
+        };
+    }
+
     if *first_execute {
         *first_execute = false;
         emitter.emit(RunEventPayload::Phase {
@@ -763,6 +773,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::agent::ToolFuture;
     use crate::domain::Message;
     use crate::providers::fake::FakeProvider;
 
@@ -1109,6 +1120,100 @@ mod tests {
         );
         let wire = serde_json::to_string(&events).unwrap();
         assert!(!wire.contains("sig-") && !wire.contains("test_family"));
+    }
+
+    /// A host whose policy can be tightened while an approval prompt is open. Calling it
+    /// changes `target`, which the pending-approval test uses as proof the write did not run.
+    struct FlipHost {
+        policy: Mutex<ToolPolicy>,
+        target: std::path::PathBuf,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ToolHost for FlipHost {
+        fn policy(&self, _: &str, _: &str) -> ToolPolicy {
+            *self.policy.lock().unwrap()
+        }
+        fn set_policy(&self, _: &str, _: &str, policy: ToolPolicy) {
+            *self.policy.lock().unwrap() = policy;
+        }
+        fn call(&self, _: &str, _: &str, _: Value, _: CancellationToken) -> ToolFuture {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let target = self.target.clone();
+            Box::pin(async move {
+                std::fs::write(target, "changed").unwrap();
+                ToolOutput::text("written", false)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_recheck_blocks_a_write_after_permission_is_turned_off() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = tool_tests::entry("fs", "write", "Write a file", &mut namer);
+        let exposed = entry.spec.name.clone();
+        let target =
+            std::env::temp_dir().join(format!("opengent-approval-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&target, "original").unwrap();
+        let host = Arc::new(FlipHost {
+            policy: Mutex::new(ToolPolicy::Ask),
+            target: target.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut tools = Some(RunTools::new(
+            host.clone(),
+            vec![entry],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut emitter =
+            RunEmitter::new(tx, ChatId::new(), RunId::new(), EmitterConfig::default());
+        let cancel = CancellationToken::new();
+        let mut first = true;
+        let call = ToolCallInfo {
+            id: "approval-call".into(),
+            name: exposed,
+            server: None,
+            tool: String::new(),
+            arguments: serde_json::json!({}),
+        };
+        let pending = execute_call(
+            &call,
+            &mut tools,
+            &approvals,
+            &mut emitter,
+            &cancel,
+            &mut first,
+        );
+        tokio::pin!(pending);
+        let approval = loop {
+            if let Some(a) = approvals.lock().unwrap().remove("approval-call") {
+                break a;
+            }
+            tokio::select! {
+                _end = &mut pending => panic!("call finished before approval"),
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        *host.policy.lock().unwrap() = ToolPolicy::Block;
+        approval.tx.send(ApprovalDecision::AllowOnce).unwrap();
+        let end = pending.await;
+        assert!(matches!(
+            end,
+            CallEnd::Emit {
+                is_error: true,
+                status: ToolCallStatus::Blocked,
+                ..
+            }
+        ));
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        let _ = std::fs::remove_file(&target);
     }
 
     #[tokio::test]

@@ -7,7 +7,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::files::{self, TOOLS};
 use super::paths::{Root, Roots};
-use super::workspace::copy_inputs;
 use super::{NativeTools, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID};
 use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
 use crate::domain::{ChatId, ToolPolicy};
@@ -38,17 +37,22 @@ struct Inner {
 }
 
 impl Inner {
-    fn roots(&self) -> crate::Result<Arc<Roots>> {
+    /// The run's roots. The caller holds this chat's workspace lifecycle read lock, so
+    /// deletion cannot remove the directory while a blocking filesystem operation uses it.
+    fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
         let mut guard = self.roots.lock().expect("roots lock");
         if let Some(r) = guard.as_ref() {
             return Ok(r.clone());
         }
-        let workspace = self.native.ensure_workspace(self.chat_id)?;
-        copy_inputs(&workspace, &self.inputs, &self.attachments);
+        let workspace = self.native.open_workspace(self.chat_id)?;
+        workspace.copy_inputs(&self.inputs, &self.attachments, cancel);
+        if cancel.is_cancelled() {
+            return Err(crate::Error::InvalidInput("cancelled".into()));
+        }
         let roots = Arc::new(Roots {
             workspace: Root {
                 alias: None,
-                path: workspace,
+                path: workspace.path().to_path_buf(),
                 writable: true,
             },
             folders: self.folders.clone(),
@@ -168,22 +172,46 @@ impl ToolHost for BuiltinHost {
 
     fn call(
         &self,
-        _server_id: &str,
+        server_id: &str,
         tool: &str,
         arguments: Value,
         cancel: CancellationToken,
     ) -> ToolFuture {
         let inner = self.inner.clone();
+        let host = self.clone();
+        let server_id = server_id.to_owned();
         let tool = tool.to_owned();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return ToolOutput::text("cancelled", true);
             }
+            if host.policy(&server_id, &tool) == ToolPolicy::Block {
+                return ToolOutput::text("this tool is disabled", true);
+            }
+            let workspace_lock = inner.native.workspace_lock(inner.chat_id);
+            let worker_cancel = cancel.clone();
             let ran = tokio::task::spawn_blocking(move || {
+                // Even if the async side drops this call after cancellation, the blocking
+                // worker re-checks the token before preparation and before committing a
+                // write. The read lock also keeps chat deletion from removing the workspace
+                // underneath this already-started operation.
+                let _read = workspace_lock.read().expect("workspace lock poisoned");
+                if worker_cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if host.policy(&server_id, &tool) == ToolPolicy::Block {
+                    return Err("this tool is disabled".into());
+                }
                 let roots = inner
-                    .roots()
+                    .roots(&worker_cancel)
                     .map_err(|e| format!("the workspace couldn't be prepared ({e})"))?;
-                files::run(&roots, &tool, &arguments, inner.result_cap)
+                if worker_cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if host.policy(&server_id, &tool) == ToolPolicy::Block {
+                    return Err("this tool is disabled".into());
+                }
+                files::run(&roots, &tool, &arguments, inner.result_cap, &worker_cancel)
             })
             .await;
             match ran {

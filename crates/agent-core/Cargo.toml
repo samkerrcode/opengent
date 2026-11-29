@@ -56,6 +56,7 @@ base64 = "0.22.1"
 # Local-time schedule math (weekday/time-of-day recurrences across DST). Already in the
 # lockfile via rmcp; `clock` adds the OS time-zone lookup.
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+libc = "=0.2.191"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"], optional = true }
@@ -96,6 +97,7 @@ windows = { version = "=0.62.2", features = [
     "Storage_Streams",
     "System_Profile",
     "UI",
+    "Win32_Storage_FileSystem",
     "Win32_System_WinRT",
 ] }
 

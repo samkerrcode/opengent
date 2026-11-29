@@ -5,9 +5,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use super::paths::{display_of, open_read, Access, PathResult, Resolved, Roots};
 use super::preview::{self, Format};
+use crate::config::is_link_or_reparse;
 use crate::domain::ToolAccess;
 
 /// Lines `read_file` returns when no `limit` is given (and at most).
@@ -136,14 +138,26 @@ pub(crate) fn run(
     tool: &str,
     args: &Value,
     result_cap: usize,
+    cancel: &CancellationToken,
 ) -> PathResult<String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     match tool {
-        "read_file" => read_file(roots, args, result_cap),
-        "list_files" => list_files(roots, args),
+        "read_file" => read_file(roots, args, result_cap, cancel),
+        "list_files" => list_files(roots, args, cancel),
         "preview_data" => preview_data(roots, args),
-        "write_file" => write_file(roots, args),
-        "edit_file" => edit_file(roots, args),
+        "write_file" => write_file(roots, args, cancel),
+        "edit_file" => edit_file(roots, args, cancel),
         other => Err(format!("unknown native tool `{other}`")),
+    }
+}
+
+fn check_cancel(cancel: &CancellationToken) -> PathResult<()> {
+    if cancel.is_cancelled() {
+        Err("cancelled".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -208,7 +222,12 @@ fn not_text(r: &Resolved<'_>, len: u64) -> String {
     )
 }
 
-fn read_file(roots: &Roots, args: &Value, cap: usize) -> PathResult<String> {
+fn read_file(
+    roots: &Roots,
+    args: &Value,
+    cap: usize,
+    cancel: &CancellationToken,
+) -> PathResult<String> {
     let r = roots.resolve(str_arg(args, "path")?, Access::Read)?;
     let offset = uint_arg(args, "offset")?.unwrap_or(1) as usize;
     let limit = (uint_arg(args, "limit")?.unwrap_or(DEFAULT_READ_LINES as u64) as usize)
@@ -224,6 +243,7 @@ fn read_file(roots: &Roots, args: &Value, cap: usize) -> PathResult<String> {
     let mut line = Vec::new();
     let (mut n, mut last_shown, mut cut, mut chars) = (0usize, 0usize, false, 0usize);
     loop {
+        check_cancel(cancel)?;
         line.clear();
         let read = reader
             .read_until(b'\n', &mut line)
@@ -280,7 +300,7 @@ fn read_file(roots: &Roots, args: &Value, cap: usize) -> PathResult<String> {
     Ok(out)
 }
 
-fn list_files(roots: &Roots, args: &Value) -> PathResult<String> {
+fn list_files(roots: &Roots, args: &Value, cancel: &CancellationToken) -> PathResult<String> {
     let input = match args.get("path") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
@@ -295,7 +315,16 @@ fn list_files(roots: &Roots, args: &Value) -> PathResult<String> {
     }
     let mut lines = Vec::new();
     let mut truncated = false;
-    walk(&r, &r.path, depth, &mut lines, &mut truncated);
+    let mut budget = MAX_LIST_ENTRIES;
+    walk(
+        &r,
+        &r.path,
+        depth,
+        &mut lines,
+        &mut budget,
+        &mut truncated,
+        cancel,
+    )?;
     let mut out = format!("Contents of `{}`:", r.display);
     if lines.is_empty() {
         out.push_str("\n(empty)");
@@ -326,32 +355,65 @@ fn list_files(roots: &Roots, args: &Value) -> PathResult<String> {
     Ok(out)
 }
 
-fn walk(r: &Resolved<'_>, dir: &Path, depth: u64, out: &mut Vec<String>, truncated: &mut bool) {
+/// Depth-first traversal bounded by the global output budget. At most the remaining number
+/// of entries is collected from any directory before sorting, so one huge directory cannot
+/// make the call allocate or sort its full contents; the sorted result is explicitly a
+/// partial sample when the budget closes early.
+fn walk(
+    r: &Resolved<'_>,
+    dir: &Path,
+    depth: u64,
+    out: &mut Vec<String>,
+    budget: &mut usize,
+    truncated: &mut bool,
+    cancel: &CancellationToken,
+) -> PathResult<()> {
+    check_cancel(cancel)?;
+    if *budget == 0 {
+        *truncated = true;
+        return Ok(());
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        if out.len() >= MAX_LIST_ENTRIES {
+    let mut sample = Vec::new();
+    for entry in entries {
+        check_cancel(cancel)?;
+        if sample.len() >= *budget {
             *truncated = true;
-            return;
+            break;
+        }
+        if let Ok(entry) = entry {
+            sample.push(entry);
+        }
+    }
+    sample.sort_by_key(|e| e.file_name());
+    for e in sample {
+        check_cancel(cancel)?;
+        if *budget == 0 {
+            *truncated = true;
+            return Ok(());
         }
         let path = e.path();
         let shown = display_of(r.root, &path);
-        let Ok(kind) = e.file_type() else { continue };
-        if kind.is_symlink() {
+        let Ok(meta) = e.metadata() else { continue };
+        *budget -= 1;
+        if is_link_or_reparse(&meta) {
             out.push(format!("{shown} (symlink)"));
-        } else if kind.is_dir() {
+        } else if meta.is_dir() {
             out.push(format!("{shown}/"));
             if depth > 1 {
-                walk(r, &path, depth - 1, out, truncated);
+                if *budget == 0 {
+                    *truncated = true;
+                    return Ok(());
+                }
+                walk(r, &path, depth - 1, out, budget, truncated, cancel)?;
             }
         } else {
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(format!("{shown} ({})", size_text(size)));
+            out.push(format!("{shown} ({})", size_text(meta.len())));
         }
     }
+    Ok(())
 }
 
 fn preview_data(roots: &Roots, args: &Value) -> PathResult<String> {
@@ -367,8 +429,41 @@ fn preview_data(roots: &Roots, args: &Value) -> PathResult<String> {
     Ok(format!("Preview of `{}`\n{}", r.display, p.render()))
 }
 
-/// Replaces the file at `r` with `content` through a temp file in the same folder.
-fn write_atomic(r: &Resolved<'_>, content: &str) -> PathResult<()> {
+/// Copies an existing Windows file as the replacement staging file. `CopyFileW` copies the
+/// security resource as well as file attributes, so replacing the target does not silently
+/// reset a stricter ACL to the parent directory's inherited ACL.
+#[cfg(windows)]
+fn copy_for_replacement(source: &Path, dest: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::CopyFileW;
+    let source = HSTRING::from(source.as_os_str());
+    let dest = HSTRING::from(dest.as_os_str());
+    unsafe { CopyFileW(&source, &dest, true) }.map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/// Copies a replaced file's macOS access-control list onto its staged replacement. POSIX
+/// permission bits are applied separately; this is the metadata they do not represent.
+#[cfg(target_os = "macos")]
+fn copy_acl_for_replacement(source: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("path contains NUL"))?;
+    let dest = std::ffi::CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("path contains NUL"))?;
+    let flags = libc::COPYFILE_ACL | libc::COPYFILE_NOFOLLOW;
+    let result =
+        unsafe { libc::copyfile(source.as_ptr(), dest.as_ptr(), std::ptr::null_mut(), flags) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Replaces the file at `r` with `content` through a temp file in the same folder. The temp
+/// file is restrictive from creation; when replacing an existing file, its permissions (and
+/// platform security metadata) are applied to the replacement before publication.
+fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> PathResult<()> {
     let fail = |what: &str| format!("`{}` couldn't be {what}", r.display);
     let parent = r.path.parent().ok_or_else(|| fail("written"))?;
     std::fs::create_dir_all(parent).map_err(|_| fail("created (its folder couldn't be made)"))?;
@@ -378,20 +473,97 @@ fn write_atomic(r: &Resolved<'_>, content: &str) -> PathResult<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, &r.path));
-    if written.is_err() {
+    let target = std::fs::symlink_metadata(&r.path).ok();
+    #[cfg(windows)]
+    let replacing_file = target.as_ref().is_some_and(|m| m.is_file());
+
+    #[cfg(unix)]
+    let target_mode = target.as_ref().filter(|m| m.is_file()).map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
+    #[cfg(windows)]
+    let target_readonly = target
+        .as_ref()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false);
+    #[cfg(windows)]
+    let copied_existing = if replacing_file {
+        match copy_for_replacement(&r.path, &tmp) {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(fail("written"));
+            }
+        }
+    } else {
+        false
+    };
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    if copied_existing {
+        options.truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    #[cfg(not(windows))]
+    {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(windows)]
+        if copied_existing && target_readonly {
+            let mut permissions = std::fs::metadata(&tmp)?.permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&tmp, permissions)?;
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(mode) = target_mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(target_os = "macos")]
+        if target.as_ref().is_some_and(|m| m.is_file()) {
+            copy_acl_for_replacement(&r.path, &tmp)?;
+        }
+        #[cfg(windows)]
+        if copied_existing && target_readonly {
+            let mut permissions = std::fs::metadata(&tmp)?.permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&tmp, permissions)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        std::fs::rename(&tmp, &r.path)
+    })();
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Err("cancelled".into());
+        }
         return Err(fail("written"));
     }
     Ok(())
 }
 
-fn write_file(roots: &Roots, args: &Value) -> PathResult<String> {
+fn write_file(roots: &Roots, args: &Value, cancel: &CancellationToken) -> PathResult<String> {
     let r = roots.resolve(str_arg(args, "path")?, Access::Write)?;
     let content = str_arg(args, "content")?;
     if content.len() > MAX_WRITE_BYTES {
@@ -406,7 +578,8 @@ fn write_file(roots: &Roots, args: &Value) -> PathResult<String> {
         Ok(_) => true,
         Err(_) => false,
     };
-    write_atomic(&r, content)?;
+    check_cancel(cancel)?;
+    write_atomic(&r, content, cancel)?;
     Ok(format!(
         "{} `{}` ({}).",
         if existed { "Replaced" } else { "Created" },
@@ -415,7 +588,18 @@ fn write_file(roots: &Roots, args: &Value) -> PathResult<String> {
     ))
 }
 
-fn edit_file(roots: &Roots, args: &Value) -> PathResult<String> {
+/// Exact output length of replacing `count` non-overlapping occurrences, or `None` on
+/// arithmetic overflow. Checked here so `replace_all` cannot allocate a huge string merely
+/// to discover that it crosses the file-size limit.
+fn edited_len(text_len: usize, old_len: usize, new_len: usize, count: usize) -> Option<usize> {
+    if new_len >= old_len {
+        text_len.checked_add((new_len - old_len).checked_mul(count)?)
+    } else {
+        text_len.checked_sub((old_len - new_len).checked_mul(count)?)
+    }
+}
+
+fn edit_file(roots: &Roots, args: &Value, cancel: &CancellationToken) -> PathResult<String> {
     let r = roots.resolve(str_arg(args, "path")?, Access::Write)?;
     let old = str_arg(args, "old_string")?;
     let new = str_arg(args, "new_string")?;
@@ -446,19 +630,31 @@ fn edit_file(roots: &Roots, args: &Value) -> PathResult<String> {
         }
         _ => {}
     }
+    let replacements = if all { count } else { 1 };
+    let next_len = edited_len(text.len(), old.len(), new.len(), replacements);
+    match next_len {
+        Some(len) if len > MAX_WRITE_BYTES => {
+            return Err(format!(
+                "the edited file would be {}; the limit is {}",
+                size_text(len as u64),
+                size_text(MAX_WRITE_BYTES as u64)
+            ))
+        }
+        None => {
+            return Err(format!(
+                "the edited file would exceed the limit of {}",
+                size_text(MAX_WRITE_BYTES as u64)
+            ))
+        }
+        _ => {}
+    }
     let next = if all {
         text.replace(old, new)
     } else {
         text.replacen(old, new, 1)
     };
-    if next.len() > MAX_WRITE_BYTES {
-        return Err(format!(
-            "the edited file would be {}; the limit is {}",
-            size_text(next.len() as u64),
-            size_text(MAX_WRITE_BYTES as u64)
-        ));
-    }
-    write_atomic(&r, &next)?;
+    check_cancel(cancel)?;
+    write_atomic(&r, &next, cancel)?;
     Ok(format!(
         "Replaced {} occurrence(s) in `{}`.",
         if all { count } else { 1 },
@@ -472,7 +668,7 @@ mod tests {
     use super::*;
 
     fn call(roots: &Roots, tool: &str, args: Value) -> PathResult<String> {
-        run(roots, tool, &args, 40_000)
+        run(roots, tool, &args, 40_000, &CancellationToken::new())
     }
 
     #[test]
@@ -506,7 +702,14 @@ mod tests {
         std::fs::write(ws.join("bin.dat"), [0u8, 159, 146, 150]).unwrap();
         let e = call(&t.roots, "read_file", json!({ "path": "bin.dat" })).unwrap_err();
         assert!(e.contains("binary") && e.contains("4 B"), "{e}");
-        let capped = run(&t.roots, "read_file", &json!({ "path": "long.txt" }), 2_000).unwrap();
+        let capped = run(
+            &t.roots,
+            "read_file",
+            &json!({ "path": "long.txt" }),
+            2_000,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         assert!(capped.chars().count() < 2_000 && capped.contains("continue"));
         assert!(call(&t.roots, "read_file", json!({})).is_err());
     }
@@ -599,6 +802,110 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replacement_preserves_permissions_and_starts_restrictive() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let target = t.base.join("ws/script.sh");
+        std::fs::write(&target, "echo old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        call(
+            &t.roots,
+            "edit_file",
+            json!({ "path": "script.sh", "old_string": "old", "new_string": "new" }),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o750,
+            "the executable and owner-only bits survived replacement"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "echo new\n");
+
+        call(
+            &t.roots,
+            "write_file",
+            json!({ "path": "fresh.txt", "content": "new" }),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(t.base.join("ws/fresh.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "new replacements are restrictive rather than umask-readable"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn atomic_replacement_preserves_macos_acls() {
+        let t = tree();
+        let target = t.base.join("ws/acl.txt");
+        std::fs::write(&target, "old").unwrap();
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "everyone deny write"])
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        call(
+            &t.roots,
+            "edit_file",
+            json!({ "path": "acl.txt", "old_string": "old", "new_string": "new" }),
+        )
+        .unwrap();
+        let listing = std::process::Command::new("ls")
+            .arg("-le")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let text = String::from_utf8(listing.stdout).unwrap();
+        assert!(text.contains("everyone deny write"), "{text}");
+    }
+
+    #[test]
+    fn edit_size_is_rejected_before_expanding_and_cancelled_writes_do_not_commit() {
+        let t = tree();
+        let target = t.base.join("ws/repeat.txt");
+        let original = "a".repeat(1_024);
+        std::fs::write(&target, &original).unwrap();
+        let huge_replacement = "x".repeat(3 * 1024 * 1024);
+        let err = call(
+            &t.roots,
+            "edit_file",
+            json!({
+                "path": "repeat.txt",
+                "old_string": "a",
+                "new_string": huge_replacement,
+                "replace_all": true,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("the limit is"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert_eq!(edited_len(usize::MAX - 10, 1, 10, 2), None);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            run(
+                &t.roots,
+                "write_file",
+                &json!({ "path": "cancelled.txt", "content": "x" }),
+                40_000,
+                &cancel,
+            )
+            .unwrap_err(),
+            "cancelled"
+        );
+        assert!(!t.base.join("ws/cancelled.txt").exists());
     }
 
     #[test]
