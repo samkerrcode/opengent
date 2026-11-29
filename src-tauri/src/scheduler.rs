@@ -132,6 +132,8 @@ pub async fn fire(
                 .services
                 .db
                 .spawn_job(move |c| chats_repo::delete_chat(c, chat_id));
+            let native = state.services.native.clone();
+            tauri::async_runtime::spawn_blocking(move || native.remove_workspace(chat_id));
             (
                 ScheduleOutcome::Failed {
                     message: e.to_string(),

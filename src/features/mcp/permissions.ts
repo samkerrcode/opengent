@@ -1,7 +1,8 @@
 // Agent tool permissions, edited in the agent editor and an agent chat's ⚒ Tools menu.
 // Rust resolves and enforces them (`mcp/permissions.rs`); these helpers only build the
 // `AgentServerAccess` the UI saves.
-import type { AgentServerAccess, McpServerView, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+import type { AgentServerAccess, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+import type { ToolSource } from "$features/native/native";
 
 /** What an agent starts with for a tool, copied from the connection. Allow carries over
  * only for read-only tools: agents can run unattended, so tools that may change things
@@ -13,7 +14,7 @@ export function snapshotPolicy(t: ToolInfo): ToolPolicy {
 
 /** The agent's access for a server, copied from the connection's current permissions.
  * New tools default to Ask. `prev` with a legacy allow-list keeps unlisted tools off. */
-export function snapshotAccess(s: McpServerView, prev?: AgentServerAccess | null): AgentServerAccess {
+export function snapshotAccess(s: ToolSource, prev?: AgentServerAccess | null): AgentServerAccess {
   const allow = prev?.tools ?? null;
   const policies: Record<string, ToolPolicy> = {};
   for (const t of s.tools) policies[t.name] = allow && !allow.includes(t.name) ? "block" : snapshotPolicy(t);
@@ -21,7 +22,7 @@ export function snapshotAccess(s: McpServerView, prev?: AgentServerAccess | null
 }
 
 /** Legacy access (no own permissions yet) converted to agent-owned permissions. */
-export function ownAccess(a: AgentServerAccess, s: McpServerView | undefined): AgentServerAccess {
+export function ownAccess(a: AgentServerAccess, s: ToolSource | undefined): AgentServerAccess {
   return a.default_policy === null && s ? snapshotAccess(s, a) : a;
 }
 
@@ -40,7 +41,7 @@ export function withTool(a: AgentServerAccess, t: ToolInfo, policy: ToolPolicy |
 }
 
 /** Tools the agent runs without asking, and how many of them aren't read-only. */
-export function allowedSummary(a: AgentServerAccess, s: McpServerView): { allowed: number; risky: number } {
+export function allowedSummary(a: AgentServerAccess, s: ToolSource): { allowed: number; risky: number } {
   let allowed = 0;
   let risky = 0;
   for (const t of s.tools) {

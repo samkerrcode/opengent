@@ -13,6 +13,7 @@ use agent_core::agents::ModelRef;
 use agent_core::config::{product, resolve_data_root, DataRoot};
 use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunId};
 use agent_core::mcp::{McpManager, McpStore};
+use agent_core::native::NativeTools;
 use agent_core::providers::registry::{ProviderStore, SIMULATED_PROVIDER_ID};
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
@@ -169,6 +170,7 @@ fn services(r: &DataRoot, db: Db) -> RunServices {
         ),
         coordinator: RunCoordinator::new(4, handle),
         settings: Arc::new(settings),
+        native: Arc::new(NativeTools::new(r)),
     }
 }
 

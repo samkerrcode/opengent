@@ -181,7 +181,7 @@
             ⚒ Tools{activeTools ? ` · ${activeTools}` : ""}
           </button>
           {#if toolsOpen}
-            <ToolsMenu {scope} {agent} {onopenconnections} onclose={() => (toolsOpen = false)} />
+            <ToolsMenu {scope} {agent} {chatId} {onopenconnections} onclose={() => (toolsOpen = false)} />
           {/if}
         </span>
       </div>

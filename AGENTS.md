@@ -26,6 +26,17 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/launcher.rs` – `launcher::launch` is the single run entry point for every host
   (interactive chats, `scheduler.rs` background runs, future CLI/SDK). Hosts pass already-created `RunServices`
   (owned by `AppState`) and a `RunSink`; startup policy (opening the DB, connecting MCP, runtime) stays in the host.
+- `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
+  `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
+  `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted
+  folder; canonical containment, so symlinks can't escape). Per-chat workspace `<data root>/workspaces/<chat id>/`
+  (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
+  only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
+  (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
+  first-party CSV/JSON table reader.
+- `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
+  (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
+  `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
@@ -33,6 +44,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need
   the exact schema) and the CLI loads `ProviderStore`/`McpStore`/`SettingsStore` with `load_read_only` (no writes, no
   pins, no accepted instructions). "One run per chat" is enforced in the database by `chats::start_turn`.
+  Runs get native tools through the shared launcher under the stored settings and permissions (no CLI flags).
   Results go to stdout only through `term::out` (never `print!`: it panics on a closed pipe), everything else through
   `term::note`; untrusted text shown on a terminal passes `term::sanitize`. A run's exit code comes from the stored
   reply (`chats::message_status`), and `run::Interrupt` (Ctrl-C, SIGTERM, SIGHUP) must be listening before anything is

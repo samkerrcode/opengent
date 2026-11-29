@@ -119,7 +119,12 @@ pub async fn delete_chat(state: State<'_, AppState>, id: ChatId) -> Result<(), E
         .call(move |c| repo::delete_chat(c, id))
         .await?;
     state.services.mcp.remove_scope(PermissionScope::Chat(id));
-    Ok(())
+    let native = state.services.native.clone();
+    super::blocking(move || {
+        native.remove_workspace(id);
+        Ok(())
+    })
+    .await
 }
 
 /// Opens the native file picker and imports the chosen files as immutable attachment

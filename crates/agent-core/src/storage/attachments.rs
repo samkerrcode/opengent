@@ -23,6 +23,7 @@ use ts_rs::TS;
 
 use super::db::{now_ms, sql_err};
 use crate::agent::context::{encode_base64, AttachmentContent, PageData};
+use crate::domain::ChatId;
 use crate::pdf::{
     self, PdfRasterizer, RenderOptions, RenderedPdf, PDF_MAGIC, PDF_MIME, RENDER_VERSION,
 };
@@ -554,6 +555,36 @@ impl AttachmentStore {
             .query_map(params![message_id], row_to_meta)
             .map_err(sql_err)?;
         rows.map(|r| r.map_err(sql_err)).collect()
+    }
+
+    /// Every attachment of a chat's messages, each once, oldest first (copied into the
+    /// chat's native tool workspace).
+    pub fn for_chat(&self, conn: &Connection, chat_id: ChatId) -> Result<Vec<AttachmentMeta>> {
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {META_COLUMNS} FROM attachments a WHERE a.id IN (
+                     SELECT ma.attachment_id FROM message_attachments ma
+                     JOIN messages m ON m.id = ma.message_id WHERE m.chat_id = ?1)
+                 ORDER BY a.created_at, a.id"
+            ))
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![chat_id.to_string()], row_to_meta)
+            .map_err(sql_err)?;
+        rows.map(|r| r.map_err(sql_err)).collect()
+    }
+
+    /// Writes the original file's bytes (integrity-checked) to `dest`, which must not
+    /// exist yet. File access only.
+    pub fn copy_original(&self, meta: &AttachmentMeta, dest: &Path) -> Result<()> {
+        use std::io::Write;
+        let bytes = self.read_bytes(meta)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        file.write_all(&bytes)?;
+        Ok(())
     }
 
     /// The rendered pages of a PDF in page order (empty for anything else). Only the

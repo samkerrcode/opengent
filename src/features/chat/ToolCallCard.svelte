@@ -1,6 +1,8 @@
 <script lang="ts">
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
+  import { isBuiltinCall } from "$features/native/native";
+  import { nativeStore } from "$features/native/native-store.svelte";
   import { chatStore } from "./chat-store.svelte";
   import type { ToolCallStatus } from "$lib/ipc/commands";
   import type { ToolSegment } from "$lib/state/run-reducer";
@@ -25,12 +27,15 @@
 
   // Server-declared hints for the approval prompt: looked up live so they reflect the
   // current tool definition. Untrusted metadata — informational only.
+  // Built-in tools carry their own (compiled-in) access.
   const info = $derived(
-    segment.call.server
-      ? mcpStore.servers
-          .find((s) => s.name === segment.call.server)
-          ?.tools.find((t) => t.name === segment.call.tool)
-      : undefined,
+    isBuiltinCall(segment.call, nativeStore.status)
+      ? nativeStore.status?.tools.find((t) => t.name === segment.call.tool)
+      : segment.call.server
+        ? mcpStore.servers
+            .find((s) => s.name === segment.call.server)
+            ?.tools.find((t) => t.name === segment.call.tool)
+        : undefined,
   );
 
   function pretty(v: unknown): string {
@@ -73,7 +78,9 @@
   const grantHint = $derived(
     agent
       ? `Saved to ${agent.name}'s tool permissions (change it in the agent editor or the ⚒ Tools menu).`
-      : "Saved for this chat only. Defaults for every chat are set in Connections.",
+      : isBuiltinCall(segment.call, nativeStore.status)
+        ? "Saved for this chat only. The default for every chat is set in Settings → Native tools."
+        : "Saved for this chat only. Defaults for every chat are set in Connections.",
   );
 
   function decide(decision: "allow_once" | "always_allow" | "deny") {

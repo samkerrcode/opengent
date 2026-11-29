@@ -52,8 +52,12 @@ import type { ModelRef } from "$lib/generated/bindings/ModelRef";
 import type { Recurrence } from "$lib/generated/bindings/Recurrence";
 import type { ScheduleInput } from "$lib/generated/bindings/ScheduleInput";
 import type { ScheduleOutcome } from "$lib/generated/bindings/ScheduleOutcome";
+import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
+import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
 
 export type {
+  NativeFolder,
+  NativeToolsStatus,
   Agent,
   AgentInput,
   AgentSchedule,
@@ -207,6 +211,17 @@ export const commands = {
   setToolSettings: (settings: ToolSettings) => invoke<void>("set_tool_settings", { settings }),
   resolveToolApproval: (runId: RunId, callId: string, decision: ApprovalDecision) =>
     invoke<boolean>("resolve_tool_approval", { runId, callId, decision }),
+
+  // Built-in native tools. Folders are picked natively and named by alias, never by path.
+  getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
+  listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
+  /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
+  addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),
+  setNativeFolderWritable: (scope: PermissionScope, name: string, writable: boolean) =>
+    invoke<NativeFolder[]>("set_native_folder_writable", { scope, name, writable }),
+  removeNativeFolder: (scope: PermissionScope, name: string) =>
+    invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
+  openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

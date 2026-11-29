@@ -1,0 +1,252 @@
+//! Built-in ("native") tools: first-party file tools that work with no MCP server.
+//!
+//! Every run gets a private per-chat workspace (`<data root>/workspaces/<chat id>/`, with the
+//! chat's attachments copied into `inputs/`), plus folders the user granted with the native
+//! folder picker — per plain chat (`chats.native_tools`) or per agent (its config). Models
+//! only ever see relative paths: `notes.txt` is in the workspace, `@<alias>/src/x.rs` is in a
+//! granted folder. `paths` is the single resolver every tool goes through.
+//!
+//! Permissions use the regular scopes (`mcp::permissions`) under the reserved server id
+//! `NATIVE_SERVER_ID`; the global default comes from Settings → Native tools.
+
+mod files;
+mod folders;
+mod host;
+mod paths;
+pub mod preview;
+mod workspace;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::config::DataRoot;
+use crate::domain::ChatId;
+use crate::mcp::{PermissionScope, ToolInfo};
+use crate::settings::NativeToolsSettings;
+use crate::storage::agents as agents_repo;
+use crate::storage::chats as chats_repo;
+use crate::Result;
+
+pub use folders::MAX_FOLDERS;
+pub(crate) use host::BuiltinHost;
+pub use host::{scoped_view, BuiltinBrief};
+
+/// Reserved server id of the built-in file tools in permission scopes.
+pub const NATIVE_SERVER_ID: &str = "builtin:native";
+/// Reserved for the artifacts tools (not offered yet).
+pub const ARTIFACTS_SERVER_ID: &str = "builtin:artifacts";
+/// How the built-in tools are labeled to the user and the model.
+pub const NATIVE_DISPLAY_NAME: &str = "Native tools";
+
+/// Model-facing names that MCP tools may never take, including ones later built-ins will use.
+pub const RESERVED_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_files",
+    "preview_data",
+    "run_command",
+    "create_chart",
+];
+
+/// Server ids that belong to built-in tools rather than MCP connections.
+pub fn is_reserved_server(id: &str) -> bool {
+    id == NATIVE_SERVER_ID || id == ARTIFACTS_SERVER_ID
+}
+
+/// Folders a chat's or agent's native tools may use besides the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NativeToolsConfig {
+    #[serde(default)]
+    pub folders: Vec<NativeFolder>,
+}
+
+/// A user-granted folder. Picked natively, so `path` never comes from the webview; the
+/// model only sees `@<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NativeFolder {
+    /// Alias the model addresses it by (`@name/...`), unique in its scope.
+    pub name: String,
+    /// Canonical absolute path, as validated when granted.
+    pub path: String,
+    /// Write tools may change files in it; read-only otherwise.
+    pub writable: bool,
+}
+
+/// A scope's folders: an agent's, or a plain chat's (an agent chat uses its agent's).
+pub fn load_config(
+    conn: &rusqlite::Connection,
+    scope: PermissionScope,
+) -> Result<NativeToolsConfig> {
+    match scope {
+        PermissionScope::Agent(id) => Ok(agents_repo::get_agent(conn, id)?.native_tools),
+        PermissionScope::Chat(id) => {
+            if chats_repo::get_summary(conn, id)?.agent_id.is_some() {
+                return Err(crate::Error::InvalidInput(
+                    "an agent chat uses its agent's folders".into(),
+                ));
+            }
+            Ok(chats_repo::get_native_tools(conn, id)?.unwrap_or_default())
+        }
+    }
+}
+
+/// Stores a scope's folders (validated by the caller).
+pub fn store_config(
+    conn: &rusqlite::Connection,
+    scope: PermissionScope,
+    config: NativeToolsConfig,
+) -> Result<()> {
+    match scope {
+        PermissionScope::Agent(id) => {
+            agents_repo::set_agent_native_tools(conn, id, config).map(|_| ())
+        }
+        PermissionScope::Chat(id) => chats_repo::set_native_tools(conn, id, &config),
+    }
+}
+
+/// What the Tools menu and Settings show about the built-in tools.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct NativeToolsStatus {
+    /// Turned on in Settings → Native tools.
+    pub enabled: bool,
+    pub server_id: String,
+    pub name: String,
+    /// Each tool with the Settings default policy.
+    pub tools: Vec<ToolInfo>,
+    /// Where chat workspaces live (shown in Settings).
+    pub workspaces_dir: String,
+}
+
+/// Process-wide native tool service: where workspaces live and what folders may never be
+/// granted. Cheap to share; holds no per-run state.
+pub struct NativeTools {
+    workspaces: PathBuf,
+    /// Canonical data root: neither it, anything inside it nor any ancestor may be granted.
+    data_root: PathBuf,
+    /// Canonical home directory (if known): it and its ancestors may not be granted.
+    home: Option<PathBuf>,
+}
+
+impl NativeTools {
+    pub fn new(root: &DataRoot) -> Self {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        Self {
+            workspaces: canonical(&root.workspaces_dir()),
+            data_root: canonical(root.path()),
+            home: dirs::home_dir().map(|h| canonical(&h)),
+        }
+    }
+
+    pub fn workspaces_dir(&self) -> &Path {
+        &self.workspaces
+    }
+
+    /// The chat's workspace directory (it may not exist yet).
+    pub fn workspace_path(&self, chat_id: ChatId) -> PathBuf {
+        self.workspaces.join(chat_id.to_string())
+    }
+
+    pub fn status(&self, settings: &NativeToolsSettings) -> NativeToolsStatus {
+        NativeToolsStatus {
+            enabled: settings.enabled,
+            server_id: NATIVE_SERVER_ID.into(),
+            name: NATIVE_DISPLAY_NAME.into(),
+            tools: files::TOOLS
+                .iter()
+                .map(|t| ToolInfo {
+                    name: t.name.into(),
+                    exposed: t.name.into(),
+                    title: Some(t.title.into()),
+                    description: Some(t.description.into()),
+                    policy: settings.default_policy,
+                    access: t.access,
+                    changed: false,
+                })
+                .collect(),
+            workspaces_dir: self.workspaces.display().to_string(),
+        }
+    }
+
+    /// Validates a folder the user picked and returns it with a unique alias; `existing`
+    /// is the scope's current list.
+    pub fn validate_grant(&self, path: &Path, existing: &[NativeFolder]) -> Result<NativeFolder> {
+        folders::validate_grant(self, path, existing)
+    }
+
+    /// Re-validates a scope's folders at run start. A folder that no longer passes is left
+    /// out with a notice for the user.
+    pub(crate) fn roots_for(&self, config: &NativeToolsConfig) -> (Vec<paths::Root>, Vec<String>) {
+        let mut roots = Vec::new();
+        let mut notices = Vec::new();
+        for f in &config.folders {
+            match folders::revalidate(self, f) {
+                Ok(path) => roots.push(paths::Root {
+                    alias: Some(f.name.clone()),
+                    path,
+                    writable: f.writable,
+                }),
+                Err(e) => notices.push(format!(
+                    "Folder @{} was left out of native tools for this run: {}.",
+                    f.name,
+                    match e {
+                        crate::Error::InvalidInput(m) => m,
+                        e => e.to_string(),
+                    }
+                )),
+            }
+        }
+        (roots, notices)
+    }
+
+    /// Creates the chat's workspace (and `inputs/`) if needed. Returns its canonical path.
+    pub fn ensure_workspace(&self, chat_id: ChatId) -> Result<PathBuf> {
+        workspace::ensure(self, chat_id)
+    }
+
+    /// Deletes a chat's workspace; best effort.
+    pub fn remove_workspace(&self, chat_id: ChatId) {
+        workspace::remove(self, chat_id)
+    }
+
+    /// Removes workspaces of chats that no longer exist. Only directories named like a chat
+    /// id are touched.
+    pub fn prune_orphans(&self, live: &HashSet<ChatId>) {
+        workspace::prune_orphans(self, live)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::config::resolve_data_root;
+
+    /// A temp data root plus the service over it; the directory is removed on drop.
+    pub struct Fixture {
+        pub native: NativeTools,
+        pub root: DataRoot,
+        pub tmp: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    pub fn fixture() -> Fixture {
+        let tmp = std::env::temp_dir().join(format!("opengent-native-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp.join("data"))).unwrap();
+        Fixture {
+            native: NativeTools::new(&root),
+            root,
+            tmp: std::fs::canonicalize(&tmp).unwrap(),
+        }
+    }
+}

@@ -1118,3 +1118,30 @@ async fn an_interrupt_while_connecting_stops_before_anything_is_stored() {
         .unwrap();
     assert!(chats.is_empty(), "nothing was stored");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tools_run_under_the_stored_settings() {
+    let app = App::new().await;
+    let model = app.model();
+    // Off by default: nothing built-in is offered.
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(tool_statuses(&events(&o)).is_empty());
+    assert!(app.offered.lock().unwrap()[0].is_empty());
+
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": { "enabled": true } }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(tool_statuses(&events(&o)), vec![ToolCallStatus::Completed]);
+    let offered = app.offered.lock().unwrap()[1].clone();
+    assert!(offered.iter().any(|t| t == "write_file"), "{offered:?}");
+    let chat = chat_of(&o);
+    assert!(app.r.root.workspaces_dir().join(chat.to_string()).is_dir());
+}

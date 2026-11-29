@@ -400,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn builtin_ids_work_like_any_server_in_scopes() {
+        use crate::native::{is_reserved_server, NATIVE_SERVER_ID};
+        let mut o = ChatToolOverrides::default();
+        o.set_server_off(NATIVE_SERVER_ID, true);
+        o.set_tool(NATIVE_SERVER_ID, "write_file", Some(Ask));
+        let v = o.validated(|s| s == "fs" || is_reserved_server(s)).unwrap();
+        assert!(v.servers[NATIVE_SERVER_ID].off);
+        assert!(!ScopePolicies::Chat(v).allows_server(NATIVE_SERVER_ID));
+
+        let mut a = access(NATIVE_SERVER_ID);
+        a.default_policy = Some(AlwaysAllow);
+        a.policies.insert("write_file".into(), Ask);
+        let p = agent(vec![a]);
+        assert_eq!(
+            p.resolve(NATIVE_SERVER_ID, "read_file", Ask)
+                .unwrap()
+                .policy,
+            AlwaysAllow
+        );
+        assert_eq!(
+            p.resolve(NATIVE_SERVER_ID, "write_file", AlwaysAllow)
+                .unwrap()
+                .policy,
+            Ask
+        );
+        assert!(agent(vec![])
+            .resolve(NATIVE_SERVER_ID, "read_file", AlwaysAllow)
+            .is_none());
+    }
+
+    #[test]
     fn overrides_validation_drops_unknown_and_bounds_names() {
         let mut o = ChatToolOverrides::default();
         o.set_tool("fs", " read ", Some(Ask));

@@ -9,6 +9,7 @@ pub mod environment;
 pub mod launcher;
 mod recorder;
 pub mod tools;
+mod toolset;
 
 pub use coordinator::FallbackModel;
 pub use coordinator::{RunCoordinator, RunRequest, RunSink};

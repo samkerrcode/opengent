@@ -20,6 +20,7 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::config::{write_private, DataRoot};
+use crate::domain::ToolPolicy;
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -32,6 +33,28 @@ const VERSION: u16 = 1;
 pub struct Settings {
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
+    pub native_tools: NativeToolsSettings,
+}
+
+/// Settings → Native tools: the built-in file tools (`crate::native`). Read live at every
+/// tool dispatch, so turning them off also stops calls in running chats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct NativeToolsSettings {
+    /// Off until the user turns them on: tool calls send file contents to the provider.
+    pub enabled: bool,
+    /// Policy of each built-in tool a chat or agent hasn't set itself (Allow or Ask).
+    pub default_policy: ToolPolicy,
+}
+
+impl Default for NativeToolsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_policy: ToolPolicy::AlwaysAllow,
+        }
+    }
 }
 
 /// Settings → General. Its About group is read-only (`get_app_info`).
@@ -81,7 +104,19 @@ trait Validate {
 impl Validate for Settings {
     fn validate(&self) -> Result<()> {
         self.general.validate()?;
-        self.appearance.validate()
+        self.appearance.validate()?;
+        self.native_tools.validate()
+    }
+}
+
+impl Validate for NativeToolsSettings {
+    fn validate(&self) -> Result<()> {
+        if self.default_policy == ToolPolicy::Block {
+            return Err(Error::InvalidInput(
+                "the native tools default must be Allow or Ask".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -369,6 +404,7 @@ mod tests {
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
         expected["appearance"] = json!({ "theme": "system" });
+        expected["native_tools"] = json!({ "enabled": false, "default_policy": "always_allow" });
         assert_eq!(on_disk, expected);
         assert_eq!(SettingsStore::load(&root).unwrap().get(), store.get());
         assert!(store.update(&json!({ "general": { "nope": 1 } })).is_err());
@@ -503,6 +539,29 @@ mod tests {
                 "accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn native_tools_default_off_and_reject_a_block_default() {
+        let base = Settings::default();
+        assert!(!base.native_tools.enabled);
+        assert_eq!(base.native_tools.default_policy, ToolPolicy::AlwaysAllow);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.native_tools, NativeToolsSettings::default());
+        let next = apply_patch(
+            &base,
+            &json!({ "native_tools": { "enabled": true, "default_policy": "ask" } }),
+        )
+        .unwrap();
+        assert!(next.native_tools.enabled);
+        assert_eq!(next.native_tools.default_policy, ToolPolicy::Ask);
+        assert!(matches!(
+            apply_patch(
+                &base,
+                &json!({ "native_tools": { "default_policy": "block" } })
+            ),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]

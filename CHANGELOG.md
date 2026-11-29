@@ -16,6 +16,15 @@ under *Unreleased*.
 
 ### Added
 
+- **Tools**: Built-in native tools that work without any MCP server: `read_file`,
+  `list_files`, `preview_data` (CSV, TSV, JSON, JSON Lines), `write_file` and `edit_file`.
+  Each chat gets a private workspace with copies of its attachments in `inputs/`, and you can
+  grant folders (read-only or read-write) from the ⚒ Tools menu or, for agents, the agent
+  editor. Paths are relative and can't leave the workspace or a granted folder. Turn them on
+  in the new *Settings → Native tools* section, which also sets their default permission;
+  agents use them only when you add them — see the
+  [feature guide](docs/features.md#native-tools--workspace).
+
 - **Platform**: An `opengent` command line for headless use: list models and MCP connections,
   run a prompt or an agent (reply on stdout, or run events as JSON lines), choose a chat's
   servers and tools with `--mcp` / `--tool` / `--no-mcp`, and add, list or remove agent
@@ -46,6 +55,9 @@ under *Unreleased*.
   storage so Grok keeps its earlier thinking across turns and tool calls.
 
 ### Changed
+
+- **Chat**: Deleting a chat also deletes its native tools workspace (the files tools wrote
+  and the copies of its attachments).
 
 - **Platform**: ⌘, / Ctrl+, opens Settings instead of Providers; Providers is one click away
   in its list and keeps its own sidebar button. Tab now stays inside open dialogs, and closing

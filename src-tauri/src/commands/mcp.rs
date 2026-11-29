@@ -8,6 +8,7 @@ use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerInput, McpServerView, PermissionScope, ScopePolicies,
     ScopedServerView,
 };
+use agent_core::native;
 use agent_core::storage::agents as agents_repo;
 use agent_core::storage::chats as chats_repo;
 use agent_core::Error;
@@ -238,11 +239,25 @@ pub async fn list_tool_permissions(
 ) -> Result<Vec<ScopedServerView>, Error> {
     let policies = load_scope(&state, scope).await?;
     state.services.mcp.set_scope(scope, policies);
-    Ok(state.services.mcp.list_scoped(&scope))
+    let mut views = state.services.mcp.list_scoped(&scope);
+    views.push(native::scoped_view(
+        &state.services.mcp,
+        &scope,
+        &state.services.settings,
+    ));
+    Ok(views)
 }
 
 fn known_server(state: &AppState, server_id: &str) -> Result<(), Error> {
     state.services.mcp.store().get(server_id).map(|_| ())
+}
+
+/// A configured connection, or the built-in native tools — what a scope can hold.
+fn known_scope_server(state: &AppState, server_id: &str) -> Result<(), Error> {
+    if server_id == native::NATIVE_SERVER_ID {
+        return Ok(());
+    }
+    known_server(state, server_id)
 }
 
 /// Read-modify-write of a chat's overrides; the change applies to the chat's next tool
@@ -252,7 +267,7 @@ async fn update_chat_overrides(
     chat_id: ChatId,
     edit: impl FnOnce(&mut ChatToolOverrides) + Send + 'static,
 ) -> Result<(), Error> {
-    let known: Vec<String> = state
+    let mut known: Vec<String> = state
         .services
         .mcp
         .store()
@@ -260,6 +275,7 @@ async fn update_chat_overrides(
         .into_iter()
         .map(|s| s.id)
         .collect();
+    known.push(native::NATIVE_SERVER_ID.into());
     let overrides = state
         .services
         .db
@@ -286,7 +302,7 @@ pub async fn set_chat_server_enabled(
     server_id: String,
     enabled: bool,
 ) -> Result<(), Error> {
-    known_server(&state, &server_id)?;
+    known_scope_server(&state, &server_id)?;
     update_chat_overrides(&state, chat_id, move |o| {
         o.set_server_off(&server_id, !enabled)
     })
@@ -302,7 +318,7 @@ pub async fn set_chat_tool_policy(
     tool: String,
     policy: Option<ToolPolicy>,
 ) -> Result<(), Error> {
-    known_server(&state, &server_id)?;
+    known_scope_server(&state, &server_id)?;
     let tool = clean_tool_name(&tool)?;
     update_chat_overrides(&state, chat_id, move |o| {
         o.set_tool(&server_id, &tool, policy)
@@ -330,7 +346,7 @@ pub async fn set_agent_server_access(
     server_id: String,
     access: Option<AgentServerAccess>,
 ) -> Result<Agent, Error> {
-    known_server(&state, &server_id)?;
+    known_scope_server(&state, &server_id)?;
     if access.as_ref().is_some_and(|a| a.server_id != server_id) {
         return Err(Error::InvalidInput("server id mismatch".into()));
     }

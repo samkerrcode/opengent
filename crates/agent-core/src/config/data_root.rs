@@ -25,6 +25,11 @@ impl DataRoot {
         self.path.join("logs")
     }
 
+    /// Per-chat native tool workspaces (`workspaces/<chat id>/`).
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.path.join("workspaces")
+    }
+
     pub fn database_path(&self) -> PathBuf {
         self.path.join("data.sqlite3")
     }
@@ -65,13 +70,13 @@ pub fn resolve_data_root(override_path: Option<&Path>) -> Result<DataRoot> {
         },
     };
     create_private_dir(&path)?;
-    for sub in ["attachments", "cache", "logs"] {
+    for sub in ["attachments", "cache", "logs", "workspaces"] {
         create_private_dir(&path.join(sub))?;
     }
     Ok(DataRoot { path })
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -115,6 +120,7 @@ mod tests {
         assert!(root.attachments_dir().is_dir());
         assert!(root.cache_dir().is_dir());
         assert!(root.logs_dir().is_dir());
+        assert!(root.workspaces_dir().is_dir());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

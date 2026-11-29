@@ -13,11 +13,13 @@
   import Switch from "$lib/components/Switch.svelte";
   import { allowedSummary, ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "$features/mcp/permissions";
   import { statusText } from "$features/mcp/connection";
+  import { nativeSource, NATIVE_SERVER_ID, type ToolSource } from "$features/native/native";
+  import { nativeStore } from "$features/native/native-store.svelte";
+  import NativeFolders from "$features/native/NativeFolders.svelte";
   import {
     describeError,
     type Agent,
     type AgentServerAccess,
-    type McpServerView,
     type ModelRef,
     type ToolInfo,
     type ToolPolicy,
@@ -42,14 +44,17 @@
   let defaultModel = $state<ModelRef | null>(initialModel());
   let fallbackModel = $state<ModelRef | null>(initial?.fallback_model ? { ...initial.fallback_model } : null);
   let systemPrompt = $state(initial?.system_prompt ?? "");
+  // The built-in tools, as one more tool source next to the MCP servers.
+  const native = $derived(nativeStore.status ? nativeSource(nativeStore.status) : null);
+  function sourceFor(id: string): ToolSource | undefined {
+    return id === NATIVE_SERVER_ID ? (native ?? undefined) : mcpStore.servers.find((s) => s.id === id);
+  }
+
   // Legacy agents (no own permissions yet) are converted from the connection's current
   // permissions on open; saving persists the conversion.
   function seed(agent: Agent | null): Record<string, ServerSel> {
     return Object.fromEntries(
-      (agent?.servers ?? []).map((a) => [
-        a.server_id,
-        { on: true, access: ownAccess(a, mcpStore.servers.find((s) => s.id === a.server_id)) },
-      ]),
+      (agent?.servers ?? []).map((a) => [a.server_id, { on: true, access: ownAccess(a, sourceFor(a.server_id)) }]),
     );
   }
 
@@ -70,7 +75,7 @@
   const MAX_PROMPT = 32 * 1024;
   const canSave = $derived(name.trim().length > 0 && defaultModel !== null && !busy);
 
-  function toggleServer(s: McpServerView, on: boolean) {
+  function toggleServer(s: ToolSource, on: boolean) {
     toolsDirty = true;
     const cur = selection[s.id];
     if (cur) cur.on = on;
@@ -78,35 +83,37 @@
     if (on && openTools === null) openTools = s.id;
   }
 
-  function editTool(s: McpServerView, t: ToolInfo, policy: ToolPolicy | "on") {
+  function editTool(s: ToolSource, t: ToolInfo, policy: ToolPolicy | "on") {
     const cur = selection[s.id];
     if (!cur) return;
     toolsDirty = true;
     cur.access = withTool(cur.access, t, policy);
   }
 
-  function setNewTools(s: McpServerView, policy: ToolPolicy) {
+  function setNewTools(s: ToolSource, policy: ToolPolicy) {
     const cur = selection[s.id];
     if (!cur) return;
     toolsDirty = true;
     cur.access = { ...cur.access, default_policy: policy };
   }
 
-  function resetServer(s: McpServerView) {
+  function resetServer(s: ToolSource) {
     toolsDirty = true;
     selection[s.id] = { on: true, access: snapshotAccess(s) };
   }
 
-  function selectedCount(s: McpServerView, a: AgentServerAccess): string {
+  function selectedCount(s: ToolSource, a: AgentServerAccess): string {
     const usable = s.tools.filter((t) => t.policy !== "block");
     const on = usable.filter((t) => toolOn(a, t.name)).length;
     return usable.length ? `${on} of ${usable.length} tools on` : "";
   }
 
   function servers(): AgentServerAccess[] {
-    return mcpStore.servers
-      .filter((s) => selection[s.id]?.on)
-      .map((s) => ({ ...selection[s.id]!.access, policies: { ...selection[s.id]!.access.policies } }));
+    // A built-in entry is kept even before the native status has loaded.
+    const ids = [NATIVE_SERVER_ID, ...mcpStore.servers.map((s) => s.id)];
+    return ids
+      .filter((id) => selection[id]?.on)
+      .map((id) => ({ ...selection[id]!.access, policies: { ...selection[id]!.access.policies } }));
   }
 
   async function save(thenChat: boolean) {
@@ -211,15 +218,76 @@
         <h2>Tools</h2>
         <button type="button" class="btn-ghost btn-sm" onclick={onopenconnections}>Manage connections…</button>
       </div>
-      {#if mcpStore.servers.length === 0}
-        <p class="hint">No MCP servers are connected yet. Add one under Connections to give this agent tools — or leave it as a chat-only agent.</p>
-      {:else}
-        <p class="hint">
-          Choose the connections and tools this agent may use, and whether each runs without asking. Permissions here apply
-          only to this agent. Adding a connection copies its defaults from Connections — read-only tools keep <em>Allow</em>,
-          everything else starts at <em>Ask</em> because agents can run unattended. Tools disabled in Connections stay disabled.
-        </p>
-        <ul class="servers">
+      {#snippet toolEditor(s: ToolSource, cur: ServerSel, resetTitle: string, resetLabel: string)}
+        <div class="tools">
+          {#each s.tools as t (t.name)}
+            {@const on = toolOn(cur.access, t.name)}
+            <div class="tool" class:off={t.policy === "block" || !on} title={t.description ?? t.name}>
+              {#if t.policy === "block"}
+                <span class="tname">{t.title ?? t.name}</span>
+                <ToolAccessBadge access={t.access} />
+                <span class="tag" title="Disabled in Connections — it stays disabled for every chat and agent">disabled in Connections</span>
+              {:else}
+                <Switch small checked={on} label="Use {t.name}" onchange={(v) => editTool(s, t, v ? "on" : "block")} />
+                <span class="tname">{t.title ?? t.name}</span>
+                <ToolAccessBadge access={t.access} />
+                {#if on}
+                  <ToolPolicySelect value={toolPolicy(cur.access, t.name)} allowDisable={false} label="Permission for {t.name}" onchange={(p) => editTool(s, t, p)} />
+                {/if}
+              {/if}
+            </div>
+          {:else}
+            <p class="hint">Connect this server (Connections → Save &amp; test) to list its tools.</p>
+          {/each}
+        </div>
+        <div class="toolacts">
+          <button type="button" class="btn-ghost btn-sm" onclick={() => resetServer(s)} title={resetTitle}>{resetLabel}</button>
+          <button type="button" class="btn-ghost btn-sm" onclick={() => (openTools = null)}>Done</button>
+        </div>
+      {/snippet}
+      <p class="hint">
+        Choose the tools this agent may use, and whether each runs without asking. Permissions here apply only to this
+        agent. Adding tools copies their defaults — read-only tools keep <em>Allow</em>, everything else starts at
+        <em>Ask</em> because agents can run unattended. Tools disabled in Connections stay disabled.
+      </p>
+      <ul class="servers">
+        {#if native && nativeStore.status}
+          {@const cur = selection[native.id]}
+          {@const sum = cur ? allowedSummary(cur.access, native) : null}
+          <li class="server" class:on={cur?.on}>
+            <div class="srow">
+              <Switch checked={cur?.on ?? false} onchange={(v) => toggleServer(native, v)}>
+                <span class="sname">{nativeStore.status.name}</span>
+              </Switch>
+              <span class="sstatus">{nativeStore.status.enabled ? "built-in file tools" : "off in Settings"}</span>
+              {#if cur?.on}<span class="scount">{selectedCount(native, cur.access)}</span>{/if}
+            </div>
+            {#if cur?.on}
+              {#if !nativeStore.status.enabled}
+                <p class="hint indent">
+                  Native tools are turned off app-wide, so the agent can't use them. <button type="button" class="linkish" onclick={() => nav.openSettings("native_tools")}>Enable them in Settings…</button>
+                </p>
+              {/if}
+              {#if sum?.allowed}
+                <p class="hint indent" class:warn={sum.risky > 0}>
+                  {sum.allowed} tool{sum.allowed === 1 ? "" : "s"} run without asking{sum.risky ? ` — ${sum.risky} of them can make changes` : ""}.
+                </p>
+              {/if}
+              {#if openTools === native.id}
+                {@render toolEditor(native, cur, "Copy the default permissions from Settings again", "Reset to defaults")}
+              {:else}
+                <button type="button" class="btn-ghost btn-sm expand" onclick={() => (openTools = native.id)}>Edit tools &amp; permissions…</button>
+              {/if}
+              <div class="indent">
+                {#if existing}
+                  <NativeFolders scope={{ kind: "agent", id: existing.id }} />
+                {:else}
+                  <p class="hint">Create the agent first, then grant it folders. Every chat already has its own workspace.</p>
+                {/if}
+              </div>
+            {/if}
+          </li>
+        {/if}
           {#each mcpStore.servers as s (s.id)}
             {@const cur = selection[s.id]}
             {@const sum = cur ? allowedSummary(cur.access, s) : null}
@@ -258,38 +326,16 @@
                   </p>
                 {/if}
                 {#if openTools === s.id}
-                  <div class="tools">
-                    {#each s.tools as t (t.name)}
-                      {@const on = toolOn(cur.access, t.name)}
-                      <div class="tool" class:off={t.policy === "block" || !on} title={t.description ?? t.name}>
-                        {#if t.policy === "block"}
-                          <span class="tname">{t.title ?? t.name}</span>
-                          <ToolAccessBadge access={t.access} />
-                          <span class="tag" title="Disabled in Connections — it stays disabled for every chat and agent">disabled in Connections</span>
-                        {:else}
-                          <Switch small checked={on} label="Use {t.name}" onchange={(v) => editTool(s, t, v ? "on" : "block")} />
-                          <span class="tname">{t.title ?? t.name}</span>
-                          <ToolAccessBadge access={t.access} />
-                          {#if on}
-                            <ToolPolicySelect value={toolPolicy(cur.access, t.name)} allowDisable={false} label="Permission for {t.name}" onchange={(p) => editTool(s, t, p)} />
-                          {/if}
-                        {/if}
-                      </div>
-                    {:else}
-                      <p class="hint">Connect this server (Connections → Save &amp; test) to list its tools.</p>
-                    {/each}
-                  </div>
-                  <div class="toolacts">
-                    <button type="button" class="btn-ghost btn-sm" onclick={() => resetServer(s)} title="Copy the current permissions from Connections again">Reset to connection defaults</button>
-                    <button type="button" class="btn-ghost btn-sm" onclick={() => (openTools = null)}>Done</button>
-                  </div>
+                  {@render toolEditor(s, cur, "Copy the current permissions from Connections again", "Reset to connection defaults")}
                 {:else}
                   <button type="button" class="btn-ghost btn-sm expand" onclick={() => (openTools = s.id)}>Edit tools &amp; permissions…</button>
                 {/if}
               {/if}
             </li>
           {/each}
-        </ul>
+      </ul>
+      {#if mcpStore.servers.length === 0}
+        <p class="hint">No MCP servers are connected yet. Add one under Connections to give this agent more tools.</p>
       {/if}
     </section>
 

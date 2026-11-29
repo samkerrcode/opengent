@@ -36,12 +36,11 @@ use super::oauth::{
 use super::permissions::{PermissionScope, PinSource, ScopePolicies};
 use super::server_meta::{InstructionsStatus, ServerIcon, ServerInstructions, ServerMeta};
 use super::{client_config, StdioServerSpec};
-use crate::agent::context::{estimate_tokens, tools_prompt, ServerBrief};
-use crate::agent::tools::{
-    resolve_on_demand, RunTools, ToolEntry, ToolFuture, ToolHost, ToolNamer, ToolOutput,
-};
+use crate::agent::context::{estimate_tokens, ServerBrief};
+use crate::agent::tools::{ToolEntry, ToolFuture, ToolHost, ToolNamer, ToolOutput, ToolSettings};
 use crate::config::product;
-use crate::domain::{Message, ToolAccess, ToolPolicy};
+use crate::domain::{ToolAccess, ToolPolicy};
+use crate::native::is_reserved_server;
 use crate::providers::ToolSpec;
 
 /// Wait for the MCP handshake + initial `tools/list` before marking a server connected.
@@ -437,7 +436,7 @@ impl McpManager {
         self.store.forget_scope(&scope.key());
     }
 
-    fn scope_policies(&self, scope: &PermissionScope) -> ScopePolicies {
+    pub(crate) fn scope_policies(&self, scope: &PermissionScope) -> ScopePolicies {
         self.scopes
             .lock()
             .expect("scopes lock")
@@ -477,7 +476,14 @@ impl McpManager {
 
     /// Approval-card grant in a scope: updates the live permissions, pins the definition
     /// the user just approved, and hands the scope to the grant hook for persistence.
-    fn grant(&self, scope: &PermissionScope, server_id: &str, tool: &str, policy: ToolPolicy) {
+    /// Built-in tools are compiled in, so their grants need no pin.
+    pub(crate) fn grant(
+        &self,
+        scope: &PermissionScope,
+        server_id: &str,
+        tool: &str,
+        policy: ToolPolicy,
+    ) {
         let updated = {
             let mut scopes = self.scopes.lock().expect("scopes lock");
             scopes
@@ -488,7 +494,7 @@ impl McpManager {
             tracing::warn!(scope = %scope, "grant for an unknown scope ignored");
             return;
         };
-        if policy == ToolPolicy::AlwaysAllow {
+        if policy == ToolPolicy::AlwaysAllow && !is_reserved_server(server_id) {
             self.store.pin_scoped(
                 &scope.key(),
                 server_id,
@@ -1540,27 +1546,25 @@ impl McpManager {
         })
     }
 
-    /// The run-facing snapshot: a catalog of non-blocked tools from connected, enabled
-    /// servers plus the system-prompt addition and the estimated definition cost.
-    /// `history` restores the on-demand loaded set. `scope` (the run's chat or agent, which
-    /// must be installed with `set_scope`) decides which servers/tools are offered and
-    /// their policies; calls are checked again against it at dispatch. Returns `None` when
-    /// nothing is callable.
-    pub fn prepare_tools(
-        self: &Arc<Self>,
-        history: &[Message],
-        context_window: u32,
-        scope: &PermissionScope,
-    ) -> Option<(RunTools, String, u32)> {
+    /// The MCP side of a run's tool snapshot: non-blocked tools from connected, enabled
+    /// servers, their prompt briefs and the names of disabled ones. `scope` (the run's chat
+    /// or agent, which must be installed with `set_scope`) decides which servers/tools are
+    /// offered and their policies; calls are checked again against it at dispatch. Tools
+    /// are named through `namer` in config order so names stay stable across turns.
+    pub(crate) fn collect_tools(&self, scope: &PermissionScope, namer: &mut ToolNamer) -> McpTools {
         let policies = self.scope_policies(scope);
-        if matches!(&policies, ScopePolicies::Agent(s) if s.is_empty()) {
-            return None;
-        }
         let settings = self.store.settings();
         let mut catalog = Vec::new();
         let mut briefs = Vec::new();
         let mut all_disabled = Vec::new();
-        let mut namer = ToolNamer::new();
+        if matches!(&policies, ScopePolicies::Agent(s) if s.is_empty()) {
+            return McpTools {
+                entries: catalog,
+                briefs,
+                disabled: all_disabled,
+                settings,
+            };
+        }
         {
             let inner = self.inner.lock().expect("mcp lock");
             for config in self.store.list() {
@@ -1661,26 +1665,30 @@ impl McpManager {
                 });
             }
         }
-        if catalog.is_empty() {
-            return None;
+        McpTools {
+            entries: catalog,
+            briefs,
+            disabled: all_disabled,
+            settings,
         }
-        let on_demand = resolve_on_demand(&settings, &catalog, context_window);
-        let host = ScopedHost {
-            mcp: Arc::clone(self),
-            scope: *scope,
-        };
-        let tools = RunTools::new(
-            Arc::new(host) as Arc<dyn ToolHost>,
-            catalog,
-            on_demand,
-            settings.search_limit as usize,
-            history,
-            context_window,
-        )
-        .with_disabled(all_disabled);
-        let def_tokens = tools.definition_tokens();
-        Some((tools, tools_prompt(&briefs, on_demand), def_tokens))
     }
+
+    /// A run's dispatch host for MCP tools in `scope`.
+    pub(crate) fn scoped_host(self: &Arc<Self>, scope: PermissionScope) -> Arc<dyn ToolHost> {
+        Arc::new(ScopedHost {
+            mcp: Arc::clone(self),
+            scope,
+        })
+    }
+}
+
+/// See `McpManager::collect_tools`.
+pub(crate) struct McpTools {
+    pub entries: Vec<ToolEntry>,
+    pub briefs: Vec<ServerBrief>,
+    /// Exposed names of tools blocked in the scope.
+    pub disabled: Vec<String>,
+    pub settings: ToolSettings,
 }
 
 /// A run's view of the manager: policies resolve in the run's permission scope (chat or

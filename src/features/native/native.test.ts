@@ -1,0 +1,59 @@
+import { describe, expect, it } from "vitest";
+import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
+import { activeBuiltins, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID } from "./native";
+import { snapshotAccess } from "$features/mcp/permissions";
+
+const status: NativeToolsStatus = {
+  enabled: true,
+  server_id: NATIVE_SERVER_ID,
+  name: "Native tools",
+  workspaces_dir: "/tmp/w",
+  tools: [
+    { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
+    { name: "write_file", exposed: "write_file", title: "Write file", description: null, policy: "always_allow", access: "destructive", changed: false },
+  ],
+};
+
+const tool = (name: string, over: Partial<ScopedToolView> = {}): ScopedToolView => ({
+  name,
+  in_scope: true,
+  policy: "always_allow",
+  overridden: false,
+  ceiling: false,
+  changed: false,
+  ...over,
+});
+
+const view = (over: Partial<ScopedServerView> = {}): ScopedServerView => ({
+  server_id: NATIVE_SERVER_ID,
+  in_scope: true,
+  default_policy: null,
+  tools: [tool("read_file"), tool("write_file", { policy: "block" })],
+  ...over,
+});
+
+describe("native tools", () => {
+  it("counts only offered built-ins", () => {
+    expect(activeBuiltins(view())).toBe(1);
+    expect(activeBuiltins(view({ in_scope: false }))).toBe(0);
+    expect(activeBuiltins(view({ tools: [tool("read_file", { ceiling: true })] }))).toBe(0);
+    expect(activeBuiltins(undefined)).toBe(0);
+  });
+
+  it("finds the built-in view among MCP ones", () => {
+    expect(nativeView([{ ...view(), server_id: "fs" }, view()])?.server_id).toBe(NATIVE_SERVER_ID);
+    expect(nativeView(undefined)).toBeUndefined();
+  });
+
+  it("recognizes built-in calls by unprefixed name and label", () => {
+    expect(isBuiltinCall({ name: "read_file", tool: "read_file", server: "Native tools" }, status)).toBe(true);
+    expect(isBuiltinCall({ name: "fs__read_file", tool: "read_file", server: "Native tools" }, status)).toBe(false);
+    expect(isBuiltinCall({ name: "read_file", tool: "read_file", server: "Native tools" }, null)).toBe(false);
+  });
+
+  it("starts agents with write tools at Ask", () => {
+    const access = snapshotAccess(nativeSource(status));
+    expect(access.server_id).toBe(NATIVE_SERVER_ID);
+    expect(access.policies).toEqual({ read_file: "always_allow", write_file: "ask" });
+  });
+});

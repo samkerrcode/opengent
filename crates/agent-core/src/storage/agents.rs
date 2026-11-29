@@ -11,6 +11,7 @@ use crate::agents::{
     Agent, AgentConfigJson, AgentInput, AgentSchedule, ScheduleInput, ScheduleOutcome,
 };
 use crate::domain::{AgentId, ChatId, ScheduleId};
+use crate::native::NativeToolsConfig;
 use crate::{Error, Result};
 
 fn from_json<T: DeserializeOwned>(s: &str, what: &str) -> Result<T> {
@@ -57,10 +58,23 @@ pub fn get_agent(conn: &Connection, id: AgentId) -> Result<Agent> {
 }
 
 /// Validated upsert. An `id` that doesn't exist is an error (the agent was deleted).
+/// The input never carries native tool folders: an update keeps the stored ones.
 pub fn save_agent(conn: &Connection, input: AgentInput) -> Result<Agent> {
-    let (id, name, config) = input.validate()?;
+    let (id, name, mut config) = input.validate()?;
+    if let Some(id) = id {
+        config.native_tools = get_agent(conn, id)?.native_tools;
+    }
+    write_agent(conn, id, &name, &config)
+}
+
+fn write_agent(
+    conn: &Connection,
+    id: Option<AgentId>,
+    name: &str,
+    config: &AgentConfigJson,
+) -> Result<Agent> {
     let now = now_ms();
-    let config_json = json(&config)?;
+    let config_json = json(config)?;
     let id = match id {
         Some(id) => {
             let n = conn
@@ -108,6 +122,24 @@ pub fn set_agent_servers(
             servers,
         },
     )
+}
+
+/// Replaces only the agent's native tool folders (already validated by the caller).
+pub fn set_agent_native_tools(
+    conn: &Connection,
+    id: AgentId,
+    native_tools: NativeToolsConfig,
+) -> Result<Agent> {
+    let a = get_agent(conn, id)?;
+    let config = AgentConfigJson {
+        description: a.description,
+        default_model: a.default_model,
+        fallback_model: a.fallback_model,
+        system_prompt: a.system_prompt,
+        servers: a.servers,
+        native_tools,
+    };
+    write_agent(conn, Some(id), &a.name, &config)
 }
 
 /// Deletes the agent and its schedules; its chats remain as plain chats.
@@ -455,6 +487,35 @@ mod tests {
         let mut ghost = agent_input("Ghost");
         ghost.id = Some(a.id);
         assert!(matches!(save_agent(&c, ghost), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn saving_an_agent_keeps_its_native_folders() {
+        use crate::native::NativeFolder;
+        let c = conn();
+        let a = save_agent(&c, agent_input("Coder")).unwrap();
+        assert!(a.native_tools.folders.is_empty());
+        let config = NativeToolsConfig {
+            folders: vec![NativeFolder {
+                name: "repo".into(),
+                path: "/tmp/repo".into(),
+                writable: true,
+            }],
+        };
+        let a = set_agent_native_tools(&c, a.id, config.clone()).unwrap();
+        assert_eq!(a.native_tools, config);
+        let mut edit = agent_input("Coder 2");
+        edit.id = Some(a.id);
+        let a = save_agent(&c, edit).unwrap();
+        assert_eq!(a.name, "Coder 2");
+        assert_eq!(a.native_tools, config, "an edit keeps the folders");
+        let a = set_agent_servers(&c, a.id, Vec::new()).unwrap();
+        assert_eq!(a.native_tools, config, "a permission edit keeps them too");
+        assert!(save_agent(&c, agent_input("New"))
+            .unwrap()
+            .native_tools
+            .folders
+            .is_empty());
     }
 
     #[test]

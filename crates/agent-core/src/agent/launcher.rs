@@ -14,10 +14,12 @@ use ts_rs::TS;
 
 use super::context::{self, AgentPrompt, PromptProfile, ToolContext};
 use super::environment::{EnvContext, Environment};
-use super::{FallbackModel, RunCoordinator, RunRecorder, RunRequest, RunSink};
+use super::tools::result_cap_for;
+use super::{toolset, FallbackModel, RunCoordinator, RunRecorder, RunRequest, RunSink};
 use crate::agents::ModelRef;
 use crate::domain::{ChatId, ContentBlock, RunId};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
+use crate::native::{BuiltinHost, NativeTools};
 use crate::providers::registry::ProviderStore;
 use crate::settings::SettingsStore;
 use crate::storage::agents as agents_repo;
@@ -40,6 +42,8 @@ pub struct RunServices {
     pub coordinator: Arc<RunCoordinator>,
     /// App-wide settings (`settings.json`), read once per launch.
     pub settings: Arc<SettingsStore>,
+    /// Built-in file tools: workspaces and folder checks.
+    pub native: Arc<NativeTools>,
 }
 
 /// Inputs to `launch`. Rust-only: never exported to the webview.
@@ -118,23 +122,31 @@ pub async fn launch<S: RunSink>(
         return Err(Error::RunBusy);
     }
     // Read once: a change applies to runs started after it.
-    let share_environment = services.settings.get().general.share_environment;
+    let settings = services.settings.get();
+    let share_environment = settings.general.share_environment;
 
     // Rust owns agent configuration: an agent chat's models, tools and prompt are read from
     // the database, never taken from the caller.
-    // Tool permissions come from the agent, or for plain chats from the chat's overrides.
-    let (agent, chat_overrides) = services
+    // Tool permissions and native tool folders come from the agent, or for plain chats from
+    // the chat itself.
+    let (agent, chat_overrides, native_config) = services
         .db
         .call(move |c| {
             let agent = repo::get_summary(c, chat_id)?
                 .agent_id
                 .map(|a| agents_repo::get_agent(c, a))
                 .transpose()?;
-            let overrides = match agent {
-                Some(_) => None,
-                None => Some(repo::get_tool_overrides(c, chat_id)?),
-            };
-            Ok((agent, overrides))
+            Ok(match agent {
+                Some(a) => {
+                    let native = a.native_tools.clone();
+                    (Some(a), None, native)
+                }
+                None => (
+                    None,
+                    Some(repo::get_tool_overrides(c, chat_id)?),
+                    repo::get_native_tools(c, chat_id)?.unwrap_or_default(),
+                ),
+            })
         })
         .await?;
     let (provider_id, model) = match &agent {
@@ -291,10 +303,12 @@ pub async fn launch<S: RunSink>(
                 }
             }
             let chat = repo::get_summary(conn, chat_id)?;
-            Ok((user_id, assistant_id, messages, earlier, chat))
+            // Copied into the native tool workspace on the first tool call.
+            let inputs = store.for_chat(conn, chat_id)?;
+            Ok((user_id, assistant_id, messages, earlier, chat, inputs))
         })
         .await?;
-    let (user_id, assistant_id, messages, earlier, chat) = prepared;
+    let (user_id, assistant_id, messages, earlier, chat, inputs) = prepared;
     // From here on the placeholder exists: a failure must close it, or the chat would
     // report busy (`start_turn`) until the next startup recovery.
     let fail = |e: Error| {
@@ -371,11 +385,31 @@ pub async fn launch<S: RunSink>(
     };
     services.mcp.set_scope(scope, policies);
     if caps.tools {
-        if let Some((tools, prompt, def_tokens)) = services.mcp.prepare_tools(
-            &history,
-            context_window.unwrap_or(context::DEFAULT_CONTEXT_TOKENS),
-            &scope,
-        ) {
+        let window = context_window.unwrap_or(context::DEFAULT_CONTEXT_TOKENS);
+        // Built-ins: folders are re-checked now; one that no longer passes is left out.
+        let builtin = if settings.native_tools.enabled {
+            let native = services.native.clone();
+            let (folders, dropped) = blocking(move || Ok(native.roots_for(&native_config)))
+                .await
+                .map_err(fail)?;
+            notices.extend(dropped);
+            Some(BuiltinHost::new(
+                services.native.clone(),
+                services.attachments.clone(),
+                services.settings.clone(),
+                services.mcp.clone(),
+                chat_id,
+                scope,
+                folders,
+                inputs,
+                result_cap_for(window),
+            ))
+        } else {
+            None
+        };
+        if let Some((tools, prompt, def_tokens)) =
+            toolset::prepare(&services.mcp, builtin, &history, window, scope)
+        {
             tool_ctx.definition_tokens = def_tokens;
             tool_ctx.prompt = prompt;
             run_tools = Some(tools);

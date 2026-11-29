@@ -2,6 +2,7 @@
 import type { AgentId } from "./AgentId";
 import type { AgentServerAccess } from "./AgentServerAccess";
 import type { ModelRef } from "./ModelRef";
+import type { NativeToolsConfig } from "./NativeToolsConfig";
 
 export type Agent = { id: AgentId, name: string, description: string, default_model: ModelRef, fallback_model: ModelRef | null, 
 /**
@@ -9,6 +10,12 @@ export type Agent = { id: AgentId, name: string, description: string, default_mo
  */
 system_prompt: string, 
 /**
- * Servers (and tools) the agent may use; empty = no tools.
+ * Servers (and tools) the agent may use; empty = no tools. The built-in native tools
+ * are the reserved id `builtin:native`.
  */
-servers: Array<AgentServerAccess>, created_at: number, updated_at: number, };
+servers: Array<AgentServerAccess>, 
+/**
+ * Folders the agent's native tools may use, shared by all its chats. Set only through
+ * the native folder picker, never by `save_agent`.
+ */
+native_tools: NativeToolsConfig, created_at: number, updated_at: number, };

@@ -5,6 +5,7 @@ use agent_core::agent::launcher::RunServices;
 use agent_core::agent::RunCoordinator;
 use agent_core::config::{resolve_data_root, DataRoot};
 use agent_core::mcp::{McpManager, McpStore, PermissionScope, ScopePolicies};
+use agent_core::native::NativeTools;
 use agent_core::providers::registry::ProviderStore;
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
@@ -82,6 +83,14 @@ fn prune_orphaned_scopes(mcp: &McpManager, db: &Db) {
     }
 }
 
+/// Deletes native tool workspaces whose chat no longer exists.
+fn prune_orphaned_workspaces(native: &NativeTools, db: &Db) {
+    match db.call_blocking(|c| chats_repo::list_chat_ids(c, None)) {
+        Ok(ids) => native.prune_orphans(&ids.into_iter().collect()),
+        Err(e) => tracing::warn!(error = %e, "skipped pruning chat workspaces"),
+    }
+}
+
 /// Host-only handles plus the `RunServices` shared with the run launcher; commands read
 /// stores through `services`, so there is a single copy of each.
 pub struct AppState {
@@ -124,6 +133,11 @@ impl AppState {
         );
         install_grant_hook(&mcp, &db, app);
         prune_orphaned_scopes(&mcp, &db);
+        let native = Arc::new(NativeTools::new(&data_root));
+        // Only when alone: a CLI started alongside could be creating a chat right now.
+        if process_lock.was_alone() {
+            prune_orphaned_workspaces(&native, &db);
+        }
         Ok(Self {
             data_root,
             secrets,
@@ -137,6 +151,7 @@ impl AppState {
                     tauri::async_runtime::handle().inner().clone(),
                 ),
                 settings,
+                native,
             },
             _process_lock: process_lock,
         })

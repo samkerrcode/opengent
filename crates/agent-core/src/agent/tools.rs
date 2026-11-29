@@ -16,6 +16,7 @@ use ts_rs::TS;
 
 use super::context::estimate_tokens;
 use crate::domain::{ContentBlock, Message, ToolPolicy};
+use crate::native::RESERVED_TOOL_NAMES;
 use crate::providers::ToolSpec;
 
 /// Name of the built-in search tool offered in on-demand mode.
@@ -173,9 +174,11 @@ impl Default for ToolNamer {
 }
 
 impl ToolNamer {
+    /// Built-in names (`find_tools`, the native tools) are reserved up front.
     pub fn new() -> Self {
         let mut used = HashSet::new();
         used.insert(FIND_TOOLS.to_owned());
+        used.extend(RESERVED_TOOL_NAMES.iter().map(|n| (*n).to_owned()));
         Self { used }
     }
 
@@ -305,6 +308,13 @@ fn find_tools_spec(search_limit: usize) -> ToolSpec {
     }
 }
 
+/// Per-result character budget for a model with `context_window`: `MAX_TOOL_RESULT_CHARS`,
+/// capped further for small windows (~3 chars/token over a quarter of the window), floored
+/// so a bogus tiny window can't reduce every result to nothing.
+pub fn result_cap_for(context_window: u32) -> usize {
+    MAX_TOOL_RESULT_CHARS.min((context_window as usize / 4 * 3).max(2_000))
+}
+
 /// Caps a tool result for storage and for the model: long text is truncated with a note and
 /// binary payloads (images, audio, blob resources) are reduced to a labeled stub.
 pub fn cap_result(content: Value) -> Value {
@@ -390,6 +400,9 @@ pub struct RunTools {
     /// Exposed names of user-disabled tools: never offered, but recognized at dispatch so
     /// the model is told "disabled" rather than "unknown" / "call find_tools".
     disabled: HashSet<String>,
+    /// Exposed names always offered, even in on-demand mode (built-in tools). They take no
+    /// loaded slot and `find_tools` never returns them.
+    pinned: HashSet<String>,
 }
 
 impl RunTools {
@@ -408,11 +421,10 @@ impl RunTools {
             catalog,
             on_demand,
             search_limit: search_limit.clamp(1, 20),
-            // ~3 chars/token over a quarter of the window, floored so a bogus tiny window
-            // can't reduce every result to nothing.
-            result_cap: MAX_TOOL_RESULT_CHARS.min((context_window as usize / 4 * 3).max(2_000)),
+            result_cap: result_cap_for(context_window),
             loaded: Vec::new(),
             disabled: HashSet::new(),
+            pinned: HashSet::new(),
         };
         if on_demand {
             for b in history.iter().flat_map(|m| &m.blocks) {
@@ -440,6 +452,13 @@ impl RunTools {
         self.disabled.contains(name)
     }
 
+    /// Registers catalog entries that are always offered (see `pinned`).
+    pub fn with_pinned(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.pinned.extend(names);
+        self.loaded.retain(|n| !self.pinned.contains(n));
+        self
+    }
+
     pub fn is_on_demand(&self) -> bool {
         self.on_demand
     }
@@ -448,8 +467,13 @@ impl RunTools {
         &self.catalog
     }
 
+    /// Whether the next request carries this entry's definition.
+    fn offered(&self, name: &str) -> bool {
+        !self.on_demand || self.pinned.contains(name) || self.loaded.iter().any(|n| n == name)
+    }
+
     fn touch(&mut self, name: &str) {
-        if !self.catalog.iter().any(|e| e.spec.name == name) {
+        if self.pinned.contains(name) || !self.catalog.iter().any(|e| e.spec.name == name) {
             return;
         }
         self.loaded.retain(|n| n != name);
@@ -468,7 +492,7 @@ impl RunTools {
         specs.extend(
             self.catalog
                 .iter()
-                .filter(|e| self.loaded.contains(&e.spec.name))
+                .filter(|e| self.offered(&e.spec.name))
                 .map(|e| e.spec.clone()),
         );
         specs
@@ -485,7 +509,7 @@ impl RunTools {
         tokens += self
             .catalog
             .iter()
-            .filter(|e| self.loaded.contains(&e.spec.name))
+            .filter(|e| self.offered(&e.spec.name))
             .map(|e| e.def_tokens)
             .sum::<u32>();
         tokens
@@ -507,7 +531,7 @@ impl RunTools {
         self.catalog
             .iter()
             .find(|e| e.spec.name == name)
-            .filter(|e| !self.on_demand || self.loaded.contains(&e.spec.name))
+            .filter(|e| self.offered(&e.spec.name))
     }
 
     /// Runs `find_tools`: ranks the catalog, loads the matches, and describes them.
@@ -525,10 +549,19 @@ impl RunTools {
             .and_then(Value::as_u64)
             .map(|l| (l as usize).clamp(1, 20))
             .unwrap_or(self.search_limit);
-        let hits = search(&self.catalog, query, limit);
+        // Pinned tools are always available; searching only ranks the rest.
+        let hits: Vec<usize> = search(&self.catalog, query, limit + self.pinned.len())
+            .into_iter()
+            .filter(|&i| !self.pinned.contains(&self.catalog[i].spec.name))
+            .take(limit)
+            .collect();
         if hits.is_empty() {
             let mut servers: Vec<(&str, usize)> = Vec::new();
-            for e in &self.catalog {
+            for e in self
+                .catalog
+                .iter()
+                .filter(|e| !self.pinned.contains(&e.spec.name))
+            {
                 match servers.iter_mut().find(|(s, _)| *s == e.server_name) {
                     Some((_, n)) => *n += 1,
                     None => servers.push((&e.server_name, 1)),
@@ -700,6 +733,61 @@ pub(crate) mod tests {
         let all = RunTools::new(Arc::new(NoopHost), catalog, false, 5, &[], 8192);
         assert_eq!(all.specs().len(), 2);
         assert!(all.entry("fs__write_file").is_some());
+    }
+
+    fn pinned_entry(name: &str) -> ToolEntry {
+        let spec = ToolSpec {
+            name: name.into(),
+            description: format!("Built-in {name} for files"),
+            parameters: json!({ "type": "object" }),
+        };
+        ToolEntry {
+            def_tokens: definitions_tokens([&spec]),
+            spec,
+            server_id: "builtin:native".into(),
+            server_name: "Native tools".into(),
+            tool: name.into(),
+        }
+    }
+
+    #[test]
+    fn pinned_tools_are_always_offered_in_on_demand_mode() {
+        let mut n = ToolNamer::new();
+        let mut catalog = vec![pinned_entry("read_file")];
+        catalog.push(entry("fs", "read_file", "Read a file", &mut n));
+        catalog.push(entry("fs", "list", "List files", &mut n));
+        let mut tools = RunTools::new(Arc::new(NoopHost), catalog.clone(), true, 5, &[], 8192)
+            .with_pinned(["read_file".to_owned()]);
+        let names = |t: &RunTools| t.specs().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(&tools), vec![FIND_TOOLS, "read_file"]);
+        assert!(tools.entry("read_file").is_some());
+        assert!(tools.entry("fs__read_file").is_none());
+        let both = definitions_tokens([&find_tools_spec(5), &catalog[0].spec]);
+        assert_eq!(tools.definition_tokens(), both);
+
+        let out = tools.find_tools(&json!({ "query": "read file" }));
+        let text = out.content[0]["text"].as_str().unwrap();
+        assert!(text.contains("fs__read_file") && !text.contains("- read_file"));
+        assert_eq!(out.content[1]["names"][0], "fs__read_file");
+        assert!(!out.content[1]["names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("read_file")));
+        assert!(
+            tools.loaded.iter().all(|n| n != "read_file"),
+            "no loaded slot"
+        );
+
+        let out = tools.find_tools(&json!({ "query": "zzz" }));
+        let text = out.content[0]["text"].as_str().unwrap();
+        assert!(text.contains("fs (2 tools)") && !text.contains("Native"));
+    }
+
+    #[test]
+    fn namer_reserves_builtin_names() {
+        let mut n = ToolNamer::new();
+        assert!(n.used.contains("read_file") && n.used.contains("run_command"));
+        assert_eq!(n.name("fs", "read_file"), "fs__read_file");
     }
 
     #[test]

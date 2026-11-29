@@ -189,6 +189,14 @@ the agent's own servers and tools, so they don't take these options.
 Only the servers a run can use are started, and they get 30 seconds to connect. One that
 isn't ready is left out with a warning on stderr and the run goes on without its tools.
 
+**Native tools.** The built-in file tools (`read_file`, `write_file`, …) are offered when
+they are turned on in the app's *Settings → Native tools*, under the same rules: a chat uses
+them unless its ⚒ Tools menu turns them off, an agent only if it was given them, and each
+tool's *Allow* / *Ask* / *Disable* applies as in the table above. They work in the chat's
+workspace and the folders granted in the app; folders can't be granted from the command
+line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave native tools as
+the chat has them.
+
 ## Scripting
 
 **Plain text.** Stdout is exactly the reply. Check the exit code rather than parsing stderr:

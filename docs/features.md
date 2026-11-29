@@ -27,7 +27,8 @@ Each feature is described the same way:
 | | [Model list & hiding](#model-list--hiding) | Discovered models, per-model context windows, hide the ones you don't use |
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
-| [Tools](#tools-mcp-connections) | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
+| [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed |
+| | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
 | | [Approvals](#approvals) | Allow once / Always allow / Deny on a card showing the arguments |
@@ -180,7 +181,8 @@ reasoning. Rename a chat by clicking its title; delete it from the sidebar.
 nothing already received: on the next launch the turn is shown as interrupted and can be
 regenerated. Search does not match tool arguments or internal ids.
 
-**Limits.** No export/import, folders or pinning yet. Deleting a chat is permanent.
+**Limits.** No export/import, folders or pinning yet. Deleting a chat is permanent and also
+deletes its [native tools workspace](#native-tools--workspace).
 
 ---
 
@@ -422,8 +424,72 @@ information. It costs roughly 20 tokens per request plus about 10 per user messa
 
 ## Tools (MCP connections)
 
-Tools come from [MCP](https://modelcontextprotocol.io) servers you connect. The model
-proposes a call; your permissions decide whether it runs.
+Tools are built in ([native tools](#native-tools--workspace)) or come from
+[MCP](https://modelcontextprotocol.io) servers you connect. The model proposes a call; your
+permissions decide whether it runs.
+
+### Native tools & workspace
+
+**What.** Built-in file tools that work without any MCP server. Every chat has its own
+private **workspace** folder, with copies of the chat's attachments in `inputs/`; you can
+also grant folders from your disk, read-only or read-write.
+
+| Tool | Does | Badge |
+|---|---|---|
+| `read_file` | Reads a UTF-8 text file, 2,000 lines at a time | Read-only |
+| `list_files` | Lists a folder (two levels by default); at the workspace root also the granted folders | Read-only |
+| `preview_data` | Summarizes a CSV, TSV, JSON array or JSON Lines file: columns with types, row count, first 5 rows | Read-only |
+| `write_file` | Creates or replaces a text file, creating missing folders | Destructive |
+| `edit_file` | Replaces an exact piece of text in a file (once, or every occurrence) | Destructive |
+
+**How to use.**
+
+1. Turn on **Enable native tools** in *Settings → Native tools*. *Default permission*
+   (*Allow* or *Ask*, default *Allow*) applies to each tool unless a chat or agent sets its
+   own.
+2. In a chat, open ⚒ **Tools**: *Native tools* is listed first. Turn it off for the chat,
+   expand it to set each tool to *Allow* / *Ask* / *Disable*, and manage **Folders**:
+   **Add folder…** opens a folder picker; new folders are read-only until you switch them to
+   read-write; ✕ removes one. **Open workspace folder** shows the chat's workspace in Finder
+   or Explorer. If native tools are off app-wide, the menu shows *Enable in Settings…*.
+3. Agents use native tools only once you add them: tick **Native tools** in the agent
+   editor's *Tools* card (or turn them on in an agent chat's ⚒ Tools menu). A saved agent's
+   folders are granted in the same card and are shared by all its chats and schedules.
+
+Ask the model to work with files by name: "summarize inputs/report.csv", "write the plan to
+plan.md", "fix the typo in @website/index.html".
+
+**How it works.** Paths are always relative: `notes.txt` is in the chat's workspace and
+`@name/src/app.js` is in the granted folder called `name` (its folder name, made unique).
+Absolute paths, `..`, `~` and drive letters are rejected, and a symlink can't lead a tool out
+of the workspace or a granted folder, so tools never touch anything else on your disk — and
+your folder paths aren't shown to the model. Write tools need a read-write folder (the
+workspace always is); writes go to a temporary file first and replace the target in one
+step. Granted folders are checked again whenever a reply starts: a folder that was moved,
+deleted or replaced is left out with a notice. Your home folder, a drive root, the app's
+data folder and any folder containing them can't be granted. The workspace is created on the
+first tool call; files the model writes stay there for the rest of the chat. **Deleting a
+chat deletes its workspace.** Permissions work like any other tool's (see
+[Scopes](#permission-scopes)) and are enforced in Rust at every call; turning native tools
+off in Settings stops them immediately, also in replies already running. Built-in tool
+definitions are always sent, even when MCP tools are loaded on demand.
+
+File contents a tool reads are sent to your model provider, like the rest of the chat. The
+command line uses native tools under the same settings and permissions.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Folders per chat or agent | 16 |
+| `read_file` | UTF-8 text only (other files are reported with their size), files up to 16 MiB |
+| `write_file` / `edit_file` | Files up to 2 MiB |
+| `preview_data` | Files up to 5 MB; cells cut at 200 characters |
+| `list_files` | 500 entries per call, up to 6 levels; symlinks are listed, not followed |
+
+There is no total size limit on a workspace. Native tools don't run commands or reach the
+network yet. Folder access is checked when a path is used, so a folder another program
+swaps for a symlink at that very moment is a remaining edge case.
 
 ### Connections
 
@@ -620,7 +686,7 @@ existing card with **Configure**). The editor has four sections:
 | Identity | Name and description |
 | Models | Default model, optional fallback |
 | Instructions | Your system prompt for the agent |
-| Tools | Tick a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*) |
+| Tools | Tick **Native tools** or a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*); a saved agent's native tool folders are granted here too |
 
 **Save & start chat** opens a new chat with the agent; **Chat** on a card does the same. The
 same tool controls are available in an agent chat's ⚒ Tools menu and save straight to the
@@ -787,6 +853,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 |---|---|
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
+| **Native tools** | **Enable native tools**, their *Default permission* (Allow or Ask) and where chat workspaces live (see [Native tools & workspace](#native-tools--workspace)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 
@@ -813,6 +880,7 @@ network traffic is to the providers and MCP servers you configure.
 |---|---|
 | Chats, messages, agents, schedules | SQLite database in `~/.opengent` |
 | Attachments | `~/.opengent/attachments` |
+| Chat workspaces (native tools) | `~/.opengent/workspaces/<chat id>`, deleted with the chat |
 | Provider and connection settings | JSON files in `~/.opengent` (no secrets) |
 | App-wide preferences | `~/.opengent/settings.json` (no secrets) |
 | API keys, secret headers and variables, OAuth tokens and client secrets | OS credential store |

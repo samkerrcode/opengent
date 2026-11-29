@@ -14,8 +14,21 @@ describe("applyPatch", () => {
   });
 
   it("sets the theme the Appearance pane sends", () => {
-    const settings: Settings = { general: { share_environment: true }, appearance: { theme: "system" } };
+    const settings: Settings = {
+      general: { share_environment: true },
+      appearance: { theme: "system" },
+      native_tools: { enabled: false, default_policy: "always_allow" },
+    };
     expect(applyPatch(settings, { appearance: { theme: "light" } }).appearance.theme).toBe("light");
     expect(settings.appearance.theme).toBe("system");
+  });
+
+  it("turns native tools on without touching their default", () => {
+    const settings: Settings = {
+      general: { share_environment: true },
+      appearance: { theme: "system" },
+      native_tools: { enabled: false, default_policy: "ask" },
+    };
+    expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({ enabled: true, default_policy: "ask" });
   });
 });

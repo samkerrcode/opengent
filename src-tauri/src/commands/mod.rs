@@ -4,11 +4,13 @@
 mod agents;
 mod chats;
 mod mcp;
+mod native;
 mod providers;
 
 pub use agents::*;
 pub use chats::*;
 pub use mcp::*;
+pub use native::*;
 pub use providers::*;
 
 use agent_core::agent::launcher::{self, RunParams, RunStarted};

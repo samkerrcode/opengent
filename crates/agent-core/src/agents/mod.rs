@@ -12,6 +12,7 @@ use ts_rs::TS;
 
 use crate::domain::{AgentId, ToolPolicy};
 use crate::mcp::permissions::{clean_tool_name, ScopePolicies, MAX_SCOPE_TOOLS};
+use crate::native::NativeToolsConfig;
 use crate::{Error, Result};
 
 pub use schedule::{
@@ -60,8 +61,12 @@ pub struct Agent {
     pub fallback_model: Option<ModelRef>,
     /// The user's instructions, appended to the built-in agent system prompt.
     pub system_prompt: String,
-    /// Servers (and tools) the agent may use; empty = no tools.
+    /// Servers (and tools) the agent may use; empty = no tools. The built-in native tools
+    /// are the reserved id `builtin:native`.
     pub servers: Vec<AgentServerAccess>,
+    /// Folders the agent's native tools may use, shared by all its chats. Set only through
+    /// the native folder picker, never by `save_agent`.
+    pub native_tools: NativeToolsConfig,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
@@ -81,6 +86,8 @@ pub(crate) struct AgentConfigJson {
     pub system_prompt: String,
     #[serde(default)]
     pub servers: Vec<AgentServerAccess>,
+    #[serde(default)]
+    pub native_tools: NativeToolsConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -182,6 +189,7 @@ impl AgentInput {
                 fallback_model,
                 system_prompt,
                 servers,
+                native_tools: NativeToolsConfig::default(),
             },
         ))
     }
@@ -203,6 +211,7 @@ impl Agent {
             fallback_model: config.fallback_model,
             system_prompt: config.system_prompt,
             servers: config.servers,
+            native_tools: config.native_tools,
             created_at,
             updated_at,
         }

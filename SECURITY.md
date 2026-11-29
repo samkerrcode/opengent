@@ -48,6 +48,7 @@ matter:
 | **Dependencies** | A known vulnerability in a pinned dependency that is reachable from OpenGent. |
 | **Attachments** | A file the user attaches that leads to code execution through OpenGent's own handling, a read or write outside the attachments directory, or memory or disk use beyond the documented limits while it is imported. |
 | **Command line** | The `opengent` binary running a tool the app's stored permissions wouldn't (an *Ask* tool without the user's answer, a *Disable*d tool, an *Allow* whose definition changed), creating trust the app didn't grant (a new signature pin, accepted server instructions, a widened chat or agent scope), writing `providers.json` / `mcp.json` / `settings.json`, accepting or printing a secret, or terminal output that lets model or tool text disguise an approval prompt. |
+| **Native tools** | A built-in file tool reading or writing outside the chat's workspace and the folders granted to that chat or agent (through `..`, an absolute or drive path, an alias, or a symlink), writing to a read-only folder, a granted folder path or a host path reaching the model, a folder path supplied by the webview instead of the native picker, or a built-in tool running when it is turned off in Settings, in the chat or for the agent. |
 
 **Out of scope (by design):**
 
@@ -56,6 +57,11 @@ matter:
 - Unencrypted local chat data. It relies on OS account isolation and disk encryption;
   per-chat encryption is a planned feature.
 - Attacks that need an already-compromised user account or a malicious local administrator.
+- Native tools inside what you granted: a read-write folder (and the workspace) can be
+  changed or overwritten by the model as permitted, and file contents tools read go to the
+  model provider. Another local program swapping a granted folder's contents for a symlink
+  at the moment a tool writes is a known race, not an in-scope escape (it needs code
+  already running as you). Workspaces have no total size quota.
 
 **Untrusted PDFs.** An attached PDF is parsed and rasterized by the operating system's
 renderer — CoreGraphics on macOS, Windows.Data.Pdf on Windows — and by nothing else:

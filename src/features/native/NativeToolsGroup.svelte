@@ -1,0 +1,231 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import Switch from "$lib/components/Switch.svelte";
+  import { nav } from "$lib/state/nav.svelte";
+  import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
+  import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
+  import { mcpStore } from "$features/mcp/mcp-store.svelte";
+  import { agentStore } from "$features/agents/agent-store.svelte";
+  import { ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "$features/mcp/permissions";
+  import { describeError, type Agent, type AgentServerAccess, type PermissionScope, type ToolInfo, type ToolPolicy } from "$lib/ipc/commands";
+  import { activeBuiltins, nativeSource, nativeView, NATIVE_SERVER_ID } from "./native";
+  import { nativeStore } from "./native-store.svelte";
+  import NativeFolders from "./NativeFolders.svelte";
+
+  // The built-in tools at the top of the ⚒ Tools menu: on/off and per-tool permissions in
+  // this chat (or agent), plus its folders. Turned on app-wide in Settings → Native tools.
+  let {
+    scope,
+    agent = null,
+    chatId,
+    onclose,
+  }: { scope: PermissionScope; agent?: Agent | null; chatId: string; onclose: () => void } = $props();
+
+  let open = $state(false);
+  let error = $state<string | null>(null);
+
+  onMount(() => {
+    if (!nativeStore.status) void nativeStore.load();
+  });
+
+  const status = $derived(nativeStore.status);
+  const isAgent = $derived(scope.kind === "agent");
+  const view = $derived(nativeView(mcpStore.scopedFor(scope)));
+  const access = $derived<AgentServerAccess | null>(agent?.servers.find((a) => a.server_id === NATIVE_SERVER_ID) ?? null);
+  const on = $derived(isAgent ? access !== null : (view?.in_scope ?? true));
+  const own = $derived(access && status ? ownAccess(access, nativeSource(status)) : null);
+  const active = $derived(activeBuiltins(view));
+
+  async function act(p: Promise<unknown>) {
+    error = null;
+    try {
+      await p;
+      if (isAgent) await agentStore.load();
+    } catch (e) {
+      error = describeError(e);
+    }
+  }
+
+  function saveAccess(a: AgentServerAccess | null) {
+    if (agent) void act(mcpStore.setAgentServerAccess(agent.id, NATIVE_SERVER_ID, a));
+  }
+
+  function toggle(v: boolean) {
+    if (scope.kind === "chat") return void act(mcpStore.setChatServerEnabled(scope.id, NATIVE_SERVER_ID, v));
+    if (!status) return;
+    saveAccess(v ? (own ?? snapshotAccess(nativeSource(status))) : null);
+  }
+
+  function setChatTool(name: string, p: ToolPolicy | null) {
+    if (scope.kind === "chat") void act(mcpStore.setChatToolPolicy(scope.id, NATIVE_SERVER_ID, name, p));
+  }
+
+  function setAgentTool(t: ToolInfo, p: ToolPolicy | "on") {
+    if (own) saveAccess(withTool(own, t, p));
+  }
+
+  function openSettings() {
+    onclose();
+    nav.openSettings("native_tools");
+  }
+</script>
+
+{#if status}
+  <div class="group">
+    <div class="srow">
+      <button
+        class="expand"
+        class:open
+        onclick={() => (open = !open)}
+        disabled={!status.enabled || !on}
+        aria-label="Native tool permissions and folders"
+      >›</button>
+      <span class="dot" class:ok={status.enabled && on} aria-hidden="true"></span>
+      <span class="glyph" aria-hidden="true">▤</span>
+      <span class="sname">{status.name}</span>
+      <span class="scount">
+        {#if !status.enabled}off in Settings{:else if !on}{isAgent ? "not used by agent" : "off in this chat"}{:else}{active} of {status.tools.length} tools{/if}
+      </span>
+      {#if status.enabled}
+        <Switch
+          small
+          checked={on}
+          label="Use native tools"
+          title={on ? (isAgent ? "Stop using in this agent" : "Turn off for this chat") : (isAgent ? "Use in this agent" : "Turn on for this chat")}
+          onchange={toggle}
+        />
+      {:else}
+        <button class="enable" onclick={openSettings}>Enable in Settings…</button>
+      {/if}
+    </div>
+    {#if error}<p class="err">{error}</p>{/if}
+    {#if open && status.enabled && on}
+      <div class="sub">
+        {#each status.tools as t (t.name)}
+          {@const st = view?.tools.find((x) => x.name === t.name)}
+          {@const agentOn = own ? toolOn(own, t.name) : false}
+          <div class="tool" class:off={isAgent ? !agentOn : st?.policy === "block"} title={t.description ?? t.name}>
+            {#if isAgent && own}
+              <Switch small checked={agentOn} label="Use {t.name}" onchange={(v) => setAgentTool(t, v ? "on" : "block")} />
+            {/if}
+            <span class="tname">{t.title ?? t.name}</span>
+            <ToolAccessBadge access={t.access} />
+            {#if isAgent && own}
+              {#if agentOn}
+                <ToolPolicySelect value={toolPolicy(own, t.name)} allowDisable={false} label="Permission for {t.name}" onchange={(p) => setAgentTool(t, p)} />
+              {/if}
+            {:else if st}
+              {#if st.overridden}
+                <button class="ovr" title="Set for this chat — click to use the default from Settings" onclick={() => setChatTool(t.name, null)}>●</button>
+              {/if}
+              <ToolPolicySelect value={st.policy} label="Permission for {t.name}" onchange={(p) => setChatTool(t.name, p)} />
+            {/if}
+          </div>
+        {/each}
+        <NativeFolders {scope} {chatId} />
+      </div>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .group {
+    border-radius: var(--radius-md);
+    margin-bottom: 2px;
+  }
+  .group:hover {
+    background: var(--bg-hover);
+  }
+  .srow {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 6px;
+  }
+  .expand {
+    width: 18px;
+    padding: 0;
+    justify-content: center;
+    color: var(--fg-faint);
+    transition: transform var(--motion-fast) var(--ease);
+    display: inline-flex;
+  }
+  .expand.open {
+    transform: rotate(90deg);
+  }
+  .expand:disabled {
+    visibility: hidden;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--border-strong);
+  }
+  .dot.ok {
+    background: var(--success);
+  }
+  .glyph {
+    width: 16px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+  .sname {
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .scount {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--fg-faint);
+    flex: none;
+  }
+  .enable {
+    font-size: 11px;
+    padding: 1px 6px;
+    color: var(--accent);
+  }
+  .err {
+    margin: 0 6px 4px 31px;
+    font-size: 11.5px;
+    color: var(--danger);
+  }
+  .sub {
+    margin: 0 6px 6px 31px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .tool {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .tool.off .tname {
+    opacity: 0.5;
+  }
+  .tname {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .ovr {
+    flex: none;
+    padding: 0 2px;
+    font-size: 9px;
+    color: var(--accent);
+  }
+  .sub :global(.folders) {
+    margin-top: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+</style>

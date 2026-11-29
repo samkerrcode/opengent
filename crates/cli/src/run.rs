@@ -24,6 +24,7 @@ use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerConfig, McpServerStatus, McpStore, PermissionScope,
     ScopePolicies,
 };
+use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
 use agent_core::providers::registry::{ProviderConfig, ProviderStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::agents as agents_repo;
@@ -158,6 +159,7 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
             mcp,
             coordinator: RunCoordinator::new(1, handle),
             settings: Arc::new(settings),
+            native: Arc::new(NativeTools::new(root)),
         },
         _lock: lock,
     })
@@ -343,9 +345,12 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
     };
     let discard = |db: &Db| {
         if created {
+            let native = s.native.clone();
             db.spawn_job(move |c| {
                 if chats_repo::get_summary(c, chat_id)?.message_count == 0 {
                     chats_repo::delete_chat(c, chat_id)?;
+                    // Nothing ran, so there is at most an empty folder.
+                    native.remove_workspace(chat_id);
                 }
                 Ok(())
             });
@@ -357,7 +362,8 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
         let known: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let stored =
             s.db.call(move |c| {
-                let o = o.validated(|id| known.iter().any(|k| k == id))?;
+                let o =
+                    o.validated(|id| id == NATIVE_SERVER_ID || known.iter().any(|k| k == id))?;
                 chats_repo::set_tool_overrides(c, chat_id, &o)
             })
             .await;

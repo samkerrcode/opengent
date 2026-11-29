@@ -5,6 +5,7 @@ use ts_rs::TS;
 use super::db::{now_ms, sql_err};
 use crate::domain::{AgentId, ChatId, ContentBlock, Message, Role, RunId, ScheduleId, Usage};
 use crate::mcp::permissions::ChatToolOverrides;
+use crate::native::NativeToolsConfig;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -393,6 +394,43 @@ pub fn set_tool_overrides(conn: &Connection, id: ChatId, o: &ChatToolOverrides) 
     Ok(())
 }
 
+/// A plain chat's native tool folders (`None` if never set).
+pub fn get_native_tools(conn: &Connection, id: ChatId) -> Result<Option<NativeToolsConfig>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT native_tools FROM chats WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .ok_or_else(|| Error::NotFound(format!("chat {id}")))?;
+    raw.map(|s| {
+        serde_json::from_str(&s)
+            .map_err(|e| Error::Internal(format!("corrupt chat native tools: {e}")))
+    })
+    .transpose()
+}
+
+/// Stores a plain chat's native tool folders; an empty config is stored as unset.
+pub fn set_native_tools(conn: &Connection, id: ChatId, config: &NativeToolsConfig) -> Result<()> {
+    let value = if config.folders.is_empty() {
+        None
+    } else {
+        Some(json(config)?)
+    };
+    let n = conn
+        .execute(
+            "UPDATE chats SET native_tools = ?2 WHERE id = ?1",
+            params![id.to_string(), value],
+        )
+        .map_err(sql_err)?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("chat {id}")));
+    }
+    Ok(())
+}
+
 /// Ids of all chats, or one agent's.
 pub fn list_chat_ids(conn: &Connection, agent: Option<AgentId>) -> Result<Vec<ChatId>> {
     let mut stmt = conn
@@ -675,6 +713,27 @@ mod tests {
         assert!(get_tool_overrides(&c, chat.id).unwrap().servers.is_empty());
         assert_eq!(list_chat_ids(&c, None).unwrap(), vec![chat.id]);
         assert!(get_tool_overrides(&c, ChatId::new()).is_err());
+    }
+
+    #[test]
+    fn native_tools_round_trip() {
+        use crate::native::NativeFolder;
+        let c = conn();
+        let chat = create_chat(&c, "x").unwrap();
+        assert_eq!(get_native_tools(&c, chat.id).unwrap(), None);
+        let config = NativeToolsConfig {
+            folders: vec![NativeFolder {
+                name: "src".into(),
+                path: "/tmp/src".into(),
+                writable: false,
+            }],
+        };
+        set_native_tools(&c, chat.id, &config).unwrap();
+        assert_eq!(get_native_tools(&c, chat.id).unwrap(), Some(config));
+        set_native_tools(&c, chat.id, &NativeToolsConfig::default()).unwrap();
+        assert_eq!(get_native_tools(&c, chat.id).unwrap(), None);
+        assert!(get_native_tools(&c, ChatId::new()).is_err());
+        assert!(set_native_tools(&c, ChatId::new(), &NativeToolsConfig::default()).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@
   import ToolPolicySelect from "./ToolPolicySelect.svelte";
   import Switch from "$lib/components/Switch.svelte";
   import ServerIconView from "./ServerIconView.svelte";
+  import NativeToolsGroup from "$features/native/NativeToolsGroup.svelte";
   import { ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "./permissions";
   import { agentStore } from "$features/agents/agent-store.svelte";
   import {
@@ -23,9 +24,18 @@
   let {
     scope,
     agent = null,
+    chatId,
     onopenconnections,
     onclose,
-  }: { scope: PermissionScope; agent?: Agent | null; onopenconnections: () => void; onclose: () => void } = $props();
+  }: {
+    scope: PermissionScope;
+    agent?: Agent | null;
+    /** The chat the menu belongs to (its workspace), also for agent chats. */
+    chatId: string;
+    onopenconnections: () => void;
+    onclose: () => void;
+  } = $props();
+  const activeCount = $derived(mcpStore.activeToolCountFor(scope));
 
   let menuEl = $state<HTMLElement>();
   let openServer = $state<string | null>(null);
@@ -148,7 +158,7 @@
 <div class="menu" bind:this={menuEl} style:transform="translateX({shiftX}px)" style:max-height="{maxH}px" role="menu" aria-label="Tools and connections">
   <header class="head">
     <span class="h">{isAgent && agent ? `Tools · ${agent.name}` : "Tools · this chat"}</span>
-    {#if mcpStore.servers.length}<span class="n">{mcpStore.activeToolCountFor(scope)} active</span>{/if}
+    {#if mcpStore.servers.length || activeCount}<span class="n">{activeCount} active</span>{/if}
   </header>
   <p class="scope-hint">
     {isAgent ? "Changes are saved to the agent and apply to all its chats and schedules." : "Changes apply to this chat only. Defaults for new chats are set in Connections."}
@@ -156,6 +166,7 @@
   {#if error}<p class="err top">{error}</p>{/if}
 
   <div class="list">
+    <NativeToolsGroup {scope} {agent} {chatId} {onclose} />
     {#each mcpStore.servers as s (s.id)}
       {@const on = inScope(s)}
       {@const access = accessFor(s)}

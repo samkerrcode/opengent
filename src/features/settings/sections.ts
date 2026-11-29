@@ -5,6 +5,7 @@ import type { Component } from "svelte";
 import type { SettingsPaneId, SettingsSectionId } from "$lib/state/nav.svelte";
 import AppearanceSection from "./AppearanceSection.svelte";
 import GeneralSection from "./GeneralSection.svelte";
+import NativeToolsSection from "./NativeToolsSection.svelte";
 
 type Entry = { label: string; icon: string; description: string };
 
@@ -38,6 +39,14 @@ const SECTIONS: readonly SettingsSection[] = [
     icon: "◐",
     description: "Light or dark theme for this app.",
     component: AppearanceSection,
+  },
+  {
+    kind: "pane",
+    id: "native_tools",
+    label: "Native tools",
+    icon: "▤",
+    description: "Built-in file tools, their default permission and where chat workspaces live.",
+    component: NativeToolsSection,
   },
   {
     kind: "link",
