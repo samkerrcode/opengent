@@ -42,6 +42,11 @@ Prerequisites and commands are in the [README](README.md#build-from-source). In 
 ## Branching
 
 - Branch off `main` and open a PR back to `main`. There is no long-lived `dev` branch.
+- Unless you are a trusted collaborator with write access, work in a fork: fork the repository,
+  create the branch there, and open the PR back to this repository. Branches in this repository
+  are reserved for the maintainer and trusted collaborators.
+- Contributors own their fork branches. Maintainers provide review feedback for contributors to
+  apply rather than pushing edits to contributor forks.
 - Name branches `<type>/<slug>` — e.g. `feat/mcp-oauth`, `fix/catchup-panic`,
   `chore/bump-tauri`. `<type>` must be one of: `feat`, `fix`, `perf`, `refactor`, `test`,
   `docs`, `ci`, `chore`. Write the PR title the same way (`fix: prevent double dispatch`) —
