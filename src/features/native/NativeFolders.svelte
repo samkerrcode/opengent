@@ -43,7 +43,7 @@
         onchange={(v) => run(() => nativeStore.setWritable(scope, f.name, v))}
       />
       <span class="mode">{f.writable ? "read-write" : "read-only"}</span>
-      <button class="rm" disabled={busy} aria-label="Remove @{f.name}" title="Remove this folder" onclick={() => run(() => nativeStore.removeFolder(scope, f.name))}>✕</button>
+      <button type="button" class="rm" disabled={busy} aria-label="Remove @{f.name}" title="Remove this folder" onclick={() => run(() => nativeStore.removeFolder(scope, f.name))}>✕</button>
     </div>
   {:else}
     <p class="hint">Only the chat workspace. Add a folder to let the tools read files in it (read-only until you allow changes).</p>

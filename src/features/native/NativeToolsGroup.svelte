@@ -74,6 +74,7 @@
   <div class="group">
     <div class="srow">
       <button
+        type="button"
         class="expand"
         class:open
         onclick={() => (open = !open)}
@@ -95,7 +96,7 @@
           onchange={toggle}
         />
       {:else}
-        <button class="enable" onclick={openSettings}>Enable in Settings…</button>
+        <button type="button" class="enable" onclick={openSettings}>Enable in Settings…</button>
       {/if}
     </div>
     {#if error}<p class="err">{error}</p>{/if}
@@ -119,7 +120,7 @@
               {/if}
             {:else if st}
               {#if st.overridden}
-                <button class="ovr" title="Set for this chat — click to use the default from Settings" onclick={() => setChatTool(t.name, null)}>●</button>
+                <button type="button" class="ovr" title="Set for this chat — click to use the default from Settings" onclick={() => setChatTool(t.name, null)}>●</button>
               {/if}
               <ToolPolicySelect value={st.policy} label="Permission for {t.name}" onchange={(p) => setChatTool(t.name, p)} />
             {/if}
