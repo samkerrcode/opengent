@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import Switch from "$lib/components/Switch.svelte";
   import type { PermissionScope } from "$lib/ipc/commands";
+  import { displayPath } from "./native";
   import { nativeStore } from "./native-store.svelte";
 
   // Folders granted to a chat's or agent's native tools. Folders are picked natively and
@@ -32,8 +33,8 @@
   <span class="k">Folders</span>
   {#each folders as f (f.name)}
     <div class="folder">
-      <span class="alias" title={f.path}>@{f.name}</span>
-      <span class="path" title={f.path}>{f.path}</span>
+      <span class="alias" title={displayPath(f.path)}>@{f.name}</span>
+      <span class="path" title={displayPath(f.path)}>{displayPath(f.path)}</span>
       <Switch
         small
         checked={f.writable}

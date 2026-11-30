@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
-import { activeBuiltins, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy } from "./native";
+import { activeBuiltins, displayPath, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy } from "./native";
 import { snapshotAccess } from "$features/mcp/permissions";
 
 const status: NativeToolsStatus = {
@@ -68,5 +68,17 @@ describe("native tools", () => {
     expect(withToolPolicy(base, "write_file", "block")).toEqual({ read_file: "ask", write_file: "block" });
     expect(withToolPolicy(base, "read_file", null)).toEqual({});
     expect(base).toEqual({ read_file: "ask" });
+  });
+});
+
+describe("displayPath", () => {
+  it("drops the Windows verbatim prefix", () => {
+    expect(displayPath("\\\\?\\C:\\Users\\me\\Docs")).toBe("C:\\Users\\me\\Docs");
+    expect(displayPath("\\\\?\\UNC\\server\\share\\x")).toBe("\\\\server\\share\\x");
+  });
+  it("leaves other paths alone", () => {
+    expect(displayPath("/Users/me/Docs")).toBe("/Users/me/Docs");
+    expect(displayPath("C:\\Users\\me")).toBe("C:\\Users\\me");
+    expect(displayPath("\\\\server\\share")).toBe("\\\\server\\share");
   });
 });

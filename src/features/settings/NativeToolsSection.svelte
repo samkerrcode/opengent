@@ -4,7 +4,7 @@
   import Switch from "$lib/components/Switch.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
-  import { withToolPolicy } from "$features/native/native";
+  import { displayPath, withToolPolicy } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { settingsStore } from "./settings-store.svelte";
   import SettingsGroup from "./SettingsGroup.svelte";
@@ -57,7 +57,7 @@
       description="Each chat gets its own folder here, with copies of its attachments in inputs/. Deleting a chat deletes its workspace."
       stacked
     >
-      <span class="path selectable">{nativeStore.status.workspaces_dir}</span>
+      <span class="path selectable">{displayPath(nativeStore.status.workspaces_dir)}</span>
     </SettingRow>
   {/if}
 </SettingsGroup>

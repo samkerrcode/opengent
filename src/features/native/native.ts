@@ -39,3 +39,11 @@ export function activeBuiltins(view: ScopedServerView | undefined): number {
 export function isBuiltinCall(call: Pick<ToolCallInfo, "name" | "tool" | "server">, status: NativeToolsStatus | null): boolean {
   return status !== null && call.server === status.name && call.name === call.tool;
 }
+
+/** A path as the user knows it: Windows canonical paths come back verbatim (`\\?\C:\…`,
+ * `\\?\UNC\server\share\…`); drop that prefix for display only. */
+export function displayPath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return "\\\\" + path.slice(8);
+  if (path.startsWith("\\\\?\\")) return path.slice(4);
+  return path;
+}
