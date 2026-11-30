@@ -167,6 +167,7 @@
 
   <div class="list">
     <NativeToolsGroup {scope} {agent} {chatId} {onclose} />
+    <NativeToolsGroup group="artifacts" {scope} {agent} {chatId} {onclose} />
     {#each mcpStore.servers as s (s.id)}
       {@const on = inScope(s)}
       {@const access = accessFor(s)}

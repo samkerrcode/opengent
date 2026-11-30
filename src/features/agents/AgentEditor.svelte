@@ -15,6 +15,8 @@
   import { statusText } from "$features/mcp/connection";
   import { nativeSource, NATIVE_SERVER_ID, type ToolSource } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
+  import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import NativeFolders from "$features/native/NativeFolders.svelte";
   import {
     describeError,
@@ -46,8 +48,11 @@
   let systemPrompt = $state(initial?.system_prompt ?? "");
   // The built-in tools, as one more tool source next to the MCP servers.
   const native = $derived(nativeStore.status ? nativeSource(nativeStore.status) : null);
+  const artifactTools = $derived(artifactStore.status ? nativeSource(artifactStore.status) : null);
   function sourceFor(id: string): ToolSource | undefined {
-    return id === NATIVE_SERVER_ID ? (native ?? undefined) : mcpStore.servers.find((s) => s.id === id);
+    if (id === NATIVE_SERVER_ID) return native ?? undefined;
+    if (id === ARTIFACTS_SERVER_ID) return artifactTools ?? undefined;
+    return mcpStore.servers.find((s) => s.id === id);
   }
 
   // Legacy agents (no own permissions yet) are converted from the connection's current
@@ -110,7 +115,7 @@
 
   function servers(): AgentServerAccess[] {
     // A built-in entry is kept even before the native status has loaded.
-    const ids = [NATIVE_SERVER_ID, ...mcpStore.servers.map((s) => s.id)];
+    const ids = [NATIVE_SERVER_ID, ARTIFACTS_SERVER_ID, ...mcpStore.servers.map((s) => s.id)];
     return ids
       .filter((id) => selection[id]?.on)
       .map((id) => ({ ...selection[id]!.access, policies: { ...selection[id]!.access.policies } }));
@@ -285,6 +290,34 @@
                   <p class="hint">Create the agent first, then grant it folders. Every chat already has its own workspace.</p>
                 {/if}
               </div>
+            {/if}
+          </li>
+        {/if}
+        {#if artifactTools && artifactStore.status}
+          {@const cur = selection[artifactTools.id]}
+          {@const sum = cur ? allowedSummary(cur.access, artifactTools) : null}
+          <li class="server" class:on={cur?.on}>
+            <div class="srow">
+              <Switch checked={cur?.on ?? false} onchange={(v) => toggleServer(artifactTools, v)}>
+                <span class="sname">{artifactStore.status.name}</span>
+              </Switch>
+              <span class="sstatus">{artifactStore.status.enabled ? "built-in charts" : "off in Settings"}</span>
+              {#if cur?.on}<span class="scount">{selectedCount(artifactTools, cur.access)}</span>{/if}
+            </div>
+            {#if cur?.on}
+              {#if !artifactStore.status.enabled}
+                <p class="hint indent">
+                  Artifacts are turned off app-wide, so the agent can't use them. <button type="button" class="linkish" onclick={() => nav.openSettings("artifacts")}>Enable them in Settings…</button>
+                </p>
+              {/if}
+              {#if sum?.allowed}
+                <p class="hint indent">{sum.allowed} tool{sum.allowed === 1 ? "" : "s"} run without asking.</p>
+              {/if}
+              {#if openTools === artifactTools.id}
+                {@render toolEditor(artifactTools, cur, "Copy the default permissions from Settings again", "Reset to defaults", "Settings")}
+              {:else}
+                <button type="button" class="btn-ghost btn-sm expand" onclick={() => (openTools = artifactTools.id)}>Edit tools &amp; permissions…</button>
+              {/if}
             {/if}
           </li>
         {/if}

@@ -18,6 +18,7 @@
   import { providerStore } from "$features/providers/provider-store.svelte";
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import { nativeStore } from "$features/native/native-store.svelte";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { agentStore } from "$features/agents/agent-store.svelte";
   import AgentsView from "$features/agents/AgentsView.svelte";
   import AgentEditor from "$features/agents/AgentEditor.svelte";
@@ -33,6 +34,7 @@
       appInfo = await loadAppInfo();
       void mcpStore.init();
       void nativeStore.load();
+      void artifactStore.loadStatus();
       void chatStore.initBackground();
       await Promise.all([settingsStore.load(), providerStore.load(), chatStore.loadList(), agentStore.init()]);
     } catch (e) {

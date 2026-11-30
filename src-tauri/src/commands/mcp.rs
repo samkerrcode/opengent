@@ -240,7 +240,7 @@ pub async fn list_tool_permissions(
     let policies = load_scope(&state, scope).await?;
     state.services.mcp.set_scope(scope, policies);
     let mut views = state.services.mcp.list_scoped(&scope);
-    views.push(native::scoped_view(
+    views.extend(native::scoped_views(
         &state.services.mcp,
         &scope,
         &state.services.settings,
@@ -252,9 +252,9 @@ fn known_server(state: &AppState, server_id: &str) -> Result<(), Error> {
     state.services.mcp.store().get(server_id).map(|_| ())
 }
 
-/// A configured connection, or the built-in native tools — what a scope can hold.
+/// A configured connection, or a built-in tool group — what a scope can hold.
 fn known_scope_server(state: &AppState, server_id: &str) -> Result<(), Error> {
-    if server_id == native::NATIVE_SERVER_ID {
+    if native::is_reserved_server(server_id) {
         return Ok(());
     }
     known_server(state, server_id)
@@ -276,6 +276,7 @@ async fn update_chat_overrides(
         .map(|s| s.id)
         .collect();
     known.push(native::NATIVE_SERVER_ID.into());
+    known.push(native::ARTIFACTS_SERVER_ID.into());
     let overrides = state
         .services
         .db

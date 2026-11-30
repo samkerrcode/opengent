@@ -3,11 +3,13 @@
 //! worker threads and writes are naturally serialized.
 
 pub mod agents;
+pub mod artifacts;
 pub mod attachments;
 pub mod chats;
 mod db;
 mod migrations;
 
+pub use artifacts::Artifact;
 pub use attachments::{
     AttachmentKind, AttachmentMeta, AttachmentSource, AttachmentStore, LoadedFile, PageRef,
     PreparedAttachment, MAX_ATTACHMENT_BYTES, MAX_PDF_BYTES,

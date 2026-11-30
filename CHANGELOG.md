@@ -16,6 +16,16 @@ under *Unreleased*.
 
 ### Added
 
+- **Tools**: Models can show charts in a reply. The built-in `create_chart` tool draws a
+  line, bar, area, scatter or pie chart below its tool call, from values the model passes
+  or, with native tools on, from a CSV, TSV, JSON or JSON Lines file in the workspace. The
+  file's rows are copied when the chart is made, so later edits don't change it. Point at a
+  chart (or use the arrow keys) to see its values, or open **View data** for a table. The
+  app draws the chart from checked values with no charting library, and the model sees
+  only counts and ranges, never the file's data. On by default; turn it off or change its
+  permission in the new *Settings → Artifacts* section or a chat's ⚒ Tools menu; agents use
+  it once you add it — see the [feature guide](docs/features.md#charts).
+
 - **Tools**: Built-in native tools that work without any MCP server: `read_file`,
   `list_files`, `preview_data` (CSV, TSV, JSON, JSON Lines), `write_file` and `edit_file`.
   Each chat gets a private workspace with copies of its attachments in `inputs/`, and you can

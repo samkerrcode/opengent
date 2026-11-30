@@ -1,0 +1,269 @@
+//! `create_chart`: validates a chart from inline series or a table file and returns the spec
+//! to store. The tool plumbing (policies, storage, the result parts) is in `native::host`.
+
+use serde_json::{json, Map, Value};
+
+use super::chart::{
+    self, ChartPoint, ChartSeries, ChartSource, ChartSpec, ChartX, MAX_FILE_ROWS, MAX_SERIES,
+};
+use crate::domain::ToolAccess;
+use crate::native::files::{read_text, ToolDef, MAX_PREVIEW_BYTES};
+use crate::native::paths::{Access, Roots};
+use crate::native::preview::{self, ColumnsError, Format, XCell};
+
+pub const CREATE_CHART: &str = "create_chart";
+
+pub(crate) const TOOLS: [ToolDef; 1] = [ToolDef {
+    name: CREATE_CHART,
+    title: "Create chart",
+    description: "Show the user a chart (line, bar, area, scatter or pie) below this call. \
+        Pass the values inline as `series`, or, when offered, name a CSV/TSV/JSON/JSON Lines \
+        file with `data_file`, `x_column` and `y_columns` so the data never has to pass \
+        through the conversation. Returns the row count and each series' min and max.",
+    access: ToolAccess::ReadOnly,
+    parameters: || parameters(false),
+}];
+
+pub(crate) fn def(name: &str) -> Option<&'static ToolDef> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+/// The tool's schema; the file fields are offered only when native tools are on for the run.
+pub(crate) fn parameters(file_allowed: bool) -> Value {
+    let mut props = json!({
+        "type": { "type": "string", "enum": ["line", "bar", "area", "scatter", "pie"] },
+        "title": { "type": "string", "description": "Short chart title." },
+        "x_label": { "type": "string", "description": "X axis label." },
+        "y_label": { "type": "string", "description": "Y axis label." },
+        "unit": { "type": "string", "description": "Unit of the y values, e.g. `USD`, `%`, `ms`." },
+        "series": {
+            "type": "array",
+            "maxItems": MAX_SERIES,
+            "description": "Inline data: at most 12 series of at most 200 points. Every `x` is a \
+                number, or every `x` is a category or date string. A pie chart takes one series.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "points": {
+                        "type": "array",
+                        "maxItems": chart::MAX_INLINE_POINTS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": ["number", "string"] },
+                                "y": { "type": "number" }
+                            },
+                            "required": ["x", "y"]
+                        }
+                    }
+                },
+                "required": ["name", "points"]
+            }
+        }
+    });
+    if file_allowed {
+        let p = props.as_object_mut().expect("object");
+        p.insert(
+            "data_file".into(),
+            json!({ "type": "string", "description": "Instead of `series`: a .csv, .tsv, .json \
+                (array of records) or .jsonl file (relative path, or `@folder/...`), at most \
+                5,000 rows and 5 MB. Call preview_data first to learn its columns." }),
+        );
+        p.insert(
+            "x_column".into(),
+            json!({ "type": "string", "description": "With `data_file`: the x column." }),
+        );
+        p.insert(
+            "y_columns".into(),
+            json!({ "type": "array", "items": { "type": "string" }, "maxItems": MAX_SERIES,
+                "description": "With `data_file`: numeric columns, one series each." }),
+        );
+    }
+    json!({ "type": "object", "properties": props, "required": ["type", "title"] })
+}
+
+/// Builds the chart a call describes. `roots` is `None` when native tools aren't available
+/// to the run, which rules out `data_file`. `Err` texts are tool errors for the model.
+pub(crate) fn build(args: &Value, roots: Option<&Roots>) -> Result<ChartSpec, String> {
+    let args = args.as_object().ok_or("the arguments must be an object")?;
+    let head = chart::head(args)?;
+    let file = args.get("data_file").filter(|v| !v.is_null());
+    let series = args.get("series").filter(|v| !v.is_null());
+    match (series, file) {
+        (Some(_), Some(_)) => Err("pass either `series` or `data_file`, not both".into()),
+        (None, None) => Err("pass the data as `series` (or `data_file` for a file)".into()),
+        (Some(s), None) => chart::finish(head, chart::inline_series(s)?, ChartSource::Inline),
+        (None, Some(f)) => {
+            let roots = roots.ok_or(
+                "`data_file` needs native tools, which aren't on for this chat; pass the values \
+                 as inline `series`",
+            )?;
+            let path = f.as_str().ok_or("`data_file` must be a path string")?;
+            let (series, path, rows) = file_series(roots, path, args)?;
+            chart::finish(head, series, ChartSource::File { path, rows })
+        }
+    }
+}
+
+fn file_series(
+    roots: &Roots,
+    path: &str,
+    args: &Map<String, Value>,
+) -> Result<(Vec<ChartSeries>, String, u32), String> {
+    let x = args
+        .get("x_column")
+        .and_then(Value::as_str)
+        .ok_or("`data_file` needs `x_column`")?;
+    let ys: Vec<&str> = match args.get("y_columns") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().ok_or("`y_columns` must be strings"))
+            .collect::<Result<_, _>>()?,
+        Some(Value::String(s)) => vec![s.as_str()],
+        _ => return Err("`data_file` needs `y_columns`".into()),
+    };
+    if ys.is_empty() {
+        return Err("`y_columns` is empty".into());
+    }
+    if ys.len() > MAX_SERIES {
+        return Err(format!("a chart takes at most {MAX_SERIES} `y_columns`"));
+    }
+    if ys.iter().enumerate().any(|(i, y)| ys[..i].contains(y)) {
+        return Err("`y_columns` lists a column twice".into());
+    }
+    let r = roots.resolve(path, Access::Read)?;
+    let format = Format::from_name(&r.display).ok_or_else(|| {
+        format!(
+            "`{}`: charts read .csv, .tsv, .json and .jsonl files",
+            r.display
+        )
+    })?;
+    let text = read_text(&r, MAX_PREVIEW_BYTES)?;
+    let table =
+        preview::read_columns(&text, format, x, &ys, MAX_FILE_ROWS).map_err(|e| match e {
+            ColumnsError::TooManyRows { rows, limit } => format!(
+                "`{}` has {rows} rows; a chart reads at most {limit}. Aggregate the data into a \
+             smaller file first (for example with write_file), or pass a summarized inline \
+             `series`.",
+                r.display
+            ),
+            ColumnsError::Invalid(e) => format!("`{}`: {e}", r.display),
+        })?;
+    let rows = table.rows.len() as u32;
+    let mut series: Vec<ChartSeries> = ys
+        .iter()
+        .map(|name| ChartSeries {
+            name: (*name).to_owned(),
+            points: Vec::new(),
+        })
+        .collect();
+    for (x, values) in table.rows {
+        let x = match x {
+            XCell::Number(n) => ChartX::Number(n),
+            XCell::Text(t) => ChartX::Text(t),
+        };
+        for (s, y) in series.iter_mut().zip(values) {
+            if let Some(y) = y {
+                s.points.push(ChartPoint { x: x.clone(), y });
+            }
+        }
+    }
+    Ok((series, r.display, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::paths::tests::tree;
+    use serde_json::json;
+
+    #[test]
+    fn schema_offers_file_fields_only_when_allowed() {
+        let inline = parameters(false);
+        assert!(inline["properties"].get("data_file").is_none());
+        assert!(inline["properties"].get("series").is_some());
+        let file = parameters(true);
+        for k in ["data_file", "x_column", "y_columns"] {
+            assert!(file["properties"].get(k).is_some(), "{k}");
+        }
+        assert_eq!(inline["type"], "object");
+    }
+
+    #[test]
+    fn file_charts_snapshot_the_rows() {
+        let t = tree();
+        let ws = t.base.join("ws");
+        std::fs::write(ws.join("d.csv"), "day,a,b\nMon,1,10\nTue,2,\nWed,3,30\n").unwrap();
+        let args = json!({
+            "type": "line", "title": "Daily", "data_file": "d.csv",
+            "x_column": "day", "y_columns": ["a", "b"]
+        });
+        let spec = build(&args, Some(&t.roots)).unwrap();
+        assert_eq!(spec.series.len(), 2);
+        assert_eq!(spec.series[0].points.len(), 3);
+        assert_eq!(spec.series[1].points.len(), 2, "the empty cell is a gap");
+        assert_eq!(
+            spec.source,
+            ChartSource::File {
+                path: "d.csv".into(),
+                rows: 3
+            }
+        );
+        // The spec is a snapshot: editing the file afterwards changes nothing in it.
+        let before = serde_json::to_string(&spec).unwrap();
+        std::fs::write(ws.join("d.csv"), "day,a,b\nMon,9,9\n").unwrap();
+        assert_eq!(serde_json::to_string(&spec).unwrap(), before);
+    }
+
+    #[test]
+    fn file_input_is_checked() {
+        let t = tree();
+        let ws = t.base.join("ws");
+        let base = |extra: Value| {
+            let mut a = json!({ "type": "bar", "title": "t" });
+            a.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            a
+        };
+        let file = json!({ "data_file": "d.csv", "x_column": "x", "y_columns": ["y"] });
+        let e = build(&base(file.clone()), None).unwrap_err();
+        assert!(e.contains("needs native tools"), "{e}");
+        let e = build(
+            &base(json!({ "data_file": "../out/secret.txt", "x_column": "x", "y_columns": ["y"] })),
+            Some(&t.roots),
+        )
+        .unwrap_err();
+        assert!(!e.contains(t.base.to_str().unwrap()), "no host paths: {e}");
+        std::fs::write(ws.join("notes.txt"), "x").unwrap();
+        let e = build(
+            &base(json!({ "data_file": "notes.txt", "x_column": "x", "y_columns": ["y"] })),
+            Some(&t.roots),
+        )
+        .unwrap_err();
+        assert!(e.contains(".csv"), "{e}");
+        let body: String = std::iter::once("x,y\n".to_owned())
+            .chain((0..=MAX_FILE_ROWS).map(|i| format!("{i},{i}\n")))
+            .collect();
+        std::fs::write(ws.join("d.csv"), body).unwrap();
+        let e = build(&base(file.clone()), Some(&t.roots)).unwrap_err();
+        assert!(e.contains("5001 rows") && e.contains("inline"), "{e}");
+        assert!(
+            !e.contains("run_command"),
+            "run_command isn't offered yet: {e}"
+        );
+        let e = build(
+            &base(json!({ "series": [], "data_file": "d.csv" })),
+            Some(&t.roots),
+        )
+        .unwrap_err();
+        assert!(e.contains("not both"), "{e}");
+        let e = build(
+            &base(json!({ "data_file": "d.csv", "x_column": "x", "y_columns": ["y", "y"] })),
+            Some(&t.roots),
+        )
+        .unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+    }
+}

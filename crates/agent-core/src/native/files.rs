@@ -19,7 +19,7 @@ const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest file `write_file` writes and `edit_file` edits.
 pub(crate) const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Largest file `preview_data` reads.
-const MAX_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
 /// Entries one `list_files` call returns.
 pub(crate) const MAX_LIST_ENTRIES: usize = 500;
 const DEFAULT_LIST_DEPTH: u64 = 2;
@@ -205,7 +205,7 @@ fn open_bounded(r: &Resolved<'_>, max: u64) -> PathResult<(std::fs::File, u64)> 
 }
 
 /// The whole file as UTF-8 text.
-fn read_text(r: &Resolved<'_>, max: u64) -> PathResult<String> {
+pub(crate) fn read_text(r: &Resolved<'_>, max: u64) -> PathResult<String> {
     let (file, len) = open_bounded(r, max)?;
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(max + 1)

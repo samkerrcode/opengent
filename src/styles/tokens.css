@@ -51,6 +51,16 @@
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.06), 0 1px 1px rgba(0, 0, 0, 0.03);
   --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.14);
   --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+  /* chart series, in order; distinct in hue and lightness for color-blind readers */
+  --chart-1: #2f6fed;
+  --chart-2: #e07a1f;
+  --chart-3: #1d8a4e;
+  --chart-4: #c93d8f;
+  --chart-5: #7a5af0;
+  --chart-6: #0f8f9e;
+  --chart-7: #b5452f;
+  --chart-8: #6b7280;
+  --chart-grid: rgba(16, 20, 28, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -77,6 +87,15 @@
     --code-bg: #1d2129;
     --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
     --shadow-2: 0 10px 32px rgba(0, 0, 0, 0.5);
+    --chart-1: #6ea8ff;
+    --chart-2: #f5a053;
+    --chart-3: #5fd39a;
+    --chart-4: #f07cc0;
+    --chart-5: #a993ff;
+    --chart-6: #4fd0dc;
+    --chart-7: #ff8a70;
+    --chart-8: #a3aab8;
+    --chart-grid: rgba(255, 255, 255, 0.08);
   }
 }
 
@@ -85,6 +104,7 @@
     --border: var(--border-strong);
     --fg-muted: var(--fg);
     --fg-faint: var(--fg-muted);
+    --chart-grid: var(--border-strong);
   }
 }
 

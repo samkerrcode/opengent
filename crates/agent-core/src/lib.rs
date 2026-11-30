@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod agents;
+pub mod artifacts;
 pub mod config;
 pub mod domain;
 pub mod error;

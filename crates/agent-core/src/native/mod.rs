@@ -10,10 +10,10 @@
 //! `NATIVE_SERVER_ID`; the global policies (a default plus per-tool entries, where Disable
 //! is a ceiling) come from Settings → Native tools.
 
-mod files;
+pub(crate) mod files;
 mod folders;
 mod host;
-mod paths;
+pub(crate) mod paths;
 pub mod preview;
 mod workspace;
 
@@ -34,11 +34,11 @@ use crate::Result;
 
 pub use folders::MAX_FOLDERS;
 pub(crate) use host::BuiltinHost;
-pub use host::{scoped_view, BuiltinBrief};
+pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief};
 
 /// Reserved server id of the built-in file tools in permission scopes.
 pub const NATIVE_SERVER_ID: &str = "builtin:native";
-/// Reserved for the artifacts tools (not offered yet).
+/// Reserved server id of the built-in artifact tools (`create_chart`) in permission scopes.
 pub const ARTIFACTS_SERVER_ID: &str = "builtin:artifacts";
 /// How the built-in tools are labeled to the user and the model.
 pub const NATIVE_DISPLAY_NAME: &str = "Native tools";

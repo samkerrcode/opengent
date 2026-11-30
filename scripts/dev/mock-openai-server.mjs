@@ -15,6 +15,9 @@
 //   xAI output_modalities filter drops.
 // - "use tool <name>" against a request with tools returns a function_call item; the
 //   follow-up must answer every call with a function_call_output.
+// - Both protocols: "use tool create_chart" sends a valid inline bar chart; "use tool
+//   create_chart from <file> [x_column] [y_column]" charts a workspace file (columns
+//   default to `x` and `y`). Other tools get `{ "text": "hello from the mock …" }`.
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
 //   unless their schema is strict-compatible — otherwise the request fails with 400.
@@ -24,6 +27,25 @@ import { createHash } from "node:crypto";
 const port = Number(process.argv[2] ?? 8787);
 const models = ["mock-fast", "mock-slow", "mock-vision", "mock-reasoning"];
 const SECRET = "mock-openai";
+
+// Arguments the mock sends for a tool call; `create_chart` gets a chart it will accept.
+function toolArguments(name, prompt, fallback) {
+  if (name !== "create_chart") return JSON.stringify({ text: fallback });
+  const file = /use tool create_chart from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);
+  if (file) {
+    return JSON.stringify({ type: "line", title: `Chart of ${file[1]}`, data_file: file[1], x_column: file[2] ?? "x", y_columns: [file[3] ?? "y"] });
+  }
+  return JSON.stringify({
+    type: "bar",
+    title: "Mock quarterly sales",
+    y_label: "Sales",
+    unit: "USD",
+    series: [
+      { name: "2025", points: [{ x: "Q1", y: 120 }, { x: "Q2", y: 135 }, { x: "Q3", y: 128 }, { x: "Q4", y: 160 }] },
+      { name: "2026", points: [{ x: "Q1", y: 140 }, { x: "Q2", y: 150 }, { x: "Q3", y: 171 }, { x: "Q4", y: 190 }] },
+    ],
+  });
+}
 const sign = (payload) => createHash("sha256").update(`${SECRET}:${payload}`).digest("base64");
 /** Encrypted reasoning blobs this server issued (process lifetime). */
 const issuedReasoning = new Set();
@@ -124,7 +146,7 @@ async function handleResponses(req, res, body) {
     await streamText(`Calling the \`${name}\` tool now.`, "commentary");
     const i = index++;
     const call_id = `call_${Date.now().toString(36)}`;
-    const args = JSON.stringify({ text: "hello from the mock OpenAI model" });
+    const args = toolArguments(name, userText, "hello from the mock OpenAI model");
     send("response.output_item.added", { output_index: i, item: { id: `fc_${i}`, type: "function_call", call_id, name, arguments: "", status: "in_progress" } });
     send("response.function_call_arguments.delta", { output_index: i, item_id: `fc_${i}`, delta: args.slice(0, 10) });
     send("response.function_call_arguments.delta", { output_index: i, item_id: `fc_${i}`, delta: args.slice(10) });
@@ -212,14 +234,15 @@ createServer(async (req, res) => {
     // Tool-call trigger: the message "use tool <exposed_name>" against a request that lists
     // tools produces a real tool_calls turn. The follow-up request (which contains role
     // "tool" messages) gets a normal reply summarizing the tool output.
-    const toolCall = parsed.tools?.length && /use tool (\S+)/.exec(last);
+    const answeringTool = parsed.messages.at(-1)?.role === "tool";
+    const toolCall = !answeringTool && parsed.tools?.length && /use tool (\S+)/.exec(last);
     if (toolCall) {
       const wanted = toolCall[1];
       const spec = parsed.tools.find((t) => t.function?.name === wanted);
       const name = spec ? wanted : parsed.tools[0].function.name;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       await streamWords(`Calling the \`${name}\` tool now.`);
-      const argsJson = JSON.stringify({ text: "hello from the mock model" });
+      const argsJson = toolArguments(name, last, "hello from the mock model");
       res.write(
         `data: ${JSON.stringify({
           id: "x",

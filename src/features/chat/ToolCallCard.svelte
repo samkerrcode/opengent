@@ -3,6 +3,7 @@
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import { isBuiltinCall } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
   import type { ToolCallStatus } from "$lib/ipc/commands";
   import type { ToolSegment } from "$lib/state/run-reducer";
@@ -28,10 +29,13 @@
   // Server-declared hints for the approval prompt: looked up live so they reflect the
   // current tool definition. Untrusted metadata — informational only.
   // Built-in tools carry their own (compiled-in) access.
+  const builtinArtifacts = $derived(isBuiltinCall(segment.call, artifactStore.status));
   const info = $derived(
     isBuiltinCall(segment.call, nativeStore.status)
       ? nativeStore.status?.tools.find((t) => t.name === segment.call.tool)
-      : segment.call.server
+      : builtinArtifacts
+        ? artifactStore.status?.tools.find((t) => t.name === segment.call.tool)
+        : segment.call.server
         ? mcpStore.servers
             .find((s) => s.name === segment.call.server)
             ?.tools.find((t) => t.name === segment.call.tool)
@@ -55,6 +59,7 @@
       .map((p) => {
         if (p?.type === "text") return p.text ?? "";
         if (p?.type === "loaded_tools") return `Loaded: ${(p.names ?? []).join(", ")}`;
+        if (p?.type === "artifact") return `[${p.kind ?? "artifact"} “${p.title ?? ""}” shown below]`;
         if (p?.type === "image" || p?.type === "audio") return `[${p.type} omitted]`;
         if (p?.type === "resource") return p.resource?.text ?? `[resource ${p.resource?.uri ?? ""}]`;
         return "";
@@ -80,7 +85,9 @@
       ? `Saved to ${agent.name}'s tool permissions (change it in the agent editor or the ⚒ Tools menu).`
       : isBuiltinCall(segment.call, nativeStore.status)
         ? "Saved for this chat only. The default for every chat is set in Settings → Native tools."
-        : "Saved for this chat only. Defaults for every chat are set in Connections.",
+        : builtinArtifacts
+          ? "Saved for this chat only. The default for every chat is set in Settings → Artifacts."
+          : "Saved for this chat only. Defaults for every chat are set in Connections.",
   );
 
   function decide(decision: "allow_once" | "always_allow" | "deny") {

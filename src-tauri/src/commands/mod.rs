@@ -2,12 +2,14 @@
 //! and returns serializable DTOs. Secrets are never returned to the webview.
 
 mod agents;
+mod artifacts;
 mod chats;
 mod mcp;
 mod native;
 mod providers;
 
 pub use agents::*;
+pub use artifacts::*;
 pub use chats::*;
 pub use mcp::*;
 pub use native::*;

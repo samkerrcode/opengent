@@ -109,6 +109,8 @@ pub fn run() {
             commands::set_tool_settings,
             commands::resolve_tool_approval,
             commands::get_native_tools_status,
+            commands::get_artifact_tools_status,
+            commands::get_artifact,
             commands::list_native_folders,
             commands::add_native_folder,
             commands::set_native_folder_writable,

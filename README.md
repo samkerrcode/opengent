@@ -216,9 +216,8 @@ Also being designed in open issues, not yet approved: shipping the command line 
 release downloads ([#65](https://github.com/samkerrcode/opengent/issues/65)), adding MCP
 servers from the command line ([#62](https://github.com/samkerrcode/opengent/issues/62)),
 publishing `agent-core` as a Rust agent SDK
-([#60](https://github.com/samkerrcode/opengent/issues/60)), and chart and HTML artifacts
-([#53](https://github.com/samkerrcode/opengent/issues/53),
-[#54](https://github.com/samkerrcode/opengent/issues/54)).
+([#60](https://github.com/samkerrcode/opengent/issues/60)), and HTML artifacts
+([#54](https://github.com/samkerrcode/opengent/issues/54)).
 
 Have an idea? Open a [feature or enhancement request](https://github.com/samkerrcode/opengent/issues/new/choose).
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved.

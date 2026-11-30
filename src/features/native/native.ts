@@ -8,12 +8,13 @@ export const NATIVE_SERVER_ID = "builtin:native";
 /** What the permission helpers need from a tool server (an MCP server view or the built-ins). */
 export type ToolSource = { id: string; tools: ToolInfo[] };
 
-export function nativeSource(status: NativeToolsStatus): ToolSource {
+export function nativeSource(status: Pick<NativeToolsStatus, "server_id" | "tools">): ToolSource {
   return { id: status.server_id, tools: status.tools };
 }
 
-export function nativeView(views: ScopedServerView[] | undefined): ScopedServerView | undefined {
-  return views?.find((v) => v.server_id === NATIVE_SERVER_ID);
+/** A built-in group's view among a scope's server views (the native tools by default). */
+export function nativeView(views: ScopedServerView[] | undefined, serverId: string = NATIVE_SERVER_ID): ScopedServerView | undefined {
+  return views?.find((v) => v.server_id === serverId);
 }
 
 /** Settings → Native tools per-tool policies with one tool set, or reset to the default (`null`). */
@@ -36,7 +37,7 @@ export function activeBuiltins(view: ScopedServerView | undefined): number {
 
 /** Built-ins are exposed under their own name (no `server__` prefix) and labeled with
  * the built-in display name. */
-export function isBuiltinCall(call: Pick<ToolCallInfo, "name" | "tool" | "server">, status: NativeToolsStatus | null): boolean {
+export function isBuiltinCall(call: Pick<ToolCallInfo, "name" | "tool" | "server">, status: Pick<NativeToolsStatus, "name"> | null): boolean {
   return status !== null && call.server === status.name && call.name === call.tool;
 }
 

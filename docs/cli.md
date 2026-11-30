@@ -198,6 +198,20 @@ workspace and the folders granted in the app; folders can't be granted from the 
 line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave native tools as
 the chat has them.
 
+**Charts.** The built-in `create_chart` tool (*Settings → Artifacts*, on by default) follows
+the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
+title and each series' range:
+
+```text
+[tool] Artifacts/create_chart
+[chart] Quarterly sales (open the chat in the app to see it)
+  - 2026: 4 point(s), min 140 USD, max 190 USD
+```
+
+The chart is saved with the chat, so it appears when you open the chat in the app. With
+`--json`, the `tool_result` event's `content` has the summary as a `text` part and an
+`{"type": "artifact", "id", "kind": "chart", "version", "title"}` part.
+
 ## Scripting
 
 **Plain text.** Stdout is exactly the reply. Check the exit code rather than parsing stderr:

@@ -9,10 +9,12 @@ use std::time::Duration;
 use agent_core::agent::launcher::{launch, RunParams, RunServices, RunStarted, MAX_PROMPT_CHARS};
 use agent_core::agent::{RunCoordinator, RunSink};
 use agent_core::agents::{AgentInput, AgentServerAccess, ModelRef};
+use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
+use agent_core::domain::ArtifactId;
 use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
 use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore};
-use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
+use agent_core::native::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID};
 use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
@@ -20,6 +22,7 @@ use agent_core::providers::registry::{
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::agents as agents_repo;
+use agent_core::storage::artifacts as artifacts_repo;
 use agent_core::storage::chats as repo;
 use agent_core::storage::{AttachmentStore, Db, MessageStatus, StoredMessage};
 use agent_core::Error;
@@ -351,6 +354,18 @@ const WRITE_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+const CHART_INLINE_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"bar\",\"title\":\"Sales\",\"series\":[{\"name\":\"EU\",\"points\":[{\"x\":\"Q1\",\"y\":3},{\"x\":\"Q2\",\"y\":5}]}]}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+const CHART_FILE_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"line\",\"title\":\"Daily\",\"data_file\":\"d.csv\",\"x_column\":\"day\",\"y_columns\":[\"visits\"]}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 const DONE_TEXT: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#,
     "\n\n",
@@ -364,9 +379,15 @@ async fn scripted(
     h: &Harness,
     responses: Vec<&'static str>,
 ) -> (ModelRef, tokio::sync::oneshot::Receiver<Vec<String>>) {
+    scripted_on(&h.services, responses).await
+}
+
+async fn scripted_on(
+    services: &RunServices,
+    responses: Vec<&'static str>,
+) -> (ModelRef, tokio::sync::oneshot::Receiver<Vec<String>>) {
     let (origin, requests) = common::serve_many(responses).await;
-    let p = h
-        .services
+    let p = services
         .providers
         .save(ProviderInput {
             id: None,
@@ -492,11 +513,11 @@ async fn native_tools_are_offered_only_where_allowed() {
         }
     };
 
-    // Off in Settings (the default).
+    // Off in Settings (the default): only the artifact tools, which are on by default.
     let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
+    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
 
     // On in Settings, but turned off in this chat.
     enable_native(&h);
@@ -511,7 +532,7 @@ async fn native_tools_are_offered_only_where_allowed() {
     .unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
+    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
 
     // An agent without a `builtin:native` entry.
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
@@ -619,4 +640,174 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
         .unwrap();
     run(model, chat.id).await;
     assert_ceiling(&requests.await.unwrap()[0]);
+}
+
+/// The stored result of the chat's (only) tool call.
+async fn tool_result(db: &Db, chat_id: ChatId) -> (serde_json::Value, bool) {
+    messages(db, chat_id)
+        .await
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("tool result stored")
+}
+
+fn artifact_id(content: &serde_json::Value) -> ArtifactId {
+    let part = content
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["type"] == "artifact")
+        .unwrap_or_else(|| panic!("no artifact part: {content}"));
+    assert_eq!(part["kind"], "chart");
+    assert_eq!(part["version"], 1);
+    part["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_charts_work_without_native_tools() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![CHART_INLINE_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "chart it"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let first = common::request_json(&requests[0]);
+    let tool = &first["tools"][0]["function"];
+    assert_eq!(tool["name"], "create_chart");
+    assert!(tool["parameters"]["properties"].get("data_file").is_none());
+    let system = first["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("You can call built-in tools.") && system.contains("Charts:"),
+        "{system}"
+    );
+    assert!(!system.contains("preview_data"), "{system}");
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let id = artifact_id(&content);
+    let stored = db
+        .call(move |c| artifacts_repo::get(c, chat.id, id))
+        .await
+        .unwrap();
+    let ArtifactPayload::Chart(spec) = stored.payload;
+    assert_eq!(spec.title, "Sales");
+    assert_eq!(spec.series[0].points.len(), 2);
+    // The model gets the summary, never the artifact reference.
+    let second = requests[1].as_str();
+    assert!(second.contains("min 3, max 5"), "{second}");
+    assert!(!second.contains(&id.to_string()), "{second}");
+    assert!(
+        !h.services.native.workspace_path(chat.id).exists(),
+        "no workspace for inline data"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn charts_from_a_file_are_snapshots() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let ws = h.services.native.workspace_path(chat.id);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("d.csv"), "day,visits\nMon,10\nTue,\"12\"\nWed,9\n").unwrap();
+    let (model, requests) = scripted(&h, vec![CHART_FILE_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "chart d.csv"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let first = common::request_json(&requests[0]);
+    let chart = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "create_chart")
+        .expect("create_chart offered");
+    assert!(chart["function"]["parameters"]["properties"]["data_file"].is_object());
+    let system = first["messages"][0]["content"].to_string();
+    assert!(system.contains("call `preview_data` first"), "{system}");
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let id = artifact_id(&content);
+    let get = || {
+        let db = db.clone();
+        async move {
+            db.call(move |c| artifacts_repo::get(c, chat.id, id))
+                .await
+                .unwrap()
+        }
+    };
+    let before = get().await;
+    std::fs::write(ws.join("d.csv"), "day,visits\nMon,999\n").unwrap();
+    let after = get().await;
+    assert_eq!(before, after, "editing the file doesn't change the chart");
+    let ArtifactPayload::Chart(spec) = after.payload;
+    assert_eq!(spec.series[0].points.len(), 3);
+    assert!(requests[1].contains("3 rows"), "{}", requests[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn charts_are_offered_only_where_allowed() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let run = |chat: ChatId| {
+        let services = h.services.clone();
+        async move {
+            let (model, requests) = scripted_on(&services, vec![DONE_TEXT]).await;
+            let sink = Collector::default();
+            launch(
+                &services,
+                params(chat, Some(model), "hi"),
+                sink.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            sink.wait().await;
+            offered_tools(&requests.await.unwrap()[0])
+        }
+    };
+    // Turned off in this chat.
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let id = chat.id;
+    db.call(move |c| {
+        let mut o = ChatToolOverrides::default();
+        o.set_server_off(ARTIFACTS_SERVER_ID, true);
+        repo::set_tool_overrides(c, id, &o)
+    })
+    .await
+    .unwrap();
+    assert!(run(chat.id).await.is_empty());
+    // Off in Settings.
+    h.services
+        .settings
+        .update(&serde_json::json!({ "artifacts": { "enabled": false } }))
+        .unwrap();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    assert!(run(chat.id).await.is_empty());
 }

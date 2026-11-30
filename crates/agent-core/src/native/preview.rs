@@ -613,6 +613,267 @@ impl Preview {
     }
 }
 
+/// An x value read for a chart: a number, or text (a category, a date).
+#[derive(Debug, Clone, PartialEq)]
+pub enum XCell {
+    Number(f64),
+    Text(String),
+}
+
+/// The chart columns of a table: one x value and one y per requested column for each row
+/// (`None` = empty or missing cell, a gap in that series).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartColumns {
+    pub rows: Vec<(XCell, Vec<Option<f64>>)>,
+}
+
+/// Why `read_columns` couldn't read a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnsError {
+    /// More data rows than allowed; `rows` counts them all.
+    TooManyRows {
+        rows: usize,
+        limit: usize,
+    },
+    Invalid(String),
+}
+
+impl std::fmt::Display for ColumnsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyRows { rows, limit } => {
+                write!(f, "the data has {rows} rows; the limit is {limit}")
+            }
+            Self::Invalid(e) => f.write_str(e),
+        }
+    }
+}
+
+fn number_cell(raw: &str) -> Option<f64> {
+    matches!(infer_text(raw), ColumnType::Integer | ColumnType::Number)
+        .then(|| raw.trim().parse::<f64>().ok())
+        .flatten()
+        .filter(|v| v.is_finite())
+}
+
+fn y_text(raw: &str, column: &str, row: usize) -> Result<Option<f64>, ColumnsError> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    number_cell(raw).map(Some).ok_or_else(|| {
+        ColumnsError::Invalid(format!(
+            "row {row}: `{column}` is `{}`, not a number",
+            truncate_cell(raw.trim(), 40)
+        ))
+    })
+}
+
+fn y_json(v: Option<&Value>, column: &str, row: usize) -> Result<Option<f64>, ColumnsError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => Ok(n.as_f64().filter(|v| v.is_finite())),
+        Some(Value::String(s)) => y_text(s, column, row),
+        Some(other) => Err(ColumnsError::Invalid(format!(
+            "row {row}: `{column}` is {}, not a number",
+            json_kind(other).as_str()
+        ))),
+    }
+}
+
+fn x_json(v: Option<&Value>) -> Option<XCell> {
+    match v? {
+        Value::Null => None,
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()).map(XCell::Number),
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => Some(XCell::Text(s.trim().to_owned())),
+        other => Some(XCell::Text(json_text(other))),
+    }
+}
+
+fn x_text(raw: &str) -> Option<XCell> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(number_cell(s).map_or_else(|| XCell::Text(s.to_owned()), XCell::Number))
+}
+
+fn truncate_cell(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+/// Collects rows up to `limit`, counting the rest for the error.
+struct RowSink {
+    rows: Vec<(XCell, Vec<Option<f64>>)>,
+    count: usize,
+    limit: usize,
+}
+
+impl RowSink {
+    fn push(&mut self, x: Option<XCell>, ys: Vec<Option<f64>>) {
+        self.count += 1;
+        if self.count > self.limit {
+            return;
+        }
+        // A row without an x value can't be placed on the chart.
+        if let Some(x) = x {
+            self.rows.push((x, ys));
+        }
+    }
+
+    fn finish(self) -> Result<ChartColumns, ColumnsError> {
+        if self.count > self.limit {
+            return Err(ColumnsError::TooManyRows {
+                rows: self.count,
+                limit: self.limit,
+            });
+        }
+        Ok(ChartColumns { rows: self.rows })
+    }
+}
+
+fn missing_column(name: &str, available: &[String]) -> ColumnsError {
+    let mut shown: Vec<&str> = available.iter().take(20).map(String::as_str).collect();
+    if available.len() > shown.len() {
+        shown.push("…");
+    }
+    ColumnsError::Invalid(format!(
+        "there is no column `{name}`; the columns are: {}",
+        shown.join(", ")
+    ))
+}
+
+/// Reads the `x` column and the `ys` columns of every row of a table, for a chart. Values
+/// must be numbers in the y columns (empty cells are gaps). At most `limit` data rows.
+pub fn read_columns(
+    text: &str,
+    format: Format,
+    x: &str,
+    ys: &[&str],
+    limit: usize,
+) -> Result<ChartColumns, ColumnsError> {
+    let mut sink = RowSink {
+        rows: Vec::new(),
+        count: 0,
+        limit,
+    };
+    match format {
+        Format::Delimited(delim) => {
+            let mut header: Option<Vec<String>> = None;
+            let mut index: Vec<usize> = Vec::new();
+            let mut failed: Option<ColumnsError> = None;
+            let open = scan_delimited(text, delim, usize::MAX, |row, _| {
+                if failed.is_some() {
+                    return;
+                }
+                if header.is_none() {
+                    let names: Vec<String> = row.iter().map(|c| c.trim().to_owned()).collect();
+                    for want in std::iter::once(&x).chain(ys) {
+                        match names.iter().position(|n| n == want) {
+                            Some(i) => index.push(i),
+                            None => {
+                                failed = Some(missing_column(want, &names));
+                                return;
+                            }
+                        }
+                    }
+                    header = Some(names);
+                    return;
+                }
+                let cell = |i: usize| row.get(i).map_or("", String::as_str);
+                let line = sink.count + 1;
+                if sink.count >= limit {
+                    sink.push(None, Vec::new());
+                    return;
+                }
+                let mut values = Vec::with_capacity(ys.len());
+                for (k, col) in ys.iter().enumerate() {
+                    match y_text(cell(index[k + 1]), col, line) {
+                        Ok(v) => values.push(v),
+                        Err(e) => {
+                            failed = Some(e);
+                            return;
+                        }
+                    }
+                }
+                sink.push(x_text(cell(index[0])), values);
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if header.is_none() {
+                return Err(ColumnsError::Invalid("the file is empty".into()));
+            }
+            if open {
+                return Err(ColumnsError::Invalid(
+                    "the file ends inside a quoted field".into(),
+                ));
+            }
+        }
+        Format::JsonArray | Format::JsonLines => {
+            let mut keys: HashSet<String> = HashSet::new();
+            let mut record = |item: Value, sink: &mut RowSink| -> Result<(), ColumnsError> {
+                let line = sink.count + 1;
+                if sink.count >= limit {
+                    sink.push(None, Vec::new());
+                    return Ok(());
+                }
+                let Value::Object(map) = item else {
+                    return Err(ColumnsError::Invalid(format!(
+                        "row {line} is not an object; charts read records with named fields"
+                    )));
+                };
+                if keys.len() < MAX_COLUMNS {
+                    keys.extend(map.keys().take(MAX_COLUMNS).cloned());
+                }
+                let mut values = Vec::with_capacity(ys.len());
+                for col in ys {
+                    values.push(y_json(map.get(*col), col, line)?);
+                }
+                sink.push(x_json(map.get(x)), values);
+                Ok(())
+            };
+            if format == Format::JsonArray {
+                if !text.trim_start().starts_with('[') {
+                    return Err(ColumnsError::Invalid(
+                        "the JSON is not an array of records".into(),
+                    ));
+                }
+                let items: Vec<Value> = serde_json::from_str(text)
+                    .map_err(|e| ColumnsError::Invalid(format!("the JSON can't be parsed: {e}")))?;
+                for item in items {
+                    record(item, &mut sink)?;
+                }
+            } else {
+                for (n, line) in text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, l)| !l.trim().is_empty())
+                {
+                    let item = serde_json::from_str::<Value>(line).map_err(|_| {
+                        ColumnsError::Invalid(format!("line {} is not valid JSON", n + 1))
+                    })?;
+                    record(item, &mut sink)?;
+                }
+            }
+            // A column no record has is a mistake, not a gap.
+            if sink.count > 0 {
+                let mut known: Vec<String> = keys.iter().cloned().collect();
+                known.sort();
+                for want in std::iter::once(&x).chain(ys) {
+                    if !keys.contains(*want) && keys.len() < MAX_COLUMNS {
+                        return Err(missing_column(want, &known));
+                    }
+                }
+            }
+        }
+    }
+    sink.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +1003,85 @@ mod tests {
         assert_eq!(p.rows.len(), PREVIEW_ROWS);
         assert!(p.rows.iter().all(|r| r.len() == MAX_COLUMNS));
         assert!(p.rows.iter().flatten().filter(|c| !c.is_empty()).count() <= PREVIEW_ROWS);
+    }
+
+    #[test]
+    fn read_columns_reads_quoted_csv_with_gaps() {
+        let csv = "\u{feff}month,\"sales, EU\",cost\r\nJan,\"1,5\",2\r\n\"Feb\",3,\r\n,4,4\r\n2024-03,5.5,1e2\r\n";
+        // `1,5` inside quotes is one field (and not a number).
+        let e = read_columns(csv, Format::Delimited(','), "month", &["sales, EU"], 10).unwrap_err();
+        assert!(
+            e.to_string().contains("row 1") && e.to_string().contains("not a number"),
+            "{e}"
+        );
+        let t = read_columns(csv, Format::Delimited(','), "month", &["cost"], 10).unwrap();
+        assert_eq!(
+            t.rows,
+            vec![
+                (XCell::Text("Jan".into()), vec![Some(2.0)]),
+                (XCell::Text("Feb".into()), vec![None]),
+                (XCell::Text("2024-03".into()), vec![Some(100.0)]),
+            ],
+            "the row without an x value is skipped"
+        );
+        let n = read_columns(
+            "x\ty\n1\t2\n3\t4\n",
+            Format::Delimited('\t'),
+            "x",
+            &["y"],
+            10,
+        )
+        .unwrap();
+        assert_eq!(n.rows[1], (XCell::Number(3.0), vec![Some(4.0)]));
+    }
+
+    #[test]
+    fn read_columns_reads_json_arrays_and_lines() {
+        let arr = r#"[{"t": 1, "v": 2.5, "w": "3"}, {"t": 2, "v": null}, {"t": "x", "v": 1}]"#;
+        let t = read_columns(arr, Format::JsonArray, "t", &["v", "w"], 10).unwrap();
+        assert_eq!(t.rows[0], (XCell::Number(1.0), vec![Some(2.5), Some(3.0)]));
+        assert_eq!(t.rows[1], (XCell::Number(2.0), vec![None, None]));
+        assert_eq!(t.rows[2].0, XCell::Text("x".into()));
+        let lines = "{\"a\": \"q1\", \"b\": 1}\n\n{\"a\": \"q2\", \"b\": 2}\n";
+        let t = read_columns(lines, Format::JsonLines, "a", &["b"], 10).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        let e = read_columns(
+            r#"[{"a": 1, "b": true}]"#,
+            Format::JsonArray,
+            "a",
+            &["b"],
+            10,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not a number"), "{e}");
+        let e = read_columns("[1, 2]", Format::JsonArray, "a", &["b"], 10).unwrap_err();
+        assert!(e.to_string().contains("not an object"), "{e}");
+        let e = read_columns("{\"a\": 1}\nnope\n", Format::JsonLines, "a", &["a"], 10).unwrap_err();
+        assert!(e.to_string().contains("line 2"), "{e}");
+    }
+
+    #[test]
+    fn read_columns_names_missing_columns_and_counts_overflow() {
+        let e = read_columns("a,b\n1,2\n", Format::Delimited(','), "a", &["c"], 10).unwrap_err();
+        assert!(
+            e.to_string().contains("no column `c`") && e.to_string().contains("a, b"),
+            "{e}"
+        );
+        let e = read_columns(r#"[{"a": 1}]"#, Format::JsonArray, "a", &["z"], 10).unwrap_err();
+        assert!(e.to_string().contains("no column `z`"), "{e}");
+        let body: String = std::iter::once("x,y\n".to_owned())
+            .chain((0..12).map(|i| format!("{i},{i}\n")))
+            .collect();
+        assert_eq!(
+            read_columns(&body, Format::Delimited(','), "x", &["y"], 10).unwrap_err(),
+            ColumnsError::TooManyRows {
+                rows: 12,
+                limit: 10
+            }
+        );
+        assert!(matches!(
+            read_columns("", Format::Delimited(','), "x", &["y"], 10),
+            Err(ColumnsError::Invalid(_))
+        ));
     }
 }

@@ -54,10 +54,24 @@ import type { ScheduleInput } from "$lib/generated/bindings/ScheduleInput";
 import type { ScheduleOutcome } from "$lib/generated/bindings/ScheduleOutcome";
 import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
+import type { Artifact } from "$lib/generated/bindings/Artifact";
+import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
+import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
+import type { ChartSeries } from "$lib/generated/bindings/ChartSeries";
+import type { ChartPoint } from "$lib/generated/bindings/ChartPoint";
+import type { ChartType } from "$lib/generated/bindings/ChartType";
+import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
   NativeFolder,
   NativeToolsStatus,
+  Artifact,
+  ArtifactToolsStatus,
+  ChartSpec,
+  ChartSeries,
+  ChartPoint,
+  ChartType,
+  ChartX,
   Agent,
   AgentInput,
   AgentSchedule,
@@ -222,6 +236,10 @@ export const commands = {
   removeNativeFolder: (scope: PermissionScope, name: string) =>
     invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
   openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
+
+  // Artifacts (charts) created by built-in tools, rendered from storage.
+  getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),
+  getArtifact: (chatId: ChatId, id: string) => invoke<Artifact>("get_artifact", { chatId, id }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

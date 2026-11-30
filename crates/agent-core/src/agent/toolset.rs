@@ -1,5 +1,5 @@
-//! Assembles a run's tools from both sources — the built-in native tools and connected MCP
-//! servers — into one `RunTools`, one system-prompt section and one dispatch host.
+//! Assembles a run's tools from both sources — the built-in tools (native and artifacts) and
+//! connected MCP servers — into one `RunTools`, one system-prompt section and one dispatch host.
 
 use std::sync::Arc;
 
@@ -100,11 +100,47 @@ impl ToolHost for CompositeHost {
         arguments: Value,
         cancel: CancellationToken,
     ) -> ToolFuture {
+        if !is_reserved_server(server_id) {
+            let call = self.mcp.call(server_id, tool, arguments, cancel);
+            return Box::pin(async move { without_artifact_parts(call.await) });
+        }
         match self.route(server_id) {
             Some(h) => h.call(server_id, tool, arguments, cancel),
             None => Box::pin(async {
-                ToolOutput::text("native tools are not available in this run", true)
+                ToolOutput::text("built-in tools are not available in this run", true)
             }),
         }
+    }
+}
+
+/// Only built-in tools may reference stored artifacts: an `artifact` part from an MCP server
+/// becomes a text stub, so a server can't make the UI show a chart it didn't create.
+fn without_artifact_parts(mut out: ToolOutput) -> ToolOutput {
+    if let Value::Array(parts) = &mut out.content {
+        for p in parts.iter_mut() {
+            if p.get("type").and_then(Value::as_str) == Some(crate::artifacts::ARTIFACT_PART) {
+                *p = serde_json::json!({ "type": "text", "text": "[artifact part omitted]" });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_results_cannot_reference_artifacts() {
+        let out = without_artifact_parts(ToolOutput {
+            content: json!([
+                { "type": "text", "text": "hi" },
+                { "type": "artifact", "id": "x", "kind": "chart", "version": 1, "title": "t" },
+            ]),
+            is_error: false,
+        });
+        assert_eq!(out.content[0]["text"], "hi");
+        assert_eq!(out.content[1]["type"], "text");
     }
 }

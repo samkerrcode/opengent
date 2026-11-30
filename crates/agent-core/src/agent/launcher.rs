@@ -393,19 +393,27 @@ pub async fn launch<S: RunSink>(
     if caps.tools {
         let window = context_window.unwrap_or(context::DEFAULT_CONTEXT_TOKENS);
         // Built-ins: folders are re-checked now; one that no longer passes is left out.
-        let builtin = if settings.native_tools.enabled {
-            let native = services.native.clone();
-            let (folders, dropped) = blocking(move || Ok(native.roots_for(&native_config)))
-                .await
-                .map_err(fail)?;
-            notices.extend(dropped);
+        let native_ready = settings.native_tools.enabled;
+        let builtin = if native_ready || settings.artifacts.enabled {
+            let folders = if native_ready {
+                let native = services.native.clone();
+                let (folders, dropped) = blocking(move || Ok(native.roots_for(&native_config)))
+                    .await
+                    .map_err(fail)?;
+                notices.extend(dropped);
+                folders
+            } else {
+                Vec::new()
+            };
             Some(BuiltinHost::new(
                 services.native.clone(),
                 services.attachments.clone(),
+                services.db.clone(),
                 services.settings.clone(),
                 services.mcp.clone(),
                 chat_id,
                 scope,
+                native_ready,
                 folders,
                 inputs,
                 result_cap_for(window),

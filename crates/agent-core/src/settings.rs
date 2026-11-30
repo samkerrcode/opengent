@@ -36,6 +36,7 @@ pub struct Settings {
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub native_tools: NativeToolsSettings,
+    pub artifacts: ArtifactSettings,
 }
 
 /// Settings → Native tools: the built-in file tools (`crate::native`). Read live at every
@@ -66,6 +67,41 @@ impl Default for NativeToolsSettings {
 
 impl NativeToolsSettings {
     /// The global policy of one built-in tool, before any chat or agent applies its own.
+    pub fn policy(&self, tool: &str) -> ToolPolicy {
+        self.tool_policies
+            .get(tool)
+            .copied()
+            .unwrap_or(self.default_policy)
+    }
+}
+
+/// Settings → Artifacts: the built-in tools that show the user charts (`crate::artifacts`).
+/// Read live at every tool dispatch, like the native tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ArtifactSettings {
+    /// On by default: inline charts send the provider nothing the model didn't write.
+    pub enabled: bool,
+    /// Policy of each artifact tool without its own entry in `tool_policies`.
+    pub default_policy: ToolPolicy,
+    /// Per-tool policies, the defaults for every chat and agent; `Block` is a ceiling.
+    #[ts(type = "Record<string, ToolPolicy>")]
+    pub tool_policies: BTreeMap<String, ToolPolicy>,
+}
+
+impl Default for ArtifactSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_policy: ToolPolicy::AlwaysAllow,
+            tool_policies: BTreeMap::new(),
+        }
+    }
+}
+
+impl ArtifactSettings {
+    /// The global policy of one artifact tool, before any chat or agent applies its own.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tool_policies
             .get(tool)
@@ -122,26 +158,42 @@ impl Validate for Settings {
     fn validate(&self) -> Result<()> {
         self.general.validate()?;
         self.appearance.validate()?;
-        self.native_tools.validate()
+        self.native_tools.validate()?;
+        self.artifacts.validate()
     }
+}
+
+/// A built-in tool group's default (Allow or Ask, never Block) and per-tool policies.
+fn validate_tool_policies(
+    group: &str,
+    default_policy: ToolPolicy,
+    tool_policies: &BTreeMap<String, ToolPolicy>,
+) -> Result<()> {
+    if default_policy == ToolPolicy::Block {
+        return Err(Error::InvalidInput(format!(
+            "the {group} default must be Allow or Ask"
+        )));
+    }
+    if tool_policies.len() > MAX_SCOPE_TOOLS {
+        return Err(Error::InvalidInput(format!("too many {group} policies")));
+    }
+    for name in tool_policies.keys() {
+        if clean_tool_name(name)? != *name {
+            return Err(Error::InvalidInput(format!("invalid tool name `{name}`")));
+        }
+    }
+    Ok(())
 }
 
 impl Validate for NativeToolsSettings {
     fn validate(&self) -> Result<()> {
-        if self.default_policy == ToolPolicy::Block {
-            return Err(Error::InvalidInput(
-                "the native tools default must be Allow or Ask".into(),
-            ));
-        }
-        if self.tool_policies.len() > MAX_SCOPE_TOOLS {
-            return Err(Error::InvalidInput("too many native tool policies".into()));
-        }
-        for name in self.tool_policies.keys() {
-            if clean_tool_name(name)? != *name {
-                return Err(Error::InvalidInput(format!("invalid tool name `{name}`")));
-            }
-        }
-        Ok(())
+        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)
+    }
+}
+
+impl Validate for ArtifactSettings {
+    fn validate(&self) -> Result<()> {
+        validate_tool_policies("artifact tools", self.default_policy, &self.tool_policies)
     }
 }
 
@@ -431,6 +483,8 @@ mod tests {
         expected["appearance"] = json!({ "theme": "system" });
         expected["native_tools"] =
             json!({ "enabled": false, "default_policy": "always_allow", "tool_policies": {} });
+        expected["artifacts"] =
+            json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
         assert_eq!(on_disk, expected);
         assert_eq!(SettingsStore::load(&root).unwrap().get(), store.get());
         assert!(store.update(&json!({ "general": { "nope": 1 } })).is_err());
@@ -616,6 +670,27 @@ mod tests {
                 "accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn artifacts_default_on_and_take_tool_policies() {
+        let base = Settings::default();
+        assert!(base.artifacts.enabled);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.artifacts, ArtifactSettings::default());
+        let next = apply_patch(
+            &base,
+            &json!({ "artifacts": { "enabled": false, "tool_policies": { "create_chart": "ask" } } }),
+        )
+        .unwrap()
+        .artifacts;
+        assert!(!next.enabled);
+        assert_eq!(next.policy("create_chart"), ToolPolicy::Ask);
+        assert!(apply_patch(
+            &base,
+            &json!({ "artifacts": { "default_policy": "block" } })
+        )
+        .is_err());
     }
 
     #[test]

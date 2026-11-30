@@ -11,27 +11,42 @@
   import { activeBuiltins, nativeSource, nativeView, NATIVE_SERVER_ID } from "./native";
   import { nativeStore } from "./native-store.svelte";
   import NativeFolders from "./NativeFolders.svelte";
+  import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 
-  // The built-in tools at the top of the ⚒ Tools menu: on/off and per-tool permissions in
-  // this chat (or agent), plus its folders. Turned on app-wide in Settings → Native tools.
+  // A built-in tool group in the ⚒ Tools menu: on/off and per-tool permissions in this chat
+  // (or agent), plus the native tools' folders. Turned on app-wide in its Settings section.
   let {
     scope,
     agent = null,
     chatId,
     onclose,
-  }: { scope: PermissionScope; agent?: Agent | null; chatId: string; onclose: () => void } = $props();
+    group = "native",
+  }: {
+    scope: PermissionScope;
+    agent?: Agent | null;
+    chatId: string;
+    onclose: () => void;
+    group?: "native" | "artifacts";
+  } = $props();
 
   let open = $state(false);
   let error = $state<string | null>(null);
 
+  const isNative = $derived(group === "native");
+  const serverId = $derived(isNative ? NATIVE_SERVER_ID : ARTIFACTS_SERVER_ID);
+  const settingsSection = $derived(isNative ? "native_tools" : "artifacts");
+  const settingsName = $derived(isNative ? "Settings → Native tools" : "Settings → Artifacts");
+
   onMount(() => {
-    if (!nativeStore.status) void nativeStore.load();
+    if (group === "native" && !nativeStore.status) void nativeStore.load();
+    if (group === "artifacts" && !artifactStore.status) void artifactStore.loadStatus();
   });
 
-  const status = $derived(nativeStore.status);
+  const status = $derived(isNative ? nativeStore.status : artifactStore.status);
   const isAgent = $derived(scope.kind === "agent");
-  const view = $derived(nativeView(mcpStore.scopedFor(scope)));
-  const access = $derived<AgentServerAccess | null>(agent?.servers.find((a) => a.server_id === NATIVE_SERVER_ID) ?? null);
+  const view = $derived(nativeView(mcpStore.scopedFor(scope), serverId));
+  const access = $derived<AgentServerAccess | null>(agent?.servers.find((a) => a.server_id === serverId) ?? null);
   const on = $derived(isAgent ? access !== null : (view?.in_scope ?? true));
   const own = $derived(access && status ? ownAccess(access, nativeSource(status)) : null);
   const active = $derived(activeBuiltins(view));
@@ -47,17 +62,17 @@
   }
 
   function saveAccess(a: AgentServerAccess | null) {
-    if (agent) void act(mcpStore.setAgentServerAccess(agent.id, NATIVE_SERVER_ID, a));
+    if (agent) void act(mcpStore.setAgentServerAccess(agent.id, serverId, a));
   }
 
   function toggle(v: boolean) {
-    if (scope.kind === "chat") return void act(mcpStore.setChatServerEnabled(scope.id, NATIVE_SERVER_ID, v));
+    if (scope.kind === "chat") return void act(mcpStore.setChatServerEnabled(scope.id, serverId, v));
     if (!status) return;
     saveAccess(v ? (own ?? snapshotAccess(nativeSource(status))) : null);
   }
 
   function setChatTool(name: string, p: ToolPolicy | null) {
-    if (scope.kind === "chat") void act(mcpStore.setChatToolPolicy(scope.id, NATIVE_SERVER_ID, name, p));
+    if (scope.kind === "chat") void act(mcpStore.setChatToolPolicy(scope.id, serverId, name, p));
   }
 
   function setAgentTool(t: ToolInfo, p: ToolPolicy | "on") {
@@ -66,7 +81,7 @@
 
   function openSettings() {
     onclose();
-    nav.openSettings("native_tools");
+    nav.openSettings(settingsSection);
   }
 </script>
 
@@ -79,10 +94,10 @@
         class:open
         onclick={() => (open = !open)}
         disabled={!status.enabled || !on}
-        aria-label="Native tool permissions and folders"
+        aria-label={isNative ? "Native tool permissions and folders" : "Artifact tool permissions"}
       >›</button>
       <span class="dot" class:ok={status.enabled && on} aria-hidden="true"></span>
-      <span class="glyph" aria-hidden="true">▤</span>
+      <span class="glyph" aria-hidden="true">{isNative ? "▤" : "◫"}</span>
       <span class="sname">{status.name}</span>
       <span class="scount">
         {#if !status.enabled}off in Settings{:else if !on}{isAgent ? "not used by agent" : "off in this chat"}{:else}{active} of {status.tools.length} tools{/if}
@@ -91,7 +106,7 @@
         <Switch
           small
           checked={on}
-          label="Use native tools"
+          label={isNative ? "Use native tools" : "Use artifact tools"}
           title={on ? (isAgent ? "Stop using in this agent" : "Turn off for this chat") : (isAgent ? "Use in this agent" : "Turn on for this chat")}
           onchange={toggle}
         />
@@ -113,7 +128,7 @@
             <span class="tname">{t.title ?? t.name}</span>
             <ToolAccessBadge access={t.access} />
             {#if ceiling}
-              <span class="ceil" title="Disabled in Settings → Native tools — no chat or agent can turn it on">off in Settings</span>
+              <span class="ceil" title="Disabled in {settingsName} — no chat or agent can turn it on">off in Settings</span>
             {:else if isAgent && own}
               {#if agentOn}
                 <ToolPolicySelect value={toolPolicy(own, t.name)} allowDisable={false} label="Permission for {t.name}" onchange={(p) => setAgentTool(t, p)} />
@@ -126,7 +141,7 @@
             {/if}
           </div>
         {/each}
-        <NativeFolders {scope} {chatId} />
+        {#if isNative}<NativeFolders {scope} {chatId} />{/if}
       </div>
     {/if}
   </div>

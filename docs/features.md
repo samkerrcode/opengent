@@ -28,6 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed |
+| | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
@@ -424,7 +425,7 @@ information. It costs roughly 20 tokens per request plus about 10 per user messa
 
 ## Tools (MCP connections)
 
-Tools are built in ([native tools](#native-tools--workspace)) or come from
+Tools are built in ([native tools](#native-tools--workspace), [charts](#charts)) or come from
 [MCP](https://modelcontextprotocol.io) servers you connect. The model proposes a call; your
 permissions decide whether it runs.
 
@@ -500,6 +501,55 @@ There is no total size limit on a workspace. If the app quits in the middle of a
 hidden `.<name>.<id>.tmp` file can be left next to the target. Native tools don't run
 commands or reach the network yet. Folder access is checked when a path is used, so a folder another program
 swaps for a symlink at that very moment is a remaining edge case.
+
+### Charts
+
+**What.** A model can show a chart in its reply, drawn below the tool call that made it:
+line, bar, area, scatter or pie, with a title, axis labels and a unit. It uses the values
+the model passes or, with [native tools](#native-tools--workspace) on, a CSV, TSV, JSON
+array or JSON Lines file from the chat's workspace or a granted folder. The data in a file
+never has to pass through the conversation.
+
+**How to use.**
+
+1. Charts are on by default. Ask for one ("chart revenue by quarter", "plot
+   inputs/visits.csv by day"), or the model makes one when a trend or comparison is
+   clearer as a picture. It then states the takeaway in text.
+2. Point at a chart to see its values. With the keyboard, Tab to it and use the arrow
+   keys (Home and End jump to the ends). **View data** opens a table of every value.
+3. *Settings → Artifacts* turns charts off app-wide and sets the `create_chart`
+   permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
+   *Artifacts* below *Native tools*: turn it off for the chat or change the permission
+   there. Agents can make charts once you tick **Artifacts** in the agent editor's *Tools*
+   card.
+
+**How it works.** The model calls the built-in `create_chart` tool. Its input is checked
+against a small fixed format (chart type, title, labels, unit and numeric values) and the
+app draws the chart itself. Nothing the model writes is shown as markup, and charts use no
+external charting library. For a data file, the model normally calls `preview_data` first
+to learn the columns, then names the file and its x and y columns. The app reads the rows
+and stores a copy in the chat: **later edits to the file don't change the chart**, and its
+caption says where the data came from. The model gets back only the number of points and
+each series' minimum and maximum, not the values. Charts are saved with the chat and
+deleted with it. In the [command line](#command-line-opengent) a chart is reported as a
+`[chart]` line with those ranges.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Series per chart | 12 |
+| Points per series given inline | 200 |
+| Rows in a data file | 5,000 (larger files are refused; the model is asked to aggregate first) |
+| Data file size | 5 MB |
+| Bars per series | 200 |
+| Pie slices | 50 (one series, no negative values) |
+| Title | 120 characters; labels and the unit 60 |
+
+Every x value in a chart is a number, or every x value is text. Text values such as dates
+are shown as categories in the order they first appear, not on a time axis. Bars are
+grouped side by side, not stacked, and areas overlap. Charts can't be exported as images
+yet. Models that don't support tool calls can't make charts.
 
 ### Connections
 
@@ -864,6 +914,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
+| **Artifacts** | **Let models show charts**, the *Default permission* and `create_chart`'s permission for every chat and agent (see [Charts](#charts)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 

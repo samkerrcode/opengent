@@ -202,7 +202,7 @@
           {#if item.text}<p>{item.text}</p>{/if}
         </article>
       {:else}
-        <AssistantTurnView turn={item.turn} model={item.turn.switchedModel ?? item.model} onretry={() => chatStore.retry(chat)} />
+        <AssistantTurnView turn={item.turn} chatId={chat.summary.id} model={item.turn.switchedModel ?? item.model} onretry={() => chatStore.retry(chat)} />
       {/if}
     {/each}
   </div>

@@ -22,6 +22,8 @@ export default defineConfig({
       $lib: fileURLToPath(new URL("./src/lib", import.meta.url)),
       $features: fileURLToPath(new URL("./src/features", import.meta.url)),
     },
+    // Component tests mount Svelte's client build (jsdom), not its server build.
+    ...(process.env.VITEST ? { conditions: ["browser"] } : {}),
   },
   clearScreen: false,
   server,

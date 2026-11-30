@@ -369,6 +369,25 @@ pub fn cap_result_with(content: Value, max_chars: usize) -> Value {
                     }
                 }
             }
+            Some(crate::artifacts::ARTIFACT_PART) => {
+                // A reference to a stored artifact (a chart): small, and what the UI renders
+                // the result from, so it survives any budget. Only its known fields are kept.
+                let field = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+                let title: String = p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(crate::artifacts::chart::MAX_TITLE_CHARS)
+                    .collect();
+                p = json!({
+                    "type": crate::artifacts::ARTIFACT_PART,
+                    "id": field("id"),
+                    "kind": field("kind"),
+                    "version": field("version"),
+                    "title": title,
+                });
+            }
             _ => {
                 // Unknown/vendor part types share the budget by serialized size; anything
                 // over it becomes a stub rather than inflating the transcript.
@@ -808,6 +827,27 @@ pub(crate) mod tests {
             ..s
         };
         assert!(!resolve_on_demand(&all, &catalog, 128_000));
+    }
+
+    #[test]
+    fn cap_result_keeps_artifact_references_whatever_the_budget() {
+        let capped = cap_result_with(
+            json!([
+                { "type": "text", "text": "x".repeat(100) },
+                { "type": "artifact", "id": "a1", "kind": "chart", "version": 1,
+                  "title": "t".repeat(500), "extra": "y".repeat(1000) },
+            ]),
+            10,
+        );
+        let part = &capped[1];
+        assert_eq!(part["type"], "artifact");
+        assert_eq!(part["id"], "a1");
+        assert_eq!(
+            (part["kind"].as_str(), part["version"].as_u64()),
+            (Some("chart"), Some(1))
+        );
+        assert_eq!(part["title"].as_str().unwrap().chars().count(), 120);
+        assert!(part.get("extra").is_none());
     }
 
     #[test]

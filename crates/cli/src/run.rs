@@ -877,6 +877,15 @@ impl Writer {
                     status.as_str().unwrap_or_default().replace('_', " ")
                 ));
             }
+            RunEventPayload::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } if text_mode => {
+                if let Some(text) = chart_note(&content) {
+                    note(&text);
+                }
+            }
             RunEventPayload::Completed { .. } | RunEventPayload::Cancelled
                 if text_mode && self.wrote_text && !self.ends_with_newline && self.stdout_tty =>
             {
@@ -964,6 +973,28 @@ impl Writer {
             note("the approval was no longer pending");
         }
     }
+}
+
+/// `[chart] <title>` plus each series' range for a result that created a chart (it is drawn
+/// only in the app); `None` for any other result.
+fn chart_note(content: &serde_json::Value) -> Option<String> {
+    let parts = content.as_array()?;
+    let chart = parts
+        .iter()
+        .find(|p| p["type"] == agent_core::artifacts::ARTIFACT_PART && p["kind"] == "chart")?;
+    let title = term::sanitize(chart["title"].as_str().unwrap_or_default(), false);
+    let mut out = format!("[chart] {title} (open the chat in the app to see it)");
+    let summary = parts
+        .iter()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .flat_map(str::lines)
+        .filter(|l| l.starts_with("- "));
+    for line in summary {
+        out.push_str("\n  ");
+        out.push_str(&term::sanitize(line, false));
+    }
+    Some(out)
 }
 
 #[cfg(test)]
