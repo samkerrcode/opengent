@@ -19,13 +19,13 @@ under *Unreleased*.
 - **Tools**: Built-in native tools that work without any MCP server: `read_file`,
   `list_files`, `preview_data` (CSV, TSV, JSON, JSON Lines), `write_file` and `edit_file`.
   Each chat gets a private workspace with copies of its attachments in `inputs/`, and you can
-  grant folders (read-only or read-write) from the ⚒ Tools menu or, for agents, the agent
-  editor. Paths are relative and can't leave the workspace or a granted folder; replacing a
-  file preserves its permissions. Turn them on in the new *Settings → Native tools* section,
-  which also sets the default permission and
-  each tool's permission for every chat and agent (a tool disabled there stays off
-  everywhere); agents use them only when you add them — see the
-  [feature guide](docs/features.md#native-tools--workspace).
+  grant folders from the ⚒ Tools menu or, for agents, the agent editor; a folder is read-only
+  until you allow changes, which you confirm in a system dialog. Paths are relative and can't
+  leave the workspace or a granted folder; a replaced file keeps its permission bits (and its
+  ACL on macOS, its read-only attribute on Windows). Turn them on in the new *Settings →
+  Native tools* section, which also sets the default permission and each tool's permission
+  for every chat and agent (a tool disabled there stays off everywhere); agents use them only
+  when you add them — see the [feature guide](docs/features.md#native-tools--workspace).
 
 - **Platform**: An `opengent` command line for headless use: list models and MCP connections,
   run a prompt or an agent (reply on stdout, or run events as JSON lines), choose a chat's

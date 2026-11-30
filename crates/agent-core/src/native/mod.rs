@@ -124,6 +124,9 @@ pub struct NativeToolsStatus {
     pub tools: Vec<ToolInfo>,
     /// Where chat workspaces live (shown in Settings).
     pub workspaces_dir: String,
+    /// How many folders one chat or agent may be granted.
+    #[ts(type = "number")]
+    pub max_folders: usize,
 }
 
 /// Process-wide native tool service: where workspaces live and what folders may never be
@@ -177,6 +180,7 @@ impl NativeTools {
                 })
                 .collect(),
             workspaces_dir: self.workspaces.display().to_string(),
+            max_folders: MAX_FOLDERS,
         }
     }
 
@@ -223,6 +227,21 @@ impl NativeTools {
             .clone()
     }
 
+    /// Drops the chat's lock entry once nobody else holds it, so the map only tracks
+    /// workspaces with work in flight. Callers drop their own clone first.
+    pub(crate) fn release_workspace_lock(&self, chat_id: ChatId) {
+        let mut locks = self
+            .workspace_locks
+            .lock()
+            .expect("workspace lock map poisoned");
+        if locks
+            .get(&chat_id)
+            .is_some_and(|l| Arc::strong_count(l) == 1)
+        {
+            locks.remove(&chat_id);
+        }
+    }
+
     /// Opens/creates the workspace as a validated filesystem boundary object. The caller
     /// must hold the chat's lifecycle read lock (`ensure_workspace` does so for standalone
     /// callers; `BuiltinHost` holds one for the whole tool call).
@@ -233,8 +252,13 @@ impl NativeTools {
     /// Creates the chat's workspace (and `inputs/`) if needed. Returns its canonical path.
     pub fn ensure_workspace(&self, chat_id: ChatId) -> Result<PathBuf> {
         let lock = self.workspace_lock(chat_id);
-        let _read = lock.read().expect("workspace lock poisoned");
-        self.open_workspace(chat_id).map(|w| w.path().to_path_buf())
+        let opened = {
+            let _read = lock.read().expect("workspace lock poisoned");
+            self.open_workspace(chat_id).map(|w| w.path().to_path_buf())
+        };
+        drop(lock);
+        self.release_workspace_lock(chat_id);
+        opened
     }
 
     /// Deletes a chat's workspace; best effort.

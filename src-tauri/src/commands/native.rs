@@ -9,7 +9,7 @@ use agent_core::native::{
 use agent_core::storage::chats as chats_repo;
 use agent_core::Error;
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 use crate::state::AGENTS_CHANGED_EVENT;
 use crate::AppState;
@@ -114,6 +114,10 @@ fn find<'a>(list: &'a mut [NativeFolder], name: &str) -> Result<&'a mut NativeFo
         .ok_or_else(|| Error::NotFound(format!("folder @{name}")))
 }
 
+/// Switches a granted folder between read-only and read-write. Turning write access on must
+/// be confirmed in a native dialog, so a compromised webview can't let the model write to a
+/// user's folder silently; declining returns the list unchanged. Turning it off needs no
+/// confirmation.
 #[tauri::command]
 pub async fn set_native_folder_writable(
     app: AppHandle,
@@ -122,8 +126,50 @@ pub async fn set_native_folder_writable(
     name: String,
     writable: bool,
 ) -> Result<Vec<NativeFolder>, Error> {
+    let mut confirmed_path = None;
+    if writable {
+        let lookup = name.clone();
+        let (existing, path) = state
+            .services
+            .db
+            .call(move |c| {
+                let mut folders = load(c, scope)?.folders;
+                let path = find(&mut folders, &lookup)?.path.clone();
+                Ok((folders, path))
+            })
+            .await?;
+        if existing.iter().any(|f| f.name == name && f.writable) {
+            return Ok(existing);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(format!(
+                "Native tools will be able to create, change and replace files in:\n\n{path}\n\n\
+                 Only allow this for a folder whose files you are willing to have changed."
+            ))
+            .title("Allow writing to this folder?")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow writing".into(),
+                "Cancel".into(),
+            ))
+            .show(move |ok| {
+                let _ = tx.send(ok);
+            });
+        if !rx.await.unwrap_or(false) {
+            return Ok(existing);
+        }
+        confirmed_path = Some(path);
+    }
     update(&app, &state, scope, move |list| {
-        find(list, &name)?.writable = writable;
+        let folder = find(list, &name)?;
+        // The confirmation named one folder; don't apply it to a different one granted
+        // under the same alias while the dialog was open.
+        if confirmed_path.is_some_and(|p| p != folder.path) {
+            return Err(Error::InvalidInput(
+                "the folder list changed meanwhile; try again".into(),
+            ));
+        }
+        folder.writable = writable;
         Ok(())
     })
     .await

@@ -16,4 +16,8 @@ tools: Array<ToolInfo>,
 /**
  * Where chat workspaces live (shown in Settings).
  */
-workspaces_dir: string, };
+workspaces_dir: string, 
+/**
+ * How many folders one chat or agent may be granted.
+ */
+max_folders: number, };

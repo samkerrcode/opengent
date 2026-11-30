@@ -60,7 +60,9 @@ fn lexical(input: &str) -> PathResult<(Option<&str>, Vec<&str>)> {
             "`{raw}` is absolute; use a path relative to the workspace (or `@folder/...`)"
         ));
     }
-    if raw.contains(':') {
+    // Drive (`C:`) and alternate-data-stream (`file:stream`) forms only mean something on
+    // Windows; elsewhere a colon is an ordinary file-name character.
+    if cfg!(windows) && raw.contains(':') {
         return Err(format!(
             "`{raw}` looks like a drive or stream path; use a relative path"
         ));
@@ -295,15 +297,25 @@ pub(crate) mod tests {
             "\\windows",
             "~/x",
             "~root",
-            "C:\\x",
-            "c:x",
-            "file.txt:stream",
             "a\0b",
             "@nope/x",
         ] {
             assert!(
                 t.roots.resolve(bad, Access::Read).is_err(),
                 "accepted {bad:?}"
+            );
+        }
+        #[cfg(windows)]
+        for bad in ["C:\\x", "c:x", "file.txt:stream"] {
+            let e = t.roots.resolve(bad, Access::Read).unwrap_err();
+            assert!(e.contains("drive or stream"), "{bad:?}: {e}");
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(t.base.join("ws/log-10:30.txt"), "x").unwrap();
+            assert!(
+                t.roots.resolve("log-10:30.txt", Access::Read).is_ok(),
+                "a colon is an ordinary name character outside Windows"
             );
         }
         let err = t.roots.resolve("/etc/passwd", Access::Read).unwrap_err();

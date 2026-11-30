@@ -231,7 +231,7 @@ fn read_file(
     let r = roots.resolve(str_arg(args, "path")?, Access::Read)?;
     let offset = uint_arg(args, "offset")?.unwrap_or(1) as usize;
     let limit = (uint_arg(args, "limit")?.unwrap_or(DEFAULT_READ_LINES as u64) as usize)
-        .min(DEFAULT_READ_LINES);
+        .clamp(1, DEFAULT_READ_LINES);
     let (file, len) = open_bounded(&r, MAX_READ_BYTES)?;
     if len == 0 {
         return Ok(format!("(`{}` is empty)", r.display));
@@ -242,6 +242,8 @@ fn read_file(
     let mut reader = BufReader::new(file.take(MAX_READ_BYTES));
     let mut line = Vec::new();
     let (mut n, mut last_shown, mut cut, mut chars) = (0usize, 0usize, false, 0usize);
+    // The length of a first line too long for the budget, of which only the start is shown.
+    let mut partial: Option<usize> = None;
     loop {
         check_cancel(cancel)?;
         line.clear();
@@ -261,6 +263,13 @@ fn read_file(
         }
         let len = text.chars().count();
         if n >= offset + limit || chars + len > budget {
+            if n == offset {
+                // One line longer than the whole budget (minified JSON, a one-line CSV):
+                // show its start rather than nothing.
+                out.extend(text.chars().take(budget));
+                partial = Some(text.trim_end_matches(['\n', '\r']).chars().count());
+                last_shown = n;
+            }
             cut = true;
             continue;
         }
@@ -274,21 +283,21 @@ fn read_file(
             r.display
         ));
     }
-    if last_shown == 0 {
-        // A single line longer than the budget: return its start.
-        return Ok(format!(
-            "[Line {offset} of `{}` is longer than the result limit; it can't be shown whole.]",
-            r.display
-        ));
-    }
-    if offset > 1 || last_shown < n {
+    if partial.is_some() || offset > 1 || last_shown < n {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&format!(
-            "[Showing lines {offset}–{last_shown} of {n} in `{}`.",
-            r.display
-        ));
+        match partial {
+            Some(len) => out.push_str(&format!(
+                "[Line {offset} of `{}` is {len} characters long; showing its first {budget}. \
+                 read_file can't show the rest of this line.",
+                r.display
+            )),
+            None => out.push_str(&format!(
+                "[Showing lines {offset}–{last_shown} of {n} in `{}`.",
+                r.display
+            )),
+        }
         if last_shown < n {
             out.push_str(&format!(
                 " Call read_file with offset={} to continue.",
@@ -429,18 +438,6 @@ fn preview_data(roots: &Roots, args: &Value) -> PathResult<String> {
     Ok(format!("Preview of `{}`\n{}", r.display, p.render()))
 }
 
-/// Copies an existing Windows file as the replacement staging file. `CopyFileW` copies the
-/// security resource as well as file attributes, so replacing the target does not silently
-/// reset a stricter ACL to the parent directory's inherited ACL.
-#[cfg(windows)]
-fn copy_for_replacement(source: &Path, dest: &Path) -> std::io::Result<()> {
-    use windows::core::HSTRING;
-    use windows::Win32::Storage::FileSystem::CopyFileW;
-    let source = HSTRING::from(source.as_os_str());
-    let dest = HSTRING::from(dest.as_os_str());
-    unsafe { CopyFileW(&source, &dest, true) }.map_err(|e| std::io::Error::other(e.to_string()))
-}
-
 /// Copies a replaced file's macOS access-control list onto its staged replacement. POSIX
 /// permission bits are applied separately; this is the metadata they do not represent.
 #[cfg(target_os = "macos")]
@@ -461,8 +458,10 @@ fn copy_acl_for_replacement(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// Replaces the file at `r` with `content` through a temp file in the same folder. The temp
-/// file is restrictive from creation; when replacing an existing file, its permissions (and
-/// platform security metadata) are applied to the replacement before publication.
+/// file is owner-only from creation. When it replaces an existing file, what carries over is:
+/// the permission bits on Unix, plus the ACL on macOS; the read-only attribute on Windows.
+/// Windows ACLs and Linux ACLs/extended attributes are not carried over: the replacement
+/// gets what the folder gives new files.
 fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> PathResult<()> {
     let fail = |what: &str| format!("`{}` couldn't be {what}", r.display);
     let parent = r.path.parent().ok_or_else(|| fail("written"))?;
@@ -473,46 +472,20 @@ fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let target = std::fs::symlink_metadata(&r.path).ok();
-    #[cfg(windows)]
-    let replacing_file = target.as_ref().is_some_and(|m| m.is_file());
+    let target = std::fs::symlink_metadata(&r.path)
+        .ok()
+        .filter(|m| m.is_file());
 
     #[cfg(unix)]
-    let target_mode = target.as_ref().filter(|m| m.is_file()).map(|m| {
+    let target_mode = target.as_ref().map(|m| {
         use std::os::unix::fs::PermissionsExt;
         m.permissions().mode() & 0o777
     });
     #[cfg(windows)]
-    let target_readonly = target
-        .as_ref()
-        .filter(|m| m.is_file())
-        .map(|m| m.permissions().readonly())
-        .unwrap_or(false);
-    #[cfg(windows)]
-    let copied_existing = if replacing_file {
-        match copy_for_replacement(&r.path, &tmp) {
-            Ok(()) => true,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(fail("written"));
-            }
-        }
-    } else {
-        false
-    };
+    let target_readonly = target.as_ref().is_some_and(|m| m.permissions().readonly());
 
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    #[cfg(windows)]
-    if copied_existing {
-        options.truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    #[cfg(not(windows))]
-    {
-        options.create_new(true);
-    }
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -520,12 +493,6 @@ fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> 
     }
 
     let written = (|| -> std::io::Result<()> {
-        #[cfg(windows)]
-        if copied_existing && target_readonly {
-            let mut permissions = std::fs::metadata(&tmp)?.permissions();
-            permissions.set_readonly(false);
-            std::fs::set_permissions(&tmp, permissions)?;
-        }
         let mut file = options.open(&tmp)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
@@ -536,20 +503,27 @@ fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> 
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         }
         #[cfg(target_os = "macos")]
-        if target.as_ref().is_some_and(|m| m.is_file()) {
+        if target.is_some() {
             copy_acl_for_replacement(&r.path, &tmp)?;
-        }
-        #[cfg(windows)]
-        if copied_existing && target_readonly {
-            let mut permissions = std::fs::metadata(&tmp)?.permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&tmp, permissions)?;
         }
         if cancel.is_cancelled() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "cancelled",
             ));
+        }
+        #[cfg(windows)]
+        if target_readonly {
+            // Windows refuses to rename over a read-only file: clear the attribute for the
+            // swap and set it on the replacement afterwards (or back on the original).
+            set_readonly(&r.path, false)?;
+            let renamed = std::fs::rename(&tmp, &r.path);
+            let restored = set_readonly(&r.path, true);
+            renamed?;
+            if let Err(e) = restored {
+                tracing::warn!(error = %e, "couldn't mark a replaced file read-only again");
+            }
+            return Ok(());
         }
         std::fs::rename(&tmp, &r.path)
     })();
@@ -561,6 +535,13 @@ fn write_atomic(r: &Resolved<'_>, content: &str, cancel: &CancellationToken) -> 
         return Err(fail("written"));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn set_readonly(path: &Path, readonly: bool) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(readonly);
+    std::fs::set_permissions(path, permissions)
 }
 
 fn write_file(roots: &Roots, args: &Value, cancel: &CancellationToken) -> PathResult<String> {
@@ -712,6 +693,30 @@ mod tests {
         .unwrap();
         assert!(capped.chars().count() < 2_000 && capped.contains("continue"));
         assert!(call(&t.roots, "read_file", json!({})).is_err());
+
+        // A line longer than the whole result budget (1,800 characters at this cap).
+        std::fs::write(
+            ws.join("minified.json"),
+            format!("{}\nnext\n", "x".repeat(5_000)),
+        )
+        .unwrap();
+        let wide = run(
+            &t.roots,
+            "read_file",
+            &json!({ "path": "minified.json" }),
+            2_000,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(
+            wide.starts_with(&"x".repeat(1_800)),
+            "the line's start is shown"
+        );
+        assert!(!wide.starts_with(&"x".repeat(1_801)), "cut at the budget");
+        assert!(
+            wide.contains("5000 characters long") && wide.contains("offset=2"),
+            "{wide}"
+        );
     }
 
     #[test]
@@ -840,6 +845,29 @@ mod tests {
             0o600,
             "new replacements are restrictive rather than umask-readable"
         );
+    }
+
+    #[test]
+    fn replacing_a_read_only_file_keeps_it_read_only() {
+        let t = tree();
+        let target = t.base.join("ws/locked.txt");
+        std::fs::write(&target, "old").unwrap();
+        let mut p = std::fs::metadata(&target).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&target, p).unwrap();
+        let out = call(
+            &t.roots,
+            "write_file",
+            json!({ "path": "locked.txt", "content": "new" }),
+        )
+        .unwrap();
+        assert!(out.starts_with("Replaced"), "{out}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mut p = std::fs::metadata(&target).unwrap().permissions();
+        assert!(p.readonly(), "the replacement is still read-only");
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&target, p).unwrap();
     }
 
     #[cfg(target_os = "macos")]

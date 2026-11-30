@@ -182,38 +182,28 @@ impl ToolHost for BuiltinHost {
         let server_id = server_id.to_owned();
         let tool = tool.to_owned();
         Box::pin(async move {
-            if cancel.is_cancelled() {
-                return ToolOutput::text("cancelled", true);
-            }
-            if host.policy(&server_id, &tool) == ToolPolicy::Block {
-                return ToolOutput::text("this tool is disabled", true);
-            }
-            let workspace_lock = inner.native.workspace_lock(inner.chat_id);
-            let worker_cancel = cancel.clone();
+            let native = inner.native.clone();
+            let chat_id = inner.chat_id;
+            let workspace_lock = native.workspace_lock(chat_id);
             let ran = tokio::task::spawn_blocking(move || {
-                // Even if the async side drops this call after cancellation, the blocking
-                // worker re-checks the token before preparation and before committing a
-                // write. The read lock also keeps chat deletion from removing the workspace
-                // underneath this already-started operation.
+                // The read lock keeps chat deletion from removing the workspace underneath
+                // this operation. The blocking worker re-checks cancellation itself, since
+                // the async side may drop this call while it waits for the lock.
                 let _read = workspace_lock.read().expect("workspace lock poisoned");
-                if worker_cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     return Err("cancelled".into());
-                }
-                if host.policy(&server_id, &tool) == ToolPolicy::Block {
-                    return Err("this tool is disabled".into());
                 }
                 let roots = inner
-                    .roots(&worker_cancel)
+                    .roots(&cancel)
                     .map_err(|e| format!("the workspace couldn't be prepared ({e})"))?;
-                if worker_cancel.is_cancelled() {
-                    return Err("cancelled".into());
-                }
+                // Checked once, as late as possible: Settings and grants are read live.
                 if host.policy(&server_id, &tool) == ToolPolicy::Block {
                     return Err("this tool is disabled".into());
                 }
-                files::run(&roots, &tool, &arguments, inner.result_cap, &worker_cancel)
+                files::run(&roots, &tool, &arguments, inner.result_cap, &cancel)
             })
             .await;
+            native.release_workspace_lock(chat_id);
             match ran {
                 Ok(Ok(text)) => ToolOutput::text(text, false),
                 Ok(Err(e)) => ToolOutput::text(e, true),

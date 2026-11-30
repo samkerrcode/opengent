@@ -453,7 +453,7 @@ also grant folders from your disk, read-only or read-write.
 2. In a chat, open ⚒ **Tools**: *Native tools* is listed first. Turn it off for the chat,
    expand it to set each tool to *Allow* / *Ask* / *Disable*, and manage **Folders**:
    **Add folder…** opens a folder picker; new folders are read-only until you switch them to
-   read-write; ✕ removes one. **Open workspace folder** shows the chat's workspace in Finder
+   read-write, which asks you to confirm in a system dialog; ✕ removes one. **Open workspace folder** shows the chat's workspace in Finder
    or Explorer. If native tools are off app-wide, the menu shows *Enable in Settings…*.
 3. Agents use native tools only once you add them: tick **Native tools** in the agent
    editor's *Tools* card (or turn them on in an agent chat's ⚒ Tools menu). A saved agent's
@@ -464,11 +464,14 @@ plan.md", "fix the typo in @website/index.html".
 
 **How it works.** Paths are always relative: `notes.txt` is in the chat's workspace and
 `@name/src/app.js` is in the granted folder called `name` (its folder name, made unique).
-Absolute paths, `..`, `~` and drive letters are rejected, and a symlink can't lead a tool out
+Absolute paths, `..`, `~` and (on Windows) drive letters and `file:stream` paths are
+rejected, and a symlink can't lead a tool out
 of the workspace or a granted folder, so tools never touch anything else on your disk — and
 your folder paths aren't shown to the model. Write tools need a read-write folder (the
 workspace always is); writes go to a temporary file first and replace the target in one
-step, keeping the replaced file's permissions and access controls instead of resetting them.
+step. A replaced file keeps its permission bits on macOS and Linux, its access-control list
+on macOS, and its read-only attribute on Windows; Windows access-control lists and Linux
+ACLs or extended attributes are not kept, so the new file gets the folder's defaults.
 Granted folders are checked again whenever a reply starts: a folder that was moved,
 deleted or replaced is left out with a notice. Your home folder, a drive root, the app's
 data folder and any folder containing them can't be granted. The workspace is created on the
@@ -486,13 +489,14 @@ command line uses native tools under the same settings and permissions.
 | Limit | Value |
 |---|---|
 | Folders per chat or agent | 16 |
-| `read_file` | UTF-8 text only (other files are reported with their size), files up to 16 MiB |
+| `read_file` | UTF-8 text only (other files are reported with their size), files up to 16 MiB; of a single line longer than one result (minified JSON, a one-line CSV) only the start is shown |
 | `write_file` / `edit_file` | Files up to 2 MiB |
 | `preview_data` | Files up to 5 MB; cells cut at 200 characters |
 | `list_files` | 500 entries per call, up to 6 levels; symlinks are listed, not followed |
 
-There is no total size limit on a workspace. Native tools don't run commands or reach the
-network yet. Folder access is checked when a path is used, so a folder another program
+There is no total size limit on a workspace. If the app quits in the middle of a write, a
+hidden `.<name>.<id>.tmp` file can be left next to the target. Native tools don't run
+commands or reach the network yet. Folder access is checked when a path is used, so a folder another program
 swaps for a symlink at that very moment is a remaining edge case.
 
 ### Connections

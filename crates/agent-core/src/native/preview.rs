@@ -8,7 +8,6 @@
 //! a wide ragged CSV or sparse JSON document cannot multiply into rows × columns cells.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use serde::de::{SeqAccess, Visitor};
 use serde::Deserializer as _;
@@ -240,9 +239,10 @@ fn scan_delimited(
 /// `""` for a quote inside one; newlines may appear in quoted fields; CRLF or LF rows).
 /// Returns the records and whether a quoted field was left open at the end.
 ///
-/// This general-purpose helper materializes every row. `preview` uses the streaming scanner
-/// directly so its working set stays bounded.
-pub fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
+/// This helper materializes every row, so it is kept for tests of the scanner; `preview`
+/// uses the streaming scanner directly so its working set stays bounded.
+#[cfg(test)]
+fn parse_delimited(text: &str, delim: char) -> (Vec<Vec<String>>, bool) {
     let mut rows = Vec::new();
     let open = scan_delimited(text, delim, usize::MAX, |row, _| rows.push(row));
     (rows, open)
@@ -398,12 +398,6 @@ fn delimited(text: &str, delim: char) -> Preview {
     table.finish(Format::Delimited(delim), &mut notes)
 }
 
-fn key_hash(key: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
-    h.finish()
-}
-
 #[derive(Debug)]
 struct JsonSampleRow {
     cells: Vec<String>,
@@ -415,7 +409,7 @@ struct JsonSampleRow {
 struct JsonTable {
     names: Vec<String>,
     positions: HashMap<String, usize>,
-    seen_keys: HashSet<u64>,
+    seen_keys: HashSet<String>,
     kinds: Vec<ColumnType>,
     scalar_seen: bool,
     scalar_kind: ColumnType,
@@ -438,7 +432,11 @@ impl JsonTable {
     }
 
     fn remember_key(&mut self, key: &str) {
-        if self.seen_keys.insert(key_hash(key)) && self.names.len() < MAX_COLUMNS {
+        if self.seen_keys.contains(key) {
+            return;
+        }
+        self.seen_keys.insert(key.to_owned());
+        if self.names.len() < MAX_COLUMNS {
             let index = self.names.len();
             self.names.push(key.to_owned());
             self.positions.insert(key.to_owned(), index);

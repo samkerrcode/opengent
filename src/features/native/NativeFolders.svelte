@@ -50,7 +50,7 @@
   {/each}
   {#if nativeStore.error}<p class="err">{nativeStore.error}</p>{/if}
   <div class="acts">
-    <button type="button" class="act" disabled={busy || folders.length >= 16} onclick={() => run(() => nativeStore.addFolder(scope))}>Add folder…</button>
+    <button type="button" class="act" disabled={busy || folders.length >= (nativeStore.status?.max_folders ?? Infinity)} onclick={() => run(() => nativeStore.addFolder(scope))}>Add folder…</button>
     {#if chatId}
       <button type="button" class="act" onclick={() => chatId && nativeStore.openWorkspace(chatId)}>Open workspace folder</button>
     {/if}

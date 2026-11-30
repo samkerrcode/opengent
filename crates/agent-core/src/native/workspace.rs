@@ -181,8 +181,12 @@ fn remove_unlocked(native: &NativeTools, chat_id: ChatId) {
 
 pub(super) fn remove(native: &NativeTools, chat_id: ChatId) {
     let lock = native.workspace_lock(chat_id);
-    let _write = lock.write().expect("workspace lock poisoned");
-    remove_unlocked(native, chat_id);
+    {
+        let _write = lock.write().expect("workspace lock poisoned");
+        remove_unlocked(native, chat_id);
+    }
+    drop(lock);
+    native.release_workspace_lock(chat_id);
 }
 
 pub(super) fn prune_orphans(native: &NativeTools, live: &HashSet<ChatId>) {
@@ -351,6 +355,22 @@ mod tests {
             remover.join().unwrap();
         });
         assert!(!ws.exists());
+    }
+
+    #[test]
+    fn workspace_lock_entries_are_released_when_idle() {
+        let f = fixture();
+        let chat = ChatId::new();
+        let locks = || f.native.workspace_locks.lock().unwrap().len();
+        f.native.ensure_workspace(chat).unwrap();
+        assert_eq!(locks(), 0, "no entry kept after the workspace is made");
+        let held = f.native.workspace_lock(chat);
+        f.native.release_workspace_lock(chat);
+        assert_eq!(locks(), 1, "a held lock is kept");
+        drop(held);
+        f.native.remove_workspace(chat);
+        f.native.remove_workspace(ChatId::new());
+        assert_eq!(locks(), 0, "removal drops its entries");
     }
 
     #[cfg(unix)]

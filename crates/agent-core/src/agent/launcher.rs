@@ -273,6 +273,7 @@ pub async fn launch<S: RunSink>(
     // the request.
     let store = services.attachments.clone();
     let (pid, mdl) = (provider_id.clone(), model.clone());
+    let native_enabled = settings.native_tools.enabled;
     let images = caps.images;
     let prepared = services
         .db
@@ -303,8 +304,13 @@ pub async fn launch<S: RunSink>(
                 }
             }
             let chat = repo::get_summary(conn, chat_id)?;
-            // Copied into the native tool workspace on the first tool call.
-            let inputs = store.for_chat(conn, chat_id)?;
+            // Copied into the native tool workspace on the first tool call; not needed when
+            // the built-ins are off for this run.
+            let inputs = if native_enabled {
+                store.for_chat(conn, chat_id)?
+            } else {
+                Vec::new()
+            };
             Ok((user_id, assistant_id, messages, earlier, chat, inputs))
         })
         .await?;
