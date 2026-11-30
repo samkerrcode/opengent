@@ -163,6 +163,7 @@
       <div class="server">
         <div class="srow">
           <button
+            type="button"
             class="expand"
             class:open={openServer === s.id}
             onclick={() => (openServer = openServer === s.id ? null : s.id)}
@@ -182,7 +183,7 @@
               onchange={(v) => toggleServer(s, v)}
             />
           {:else}
-            <button class="enable" onclick={openConnections} title="Connections are enabled in Connections">Enable…</button>
+            <button type="button" class="enable" onclick={openConnections} title="Connections are enabled in Connections">Enable…</button>
           {/if}
         </div>
         {#if s.enabled && on && s.status.kind === "failed"}
@@ -219,14 +220,14 @@
                   {/if}
                 {:else if st}
                   {#if st.overridden}
-                    <button class="ovr" title="Set for this chat — click to use the connection default" onclick={() => setChatTool(s, t.name, null)}>●</button>
+                    <button type="button" class="ovr" title="Set for this chat — click to use the connection default" onclick={() => setChatTool(s, t.name, null)}>●</button>
                   {/if}
                   <ToolPolicySelect value={st.policy} label="Permission for {t.name}" onchange={(p) => setChatTool(s, t.name, p)} />
                 {/if}
               </div>
             {/each}
             {#if hasOverrides(s)}
-              <button class="reset" onclick={() => reset(s)}>{isAgent ? "Reset to connection defaults" : "Reset to defaults"}</button>
+              <button type="button" class="reset" onclick={() => reset(s)}>{isAgent ? "Reset to connection defaults" : "Reset to defaults"}</button>
             {/if}
           </div>
         {/if}
@@ -243,7 +244,7 @@
         {#each loadings as l (l.value)}<option value={l.value}>{l.label}</option>{/each}
       </select>
     </label>
-    <button class="manage" onclick={openConnections}>Manage connections…</button>
+    <button type="button" class="manage" onclick={openConnections}>Manage connections…</button>
   </footer>
 </div>
 

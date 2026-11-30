@@ -65,6 +65,9 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Tools**: Clicking a button in the ⚒ Tools menu, such as a connection's expand arrow, no
+  longer sends the message you were typing.
+
 - **Chat**: A reply stopped because nobody was listening any more (for example the window
   went away mid-reply) is now saved as stopped rather than interrupted.
 
