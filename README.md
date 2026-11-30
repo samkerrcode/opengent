@@ -64,6 +64,9 @@ https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
   with copies of its attachments, and you can grant folders from your disk — read-only
   until you confirm read-write. Paths are confined in Rust, so `..`, absolute paths and
   symlinks can't escape. See [native tools](docs/features.md#native-tools--workspace).
+- **Charts in replies.** Models can show line, bar, area, scatter and pie charts, drawn by
+  the app from validated values — or straight from a CSV / JSON file in the workspace, so
+  the data never has to pass through the conversation. See [charts](docs/features.md#charts).
 - **Transparent execution.** Every turn shows its real phases — generating, awaiting approval,
   calling a tool — with inspectable arguments and results. Nothing is simulated or hidden.
 - **Agents & schedules.** Package a role, default + fallback model, instructions and a tool
@@ -162,7 +165,7 @@ providers) is in progress. Installers are unsigned until signing and notarizatio
 Versioning and the release process are described in [docs/releasing.md](docs/releasing.md).
 
 This README describes `main`. A few things here are newer than the latest release and ship
-with **0.3.0**: built-in native file tools with a per-chat workspace, the xAI provider, the
+with **0.3.0**: built-in native file tools with a per-chat workspace, charts in replies, the xAI provider, the
 `opengent` command line, the Settings dialog, the light / dark theme setting, and environment
 context for models. The *Unreleased* section of the [changelog](CHANGELOG.md) has the full
 list.
