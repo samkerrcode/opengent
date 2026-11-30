@@ -22,11 +22,11 @@
   <img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%C2%B7%20Windows%2010%2B-lightgrey" alt="Platform: macOS 12+ · Windows 10+" />
 </p>
 
-OpenGent is an open-source, native desktop AI agent that connects any model to the
-[MCP](https://modelcontextprotocol.io) tools you trust — and works for you, not for a model
-vendor. Plug in a local model running on your laptop or a frontier model behind your company's
-gateway, and stay in control of every action it takes. The model proposes; you decide; Rust
-enforces.
+OpenGent is an open-source, native desktop AI agent that connects any model to built-in file
+tools and the [MCP](https://modelcontextprotocol.io) tools you trust — and works for you, not
+for a model vendor. Plug in a local model running on your laptop or a frontier model behind
+your company's gateway, and stay in control of every action it takes. The model proposes; you
+decide; Rust enforces.
 
 It's built to be equally at home on a personal machine and in a business setting:
 
@@ -59,6 +59,11 @@ https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
   stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
   Each tool is *Allow*, *Ask*, or *Disable*; permissions are enforced in Rust at dispatch,
   and an *Always allow* grant reverts to *Ask* if the tool's definition changes.
+- **Built-in file tools & per-chat workspace.** Read, list, write and edit files, and preview
+  CSV / JSON data, with no MCP server to install. Every chat gets its own private workspace
+  with copies of its attachments, and you can grant folders from your disk — read-only
+  until you confirm read-write. Paths are confined in Rust, so `..`, absolute paths and
+  symlinks can't escape. See [native tools](docs/features.md#native-tools--workspace).
 - **Transparent execution.** Every turn shows its real phases — generating, awaiting approval,
   calling a tool — with inspectable arguments and results. Nothing is simulated or hidden.
 - **Agents & schedules.** Package a role, default + fallback model, instructions and a tool
@@ -84,6 +89,7 @@ See the **[feature guide](docs/features.md)** for everything the app does and ho
 | **Models** | Native OpenAI, Gemini, Anthropic and xAI, plus any OpenAI-compatible server, local or hosted | The vendor's own models |
 | **Account** | None | Vendor sign-in |
 | **Tool permissions** | Per tool (*Allow* / *Ask* / *Disable*), enforced in Rust; a grant reverts to *Ask* when the tool's definition changes | Varies by vendor |
+| **File access** | Built-in tools confined to a per-chat workspace and the folders you grant, read-only by default | Varies by vendor |
 | **Scheduled agents** | Built in, run on your machine | Varies by vendor |
 | **Automation** | A headless `opengent` command line on the same data and permissions | Varies by vendor |
 | **Your data** | Chats on your disk, keys in the OS keychain, no telemetry | Usually stored in the vendor's cloud |
@@ -121,7 +127,9 @@ Checksums are in `SHA256SUMS.txt`; see
      key. Keys go straight to the OS keychain.
 3. **Add tools (optional).** Open **Connections** and add MCP servers. You can paste a standard
    `{"mcpServers": {…}}` JSON config. Each tool is *Allow*, *Ask* or *Disable*.
-4. **Build an agent (optional).** Open **Agents** to save a role with its own model,
+4. **Turn on file tools (optional).** Enable them in **Settings → Native tools**, then use a
+   chat's ⚒ **Tools** menu to grant folders or open the chat's workspace.
+5. **Build an agent (optional).** Open **Agents** to save a role with its own model,
    instructions and tools, then chat with it or put it on a schedule.
 
 To update, download and install the newer release; your data in `~/.opengent` is kept.
@@ -154,9 +162,10 @@ providers) is in progress. Installers are unsigned until signing and notarizatio
 Versioning and the release process are described in [docs/releasing.md](docs/releasing.md).
 
 This README describes `main`. A few things here are newer than the latest release and ship
-with **0.3.0**: the xAI provider, the `opengent` command line, the Settings dialog, the
-light / dark theme setting, and environment context for models. The *Unreleased* section of
-the [changelog](CHANGELOG.md) has the full list.
+with **0.3.0**: built-in native file tools with a per-chat workspace, the xAI provider, the
+`opengent` command line, the Settings dialog, the light / dark theme setting, and environment
+context for models. The *Unreleased* section of the [changelog](CHANGELOG.md) has the full
+list.
 
 ## Roadmap
 
@@ -229,6 +238,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved.
   doesn't run them.
 - **Command line.** Not in the release downloads yet (build it from source), and it can't
   attach files or change providers, connections or permissions.
+- **Native tools** work on UTF-8 text files only. They don't run commands or reach the
+  network yet (see [Sandboxed runtime](#proposed-features)), and a workspace has no total
+  size limit. Per-tool limits are in the
+  [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.
 - **PDFs** are rendered inside the app's process by the OS renderer, not in a sandboxed
@@ -250,6 +263,10 @@ regularly. In short:
   and remote MCP connections never follow redirects.
 - MCP tool permissions reduce risk but are **not** an OS sandbox. A local stdio server can do
   anything your user account can, so only add servers you trust.
+- Built-in file tools are confined in Rust to the chat's workspace and the folders you grant.
+  Folders come only from the native folder picker, start read-only, and need a native
+  confirmation dialog to become read-write; their paths aren't shown to the model. File
+  contents a tool reads are sent to your model provider, like the rest of the chat.
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk
   encryption). Per-chat encryption is on the [roadmap](#proposed-features).
 
@@ -323,7 +340,8 @@ Svelte UI  ──typed commands / ordered Channel──▶  Tauri host (src-taur
                                              ├── pdf         PDF page rendering (OS engine)
                                              ├── secrets     SecretStore (Keychain / Cred. Manager)
                                              ├── http        shared rustls client
-                                             └── mcp         rmcp client (stdio, Streamable HTTP)
+                                             ├── mcp         rmcp client (stdio, Streamable HTTP)
+                                             └── native      built-in file tools, per-chat workspace
 ```
 
 Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):
@@ -356,7 +374,7 @@ Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):
 | `crates/agent-core/` | Runtime library; fully testable without a window |
 | `crates/cli/` | The `opengent` command line (headless runs on the same runtime and data) |
 | `src-tauri/` | Tauri host: `AppState`, IPC commands, scheduler, capabilities, CSP, icons |
-| `src/` | Svelte app: `features/{chat,history,providers,mcp,agents,settings}`, `lib/ipc`, `lib/state` |
+| `src/` | Svelte app: `features/{chat,history,providers,mcp,native,agents,settings}`, `lib/ipc`, `lib/state` |
 | `src/lib/generated/bindings/` | TypeScript types generated from Rust DTOs by ts-rs (committed; CI checks drift) |
 | `scripts/dev/` | Mock OpenAI (Chat Completions + Responses), Gemini, Anthropic and MCP servers for local testing |
 | `docs/` | Feature guide, command-line guide, release & versioning policy, and branding assets |
