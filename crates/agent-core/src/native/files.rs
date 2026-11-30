@@ -93,7 +93,7 @@ pub(crate) const TOOLS: [ToolDef; 5] = [
         title: "Write file",
         description: "Create or overwrite a UTF-8 text file (up to 2 MiB) in the chat workspace \
             or a read-write granted folder. Missing parent folders are created.",
-        access: ToolAccess::Destructive,
+        access: ToolAccess::Modify,
         parameters: || {
             json!({
                 "type": "object",
@@ -112,7 +112,7 @@ pub(crate) const TOOLS: [ToolDef; 5] = [
             a read-write granted folder. `old_string` must match exactly once unless \
             `replace_all` is true; read the file first and include enough context to make it \
             unique.",
-        access: ToolAccess::Destructive,
+        access: ToolAccess::Modify,
         parameters: || {
             json!({
                 "type": "object",

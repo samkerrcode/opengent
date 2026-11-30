@@ -439,8 +439,10 @@ also grant folders from your disk, read-only or read-write.
 | `read_file` | Reads a UTF-8 text file, 2,000 lines at a time | Read-only |
 | `list_files` | Lists a folder (two levels by default); at the workspace root also the granted folders | Read-only |
 | `preview_data` | Summarizes a CSV, TSV, JSON array or JSON Lines file: columns with types, row count, first 5 rows | Read-only |
-| `write_file` | Creates or replaces a text file, creating missing folders | Destructive |
-| `edit_file` | Replaces an exact piece of text in a file (once, or every occurrence) | Destructive |
+| `write_file` | Creates or replaces a text file, creating missing folders | Modifies |
+| `edit_file` | Replaces an exact piece of text in a file (once, or every occurrence) | Modifies |
+
+*Modifies* means the tool can create, replace or edit files but never deletes them.
 
 **How to use.**
 

@@ -11,7 +11,7 @@ const status: NativeToolsStatus = {
   max_folders: 16,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
-    { name: "write_file", exposed: "write_file", title: "Write file", description: null, policy: "always_allow", access: "destructive", changed: false },
+    { name: "write_file", exposed: "write_file", title: "Write file", description: null, policy: "always_allow", access: "modify", changed: false },
   ],
 };
 

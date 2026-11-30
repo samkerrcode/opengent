@@ -15,8 +15,9 @@ pub enum ToolPolicy {
     Block,
 }
 
-/// What a tool may do, from the server's MCP annotation hints. Untrusted metadata: shown to
-/// the user to inform permission choices, never used to grant anything.
+/// What a tool may do, from the server's MCP annotation hints (built-ins declare their own).
+/// Untrusted metadata: shown to the user to inform permission choices, never used to grant
+/// anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -25,6 +26,9 @@ pub enum ToolAccess {
     ReadOnly,
     /// Modifies its environment, but `destructiveHint: false` — only additive changes.
     Write,
+    /// Changes or replaces existing content but can't delete anything. First-party only (the
+    /// native file tools); never derived from MCP hints, which have no such level.
+    Modify,
     /// `destructiveHint: true` — may delete or overwrite.
     Destructive,
     /// The server gave no read-only/destructive hints. The MCP spec defaults such tools to

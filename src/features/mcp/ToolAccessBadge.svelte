@@ -1,10 +1,12 @@
 <script lang="ts" module>
   import type { ToolAccess } from "$lib/ipc/commands";
 
-  // Server-declared MCP annotation hints — untrusted, informational only.
+  // Server-declared MCP annotation hints — untrusted, informational only. `modify` is first-party
+  // (native tools) and never comes from a server.
   export const accessLabels: Record<ToolAccess, { label: string; hint: string }> = {
     read_only: { label: "Read-only", hint: "The server marks this tool as read-only (not verified)." },
     write: { label: "Write", hint: "The server marks this tool as making changes, but not destructive ones (not verified)." },
+    modify: { label: "Modifies", hint: "Creates, replaces or edits existing content, but can't delete it." },
     destructive: { label: "Destructive", hint: "The server marks this tool as potentially destructive — it may delete or overwrite data." },
     unannotated: {
       label: "Unannotated",
@@ -35,6 +37,10 @@
   .write {
     color: var(--accent);
     border-color: var(--accent);
+  }
+  .modify {
+    color: var(--warning);
+    border-color: var(--warning);
   }
   .destructive {
     color: var(--danger);
