@@ -508,7 +508,10 @@ swaps for a symlink at that very moment is a remaining edge case.
 line, bar, area, scatter or pie, with a title, axis labels and a unit. It uses the values
 the model passes or, with [native tools](#native-tools--workspace) on, a CSV, TSV, JSON
 array or JSON Lines file from the chat's workspace or a granted folder. The data in a file
-never has to pass through the conversation.
+never has to pass through the conversation. Charts from a file need `preview_data` set to
+*Allow*: a chart reads the file without asking, so while `preview_data` is set to *Ask* or
+*Disable* the model can only chart values it passes itself. Choosing *Always allow* once
+when it asks turns file charts on for that chat's later turns.
 
 **How to use.**
 
@@ -541,13 +544,16 @@ deleted with it. In the [command line](#command-line-opengent) a chart is report
 | Series per chart | 12 |
 | Points per series given inline | 200 |
 | Rows in a data file | 5,000 (larger files are refused; the model is asked to aggregate first) |
+| Columns read from a CSV or TSV file | The first 100, the same ones `preview_data` describes |
 | Data file size | 5 MB |
 | Bars per series | 200 |
 | Pie slices | 50 (one series, no negative values) |
 | Title | 120 characters; labels and the unit 60 |
 
 Every x value in a chart is a number, or every x value is text. Text values such as dates
-are shown as categories in the order they first appear, not on a time axis. Bars are
+are shown as categories in the order they first appear, not on a time axis. A bar or pie
+chart takes one value per category in each series: a file that repeats a category (for
+example one row per sale) is refused, and the model is asked to aggregate it first. Bars are
 grouped side by side, not stacked, and areas overlap. Charts can't be exported as images
 yet. Models that don't support tool calls can't make charts.
 

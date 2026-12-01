@@ -40,7 +40,7 @@ pub struct NativeBrief {
 pub struct ArtifactsBrief {
     /// `create_chart` is offered.
     pub chart: bool,
-    /// It accepts `data_file` (native tools are on for the run).
+    /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
     pub data_file: bool,
     /// Artifact tools turned off in this scope.
     pub disabled: Vec<String>,
@@ -243,11 +243,33 @@ impl BuiltinHost {
         (!entries.is_empty() || !disabled.is_empty()).then_some((entries, disabled))
     }
 
-    /// Whether `create_chart` may read a `data_file`: the native tools are on for this run
-    /// and `preview_data` (the read the file input stands in for) isn't blocked.
+    /// Why `create_chart` can't read a `data_file` in this run, or `None` when it can: the
+    /// native tools are on for the run and `preview_data` (the read the file input stands in
+    /// for) runs without asking. Approval is per tool, so a chart call can't ask on
+    /// `preview_data`'s behalf: under `Ask` the file input is refused, not read unasked.
+    fn file_refusal(&self) -> Option<&'static str> {
+        if !self.inner.native_ready {
+            return Some(
+                "`data_file` needs native tools, which aren't on for this chat; pass the \
+                 values as inline `series`",
+            );
+        }
+        match self.policy(NATIVE_SERVER_ID, "preview_data") {
+            ToolPolicy::AlwaysAllow => None,
+            ToolPolicy::Ask => Some(
+                "`data_file` is off because `preview_data` asks before reading files; pass \
+                 the values as inline `series` (file charts work once the user always allows \
+                 preview_data)",
+            ),
+            ToolPolicy::Block => Some(
+                "`data_file` is off because `preview_data` is disabled; pass the values as \
+                 inline `series`",
+            ),
+        }
+    }
+
     fn files_allowed(&self) -> bool {
-        self.inner.native_ready
-            && self.policy(NATIVE_SERVER_ID, "preview_data") != ToolPolicy::Block
+        self.file_refusal().is_none()
     }
 
     /// The run's built-in entries, the names it must report as disabled, and the prompt
@@ -319,10 +341,10 @@ impl BuiltinHost {
                     return Err("cancelled".into());
                 }
                 let roots = if needs_workspace {
-                    if group == Group::Artifacts && !host.files_allowed() {
-                        return Err("`data_file` needs native tools, which aren't on for this \
-                                    chat; pass the values as inline `series`"
-                            .into());
+                    if group == Group::Artifacts {
+                        if let Some(refusal) = host.file_refusal() {
+                            return Err(refusal.into());
+                        }
                     }
                     Some(
                         inner

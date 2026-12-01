@@ -28,7 +28,8 @@ pub(crate) fn def(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// The tool's schema; the file fields are offered only when native tools are on for the run.
+/// The tool's schema; the file fields are offered only when native tools are on for the run
+/// and `preview_data` runs without asking.
 pub(crate) fn parameters(file_allowed: bool) -> Value {
     let mut props = json!({
         "type": { "type": "string", "enum": ["line", "bar", "area", "scatter", "pie"] },
@@ -265,5 +266,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("twice"), "{e}");
+    }
+
+    #[test]
+    fn file_pies_and_bars_need_one_row_per_category() {
+        let t = tree();
+        let ws = t.base.join("ws");
+        // Un-aggregated: `region` repeats.
+        std::fs::write(
+            ws.join("sales.csv"),
+            "region,amount\nNorth-Secret,2\nSouth,5\nNorth-Secret,3\n",
+        )
+        .unwrap();
+        for kind in ["pie", "bar"] {
+            let args = json!({
+                "type": kind, "title": "Sales", "data_file": "sales.csv",
+                "x_column": "region", "y_columns": ["amount"]
+            });
+            let e = build(&args, Some(&t.roots)).unwrap_err();
+            assert!(e.contains("Aggregate first"), "{kind}: {e}");
+            assert!(!e.contains("North-Secret"), "{kind}: no file values: {e}");
+        }
+        let line = json!({
+            "type": "line", "title": "Sales", "data_file": "sales.csv",
+            "x_column": "region", "y_columns": ["amount"]
+        });
+        assert!(build(&line, Some(&t.roots)).is_ok());
     }
 }

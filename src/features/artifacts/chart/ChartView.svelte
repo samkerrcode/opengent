@@ -13,6 +13,8 @@
   let measured = $state(0);
   const width = $derived(measured > 0 ? measured : 560);
   let active = $state<number | null>(null);
+  // The "View data" rows are built only while the table is open (up to 60,000 cells).
+  let dataOpen = $state(false);
 
   const model = $derived(buildModel(spec));
   const label = $derived(describe(spec, model));
@@ -210,22 +212,21 @@
               <path class="line" d={linePath(pts)} stroke={color(si)} />
             {/if}
             {#if dots}
+              <!-- No dot depends on the hovered row, so moving the pointer re-renders only
+                   the highlight markers below, not every dot (up to 60,000 on a scatter). -->
               {#each pts as [px, py], k (k)}
-                <circle
-                  cx={px}
-                  cy={py}
-                  r={active === model.points[si]?.[k]?.[0] ? 4.5 : spec.type === "scatter" ? 3.5 : 2.5}
-                  fill={color(si)}
-                  class="dot"
-                />
-              {/each}
-            {:else if active !== null}
-              {#each model.points[si] as [row, v], k (k)}
-                {#if row === active}<circle cx={xAt(row)} cy={y(v)} r="4" fill={color(si)} class="dot" />{/if}
+                <circle cx={px} cy={py} r={spec.type === "scatter" ? 3.5 : 2.5} fill={color(si)} class="dot" />
               {/each}
             {/if}
           {/if}
         {/each}
+        {#if tip && active !== null && spec.type !== "bar"}
+          {#each tip.cells as values, si (si)}
+            {#each values as v, k (k)}
+              <circle cx={xAt(active)} cy={y(v)} r="4.5" fill={color(si)} class="dot active" />
+            {/each}
+          {/each}
+        {/if}
       {/if}
     </svg>
 
@@ -246,9 +247,9 @@
     <span class="sr" aria-live="polite">{tipText}</span>
   </div>
 
-  <details class="data">
+  <details class="data" bind:open={dataOpen}>
     <summary>View data</summary>
-    <div class="scroll">
+    {#if dataOpen}<div class="scroll">
       <table>
         <thead>
           <tr>
@@ -265,7 +266,7 @@
           {/each}
         </tbody>
       </table>
-    </div>
+    </div>{/if}
   </details>
 </figure>
 

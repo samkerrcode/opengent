@@ -660,11 +660,16 @@ fn y_text(raw: &str, column: &str, row: usize) -> Result<Option<f64>, ColumnsErr
     if raw.trim().is_empty() {
         return Ok(None);
     }
+    // The error names the cell, never its value: it goes to the model, which may not be
+    // allowed to read the file.
     number_cell(raw).map(Some).ok_or_else(|| {
-        ColumnsError::Invalid(format!(
-            "row {row}: `{column}` is `{}`, not a number",
-            truncate_cell(raw.trim(), 40)
-        ))
+        let what = match infer_text(raw) {
+            ColumnType::Integer | ColumnType::Number => "a number out of range",
+            ColumnType::Boolean => "a boolean",
+            ColumnType::Date => "a date",
+            _ => "text",
+        };
+        ColumnsError::Invalid(format!("row {row}: `{column}` holds {what}, not a number"))
     })
 }
 
@@ -696,13 +701,6 @@ fn x_text(raw: &str) -> Option<XCell> {
         return None;
     }
     Some(number_cell(s).map_or_else(|| XCell::Text(s.to_owned()), XCell::Number))
-}
-
-fn truncate_cell(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_owned(),
-    }
 }
 
 /// Collects rows up to `limit`, counting the rest for the error.
@@ -765,7 +763,9 @@ pub fn read_columns(
             let mut header: Option<Vec<String>> = None;
             let mut index: Vec<usize> = Vec::new();
             let mut failed: Option<ColumnsError> = None;
-            let open = scan_delimited(text, delim, usize::MAX, |row, _| {
+            // Like `preview_data`, only the first `MAX_COLUMNS` fields of a row are kept, so
+            // a very wide file (or one of nothing but delimiters) can't balloon in memory.
+            let open = scan_delimited(text, delim, MAX_COLUMNS, |row, width| {
                 if failed.is_some() {
                     return;
                 }
@@ -774,6 +774,14 @@ pub fn read_columns(
                     for want in std::iter::once(&x).chain(ys) {
                         match names.iter().position(|n| n == want) {
                             Some(i) => index.push(i),
+                            None if width > MAX_COLUMNS => {
+                                failed = Some(ColumnsError::Invalid(format!(
+                                    "there is no column `{want}` in the first {MAX_COLUMNS} of \
+                                     {width} columns, which is all a chart reads; write the \
+                                     columns you need to a smaller file first"
+                                )));
+                                return;
+                            }
                             None => {
                                 failed = Some(missing_column(want, &names));
                                 return;
@@ -1033,6 +1041,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.rows[1], (XCell::Number(3.0), vec![Some(4.0)]));
+    }
+
+    #[test]
+    fn read_columns_errors_never_quote_cell_values() {
+        let secret = "s3cr3t-cell-value";
+        let csv = format!("x,y\n1,2\n2,{secret}\n");
+        let e = read_columns(&csv, Format::Delimited(','), "x", &["y"], 10).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("row 2") && e.contains("`y` holds text"), "{e}");
+        assert!(!e.contains(secret), "{e}");
+        let json = format!(r#"[{{"x": 1, "y": 2}}, {{"x": 2, "y": "{secret}"}}]"#);
+        let e = read_columns(&json, Format::JsonArray, "x", &["y"], 10).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("row 2") && e.contains("`y` holds text"), "{e}");
+        assert!(!e.contains(secret), "{e}");
+        let lines = format!("{{\"x\": 1, \"y\": \"{secret}\"}}\n");
+        let e = read_columns(&lines, Format::JsonLines, "x", &["y"], 10).unwrap_err();
+        assert!(!e.to_string().contains(secret), "{e}");
+        let e = read_columns(
+            "x,y\n1,2024-01-02\n",
+            Format::Delimited(','),
+            "x",
+            &["y"],
+            10,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("holds a date"), "{e}");
+    }
+
+    #[test]
+    fn read_columns_reads_only_the_first_columns_of_wide_files() {
+        // A header of nothing but delimiters keeps at most `MAX_COLUMNS` fields per row.
+        let wide = format!("x{}\n1{}\n", ",".repeat(5_000), ",".repeat(5_000));
+        let e = read_columns(&wide, Format::Delimited(','), "x", &["far"], 10).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("first 100 of 5001 columns"), "{e}");
+        let mut header: Vec<String> = (0..150).map(|i| format!("c{i}")).collect();
+        header[0] = "x".into();
+        let row: Vec<String> = (0..150).map(|i| i.to_string()).collect();
+        let text = format!("{}\n{}\n", header.join(","), row.join(","));
+        let t = read_columns(&text, Format::Delimited(','), "x", &["c99"], 10).unwrap();
+        assert_eq!(t.rows[0], (XCell::Number(0.0), vec![Some(99.0)]));
+        let e = read_columns(&text, Format::Delimited(','), "x", &["c120"], 10).unwrap_err();
+        assert!(e.to_string().contains("first 100 of 150"), "{e}");
     }
 
     #[test]

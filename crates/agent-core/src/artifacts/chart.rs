@@ -2,6 +2,8 @@
 //! Everything the model sends is checked against this small schema; nothing it authors is
 //! rendered as markup.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
@@ -293,6 +295,9 @@ pub(crate) fn finish(
         }
         _ => {}
     }
+    if matches!(t, ChartType::Pie | ChartType::Bar) {
+        repeated_x(&series, t, &source)?;
+    }
     Ok(ChartSpec {
         chart_type: t,
         title: head.title,
@@ -302,6 +307,46 @@ pub(crate) fn finish(
         series,
         source,
     })
+}
+
+/// Pie slices and bars take one value per category: a repeated `x` in a series would draw
+/// only one of its values (pie) or stack bars on top of each other (bar). Scatter, line and
+/// area charts may repeat `x`. File values aren't quoted: the model may not read the file.
+fn repeated_x(series: &[ChartSeries], t: ChartType, source: &ChartSource) -> Result<(), String> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key<'a> {
+        Number(u64),
+        Text(&'a str),
+    }
+    for s in series {
+        let mut seen = HashMap::with_capacity(s.points.len());
+        for (i, p) in s.points.iter().enumerate() {
+            let key = match &p.x {
+                // `+ 0.0` folds -0 into 0, which compare equal.
+                ChartX::Number(n) => Key::Number((n + 0.0).to_bits()),
+                ChartX::Text(t) => Key::Text(t),
+            };
+            let Some(first) = seen.insert(key, i) else {
+                continue;
+            };
+            let what = match (source, &p.x) {
+                (ChartSource::Inline, ChartX::Text(v)) => format!("`x` \"{v}\""),
+                (ChartSource::Inline, ChartX::Number(n)) => format!("`x` {}", number(*n)),
+                (ChartSource::File { .. }, _) => "an `x_column` value".to_owned(),
+            };
+            let at = match source {
+                ChartSource::Inline => format!("points {} and {}", first + 1, i + 1),
+                ChartSource::File { .. } => "more than one row".to_owned(),
+            };
+            return Err(format!(
+                "series `{}` has {what} in {at}; a {} chart takes one value per category. \
+                 Aggregate first (for example, sum per category), or use a line or scatter chart",
+                s.name,
+                t.as_str()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn number(v: f64) -> String {
@@ -422,6 +467,56 @@ mod tests {
             let e = spec(args.clone()).unwrap_err();
             assert!(e.contains(needle), "{args}: {e}");
         }
+    }
+
+    #[test]
+    fn pie_and_bar_reject_repeated_x_but_others_allow_it() {
+        let dup = json!([{ "name": "s", "points": [
+            { "x": "A", "y": 2 }, { "x": "B", "y": 5 }, { "x": "A", "y": 3 }
+        ] }]);
+        for t in ["pie", "bar"] {
+            let e = spec(json!({ "type": t, "title": "t", "series": dup })).unwrap_err();
+            assert!(
+                e.contains("\"A\" in points 1 and 3") && e.contains("Aggregate first"),
+                "{t}: {e}"
+            );
+        }
+        let e = spec(
+            json!({ "type": "bar", "title": "t", "series": [{ "points": [
+            { "x": 0, "y": 1 }, { "x": -0.0, "y": 2 }
+        ] }] }),
+        )
+        .unwrap_err();
+        assert!(e.contains("`x` 0 in points 1 and 2"), "{e}");
+        // The same x in different series is a grouped bar, not a repeat.
+        let grouped = json!([
+            { "name": "a", "points": [{ "x": "A", "y": 1 }] },
+            { "name": "b", "points": [{ "x": "A", "y": 2 }] }
+        ]);
+        assert!(spec(json!({ "type": "bar", "title": "t", "series": grouped })).is_ok());
+        let numeric = json!([{ "points": [{ "x": 1, "y": 2 }, { "x": 1, "y": 3 }] }]);
+        for t in ["scatter", "line", "area"] {
+            assert!(
+                spec(json!({ "type": t, "title": "t", "series": numeric })).is_ok(),
+                "{t}"
+            );
+        }
+        // File values aren't quoted back to the model.
+        let h = head(json!({ "type": "pie", "title": "t" }).as_object().unwrap()).unwrap();
+        let series = inline_series(&dup).unwrap();
+        let e = finish(
+            h,
+            series,
+            ChartSource::File {
+                path: "d.csv".into(),
+                rows: 3,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("more than one row") && !e.contains("\"A\""),
+            "{e}"
+        );
     }
 
     #[test]

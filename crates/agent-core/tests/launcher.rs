@@ -771,6 +771,66 @@ async fn charts_from_a_file_are_snapshots() {
     assert!(requests[1].contains("3 rows"), "{}", requests[1]);
 }
 
+/// `data_file` stands in for `preview_data`, so it is offered and accepted only when that
+/// tool runs without asking: under Ask or Block a file call is refused at dispatch, even
+/// though `create_chart` itself is allowed, and the file is never read.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_charts_follow_the_preview_data_policy() {
+    for (policy, needle) in [("ask", "asks before reading"), ("block", "disabled")] {
+        let h = harness();
+        h.services
+            .settings
+            .update(&serde_json::json!({ "native_tools": {
+                "enabled": true,
+                "tool_policies": { "preview_data": policy }
+            } }))
+            .unwrap();
+        let db = h.services.db.clone();
+        let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+        let ws = h.services.native.workspace_path(chat.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("d.csv"), "day,visits\nMon,10\nTue,12\n").unwrap();
+        // The model names the file anyway.
+        let (model, requests) = scripted(&h, vec![CHART_FILE_CALL, DONE_TEXT]).await;
+        let sink = Collector::default();
+        launch(
+            &h.services,
+            params(chat.id, Some(model), "chart d.csv"),
+            sink.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        sink.wait().await;
+
+        let requests = requests.await.unwrap();
+        let first = common::request_json(&requests[0]);
+        let chart = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "create_chart")
+            .expect("create_chart offered");
+        assert!(
+            chart["function"]["parameters"]["properties"]
+                .get("data_file")
+                .is_none(),
+            "{policy}: data_file not offered"
+        );
+        let (content, is_error) = tool_result(&db, chat.id).await;
+        assert!(is_error, "{policy}: {content}");
+        assert!(content.to_string().contains(needle), "{policy}: {content}");
+        let none = db
+            .call(move |c| {
+                c.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get::<_, i64>(0))
+                    .map_err(|e| agent_core::Error::Internal(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(none, 0, "{policy}: nothing stored");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn charts_are_offered_only_where_allowed() {
     let h = harness();

@@ -27,9 +27,10 @@ class ArtifactStore {
     return this.entries[id];
   }
 
-  /** Loads an artifact once; concurrent callers share the request. */
+  /** Loads an artifact once; concurrent callers share the request. A failure is kept too,
+   *  so the view's effect re-running on it can never start another request. */
   fetch(chatId: string, id: string): Promise<void> {
-    if (this.entries[id]?.artifact) return Promise.resolve();
+    if (this.entries[id]) return Promise.resolve();
     const running = this.pending.get(id);
     if (running) return running;
     const p = commands

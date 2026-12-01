@@ -39,12 +39,23 @@ describe("ChartView", () => {
       expect(target.querySelector(".source")?.textContent).toContain("d.csv");
       const marks = target.querySelectorAll(type === "bar" ? "rect.bar" : type === "pie" ? "path.slice" : "circle.dot");
       expect(marks.length).toBeGreaterThan(0);
-      expect(target.querySelectorAll("tbody tr").length).toBe(type === "scatter" ? 2 : 2);
+      // The data table is built only once "View data" is opened.
+      expect(target.querySelectorAll("tbody tr").length).toBe(0);
+      const details = target.querySelector<HTMLDetailsElement>("details.data")!;
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+      flushSync();
+      expect(target.querySelectorAll("tbody tr").length).toBe(2);
       // Keyboard stepping announces the first value.
       const plot = target.querySelector<HTMLElement>(".plot")!;
+      const dots = target.querySelectorAll("circle.dot:not(.active)").length;
       plot.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
       flushSync();
       expect(target.querySelector(".sr")?.textContent).toMatch(/USD/);
+      // The active row gets its own markers (one per value at that x); other dots are unchanged.
+      const active = target.querySelectorAll("circle.dot.active").length;
+      expect(active).toBe(type === "line" || type === "area" || type === "scatter" ? 2 : 0);
+      expect(target.querySelectorAll("circle.dot:not(.active)").length).toBe(dots);
       unmount(view);
     });
   }

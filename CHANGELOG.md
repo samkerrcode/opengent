@@ -22,7 +22,8 @@ under *Unreleased*.
   file's rows are copied when the chart is made, so later edits don't change it. Point at a
   chart (or use the arrow keys) to see its values, or open **View data** for a table. The
   app draws the chart from checked values with no charting library, and the model sees
-  only counts and ranges, never the file's data. On by default; turn it off or change its
+  only counts and ranges, never the file's data. Charts from a file need `preview_data` set
+  to *Allow*, and bar and pie charts take one value per category. On by default; turn it off or change its
   permission in the new *Settings → Artifacts* section or a chat's ⚒ Tools menu; agents use
   it once you add it — see the [feature guide](docs/features.md#charts).
 
