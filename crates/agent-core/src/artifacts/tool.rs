@@ -78,7 +78,8 @@ pub(crate) fn parameters(file_allowed: bool) -> Value {
         p.insert(
             "y_columns".into(),
             json!({ "type": "array", "items": { "type": "string" }, "maxItems": MAX_SERIES,
-                "description": "With `data_file`: numeric columns, one series each." }),
+                "description": "With `data_file`: numeric columns, one series each. An empty \
+                cell is a missing value: line and area charts break there." }),
         );
     }
     json!({ "type": "object", "properties": props, "required": ["type", "title"] })
@@ -164,10 +165,10 @@ fn file_series(
             XCell::Number(n) => ChartX::Number(n),
             XCell::Text(t) => ChartX::Text(t),
         };
+        // An empty cell stays as a point without a value: lines break there (`finish`
+        // drops it for the other chart types).
         for (s, y) in series.iter_mut().zip(values) {
-            if let Some(y) = y {
-                s.points.push(ChartPoint { x: x.clone(), y });
-            }
+            s.points.push(ChartPoint { x: x.clone(), y });
         }
     }
     Ok((series, r.display, rows))
@@ -203,7 +204,20 @@ mod tests {
         let spec = build(&args, Some(&t.roots)).unwrap();
         assert_eq!(spec.series.len(), 2);
         assert_eq!(spec.series[0].points.len(), 3);
-        assert_eq!(spec.series[1].points.len(), 2, "the empty cell is a gap");
+        assert_eq!(
+            spec.series[1].points.len(),
+            3,
+            "the empty cell is kept, in file order"
+        );
+        assert_eq!(spec.series[1].points[1].x, ChartX::Text("Tue".into()));
+        assert_eq!(spec.series[1].points[1].y, None, "the empty cell is a gap");
+        let summary = chart::summary(&spec);
+        assert!(
+            summary.contains(
+                "- b: 2 point(s), 1 missing (drawn as a break in the line), min 10, max 30"
+            ),
+            "{summary}"
+        );
         assert_eq!(
             spec.source,
             ChartSource::File {

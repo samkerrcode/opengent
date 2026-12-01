@@ -110,7 +110,7 @@ mod tests {
                 points: (0..points)
                     .map(|i| ChartPoint {
                         x: ChartX::Number(i as f64),
-                        y: 1.5,
+                        y: Some(1.5),
                     })
                     .collect(),
             }],

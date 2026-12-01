@@ -3,7 +3,7 @@ import type { ChartSpec } from "$lib/ipc/commands";
 import { band, linear, nearestIndex, niceStep, niceTicks } from "./scale";
 import { compact, full, withUnit } from "./format";
 import { arcPath, areaPath, linePath, pieSlices } from "./path";
-import { buildModel, describe as describeChart, visibleLabels } from "./model";
+import { buildModel, describe as describeChart, splitRuns, visibleLabels } from "./model";
 
 const spec = (over: Partial<ChartSpec>): ChartSpec => ({
   type: "line",
@@ -63,6 +63,21 @@ describe("format", () => {
     expect(compact(0.25, 0.05)).toBe("0.25");
     expect(compact(2, 0.5)).toBe("2");
     expect(full(1234567.891)).toBe("1,234,567.891");
+    expect(full(0)).toBe("0");
+    expect(full(-0)).toBe("0");
+    expect(full(2.5)).toBe("2.5");
+  });
+
+  it("never rounds a small or precise value to zero or to its neighbour", () => {
+    expect(full(0.00004)).toBe("0.00004");
+    expect(full(0.000123456)).toBe("0.000123456");
+    expect(full(1.000049)).toBe("1.00005");
+    expect(full(1.00004)).toBe("1.00004");
+    expect(full(2 / 3)).toBe("0.666667");
+    expect(full(0.1 + 0.2)).toBe("0.3");
+    expect(full(12345.67891)).toBe("12,345.6789");
+    expect(full(4e-8)).toBe("4e-8");
+    expect(full(-1.23456789e-9)).toBe("-1.23457e-9");
     expect(withUnit("3", "%")).toBe("3 %");
     expect(withUnit("3", null)).toBe("3");
   });
@@ -70,9 +85,17 @@ describe("format", () => {
 
 describe("paths", () => {
   it("draws lines and closed areas", () => {
-    expect(linePath([[0, 1], [2.555, 3]])).toBe("M0,1L2.56,3");
+    expect(linePath([[[0, 1], [2.555, 3]]])).toBe("M0,1L2.56,3");
     expect(linePath([])).toBe("");
-    expect(areaPath([[0, 1], [2, 3]], 10)).toBe("M0,10L0,1L2,3L2,10Z");
+    expect(areaPath([[[0, 1], [2, 3]]], 10)).toBe("M0,10L0,1L2,3L2,10Z");
+    expect(areaPath([], 10)).toBe("");
+  });
+
+  it("draws each run separately, so gaps stay open", () => {
+    const runs: [number, number][][] = [[[0, 1], [1, 2]], [[3, 4], [4, 5]]];
+    expect(linePath(runs)).toBe("M0,1L1,2M3,4L4,5");
+    expect(areaPath(runs, 10)).toBe("M0,10L0,1L1,2L1,10ZM3,10L3,4L4,5L4,10Z");
+    expect(linePath([[[2, 2]]])).toBe("M2,2");
   });
 
   it("splits a pie into clockwise slices", () => {
@@ -121,6 +144,41 @@ describe("model", () => {
     expect(m.rows).toHaveLength(1);
     expect(m.rows[0]!.cells[0]).toEqual([1, 4]);
     expect(m.points[0]).toHaveLength(2);
+  });
+
+  it("splits a series into runs at missing values", () => {
+    const m = buildModel(
+      spec({
+        series: [
+          { name: "a", points: [{ x: 1, y: 1 }, { x: 2, y: null }, { x: 3, y: 3 }, { x: 4, y: 4 }] },
+          { name: "b", points: [{ x: 1, y: 5 }, { x: 3, y: 6 }] },
+        ],
+      }),
+    );
+    expect(m.rows.map((r) => r.x)).toEqual([1, 2, 3, 4]);
+    expect(m.rows[1]!.missing).toEqual([true, false]);
+    expect(m.missingCount).toBe(1);
+    expect(m.points[0]).toEqual([[0, 1], [2, 3], [3, 4]]);
+    expect(m.runs[0]).toEqual([[[0, 1]], [[2, 3], [3, 4]]]);
+    // A series that just has no point at an x (not a missing cell) isn't broken.
+    expect(m.runs[1]).toEqual([[[0, 5], [2, 6]]]);
+    expect([m.yMin, m.yMax]).toEqual([1, 6]);
+    expect(describeChart(spec({}), m)).toContain("1 missing value, shown as breaks in the line.");
+  });
+
+  it("keeps a missing category in file order", () => {
+    const m = buildModel(
+      spec({ series: [{ name: "s", points: [{ x: "W1", y: 1 }, { x: "W2", y: null }, { x: "W3", y: 3 }] }] }),
+    );
+    expect(m.rows.map((r) => r.label)).toEqual(["W1", "W2", "W3"]);
+    expect(m.runs[0]).toEqual([[[0, 1]], [[2, 3]]]);
+  });
+
+  it("doesn't break at a repeated x that also has a value", () => {
+    const m = buildModel(spec({ series: [{ name: "s", points: [{ x: 1, y: 1 }, { x: 2, y: null }, { x: 2, y: 2 }, { x: 3, y: 3 }] }] }));
+    expect(m.missingCount).toBe(0);
+    expect(m.runs[0]).toHaveLength(1);
+    expect(splitRuns([], () => true)).toEqual([]);
   });
 
   it("thins band labels that don't fit", () => {

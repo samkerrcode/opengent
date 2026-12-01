@@ -18,10 +18,25 @@ export function compact(v: number, step?: number): string {
   return trim(v.toFixed(decimals));
 }
 
-/** A full value for tooltips and the table: grouped digits, up to 4 decimals. */
+/** Below this magnitude a full value is written in scientific notation. */
+const SCIENTIFIC_BELOW = 1e-6;
+
+/**
+ * A full value for tooltips and the table: grouped digits, at least 4 decimals and at least 6
+ * significant digits, so a small or high-precision value never rounds to 0 or to its
+ * neighbour; below 1e-6, scientific notation. The model's summary (Rust `chart::number`)
+ * uses the same digits.
+ */
 export function full(v: number): string {
   if (!Number.isFinite(v)) return "";
-  return v.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  const abs = Math.abs(v);
+  if (abs === 0) return "0";
+  if (abs < SCIENTIFIC_BELOW) {
+    const [mantissa, exp] = v.toExponential(5).split("e");
+    return `${trim(mantissa!)}e${Number(exp)}`;
+  }
+  const decimals = Math.min(12, Math.max(4, 5 - Math.floor(Math.log10(abs))));
+  return v.toLocaleString("en-US", { maximumFractionDigits: decimals });
 }
 
 /** A value with its unit (`12 %`, `3.5 USD`). */

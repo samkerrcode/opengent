@@ -520,6 +520,7 @@ when it asks turns file charts on for that chat's later turns.
    clearer as a picture. It then states the takeaway in text.
 2. Point at a chart to see its values. With the keyboard, Tab to it and use the arrow
    keys (Home and End jump to the ends). **View data** opens a table of every value.
+   A value that's missing from the file shows as *no value*.
 3. *Settings → Artifacts* turns charts off app-wide and sets the `create_chart`
    permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
    *Artifacts* below *Native tools*: turn it off for the chat or change the permission
@@ -532,8 +533,13 @@ app draws the chart itself. Nothing the model writes is shown as markup, and cha
 external charting library. For a data file, the model normally calls `preview_data` first
 to learn the columns, then names the file and its x and y columns. The app reads the rows
 and stores a copy in the chat: **later edits to the file don't change the chart**, and its
-caption says where the data came from. The model gets back only the number of points and
-each series' minimum and maximum, not the values. Charts are saved with the chat and
+caption says where the data came from. An empty cell in a y column is a missing value: line
+and area charts break there instead of drawing straight across, and the x value keeps its
+place on the axis (bar, scatter and pie charts leave it out). Values keep at least 4 decimals
+and 6 significant digits, so small numbers such as 0.00004 never show as 0; below 0.000001
+they're written in scientific notation (`4e-8`). The model gets back only the number of
+points, how many are missing, and each series' minimum and maximum (with the same digits),
+not the values. Charts are saved with the chat and
 deleted with it. In the [command line](#command-line-opengent) a chart is reported as a
 `[chart]` line with those ranges.
 

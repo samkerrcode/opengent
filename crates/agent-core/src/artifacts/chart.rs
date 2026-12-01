@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 /// Version of the stored chart spec. Bump it (and teach the renderer) on any breaking change.
+/// Version 1 includes `y: null` points (missing values, drawn as breaks in lines and areas).
 pub const CHART_VERSION: u32 = 1;
 /// Series one chart may have.
 pub const MAX_SERIES: usize = 12;
@@ -72,7 +73,9 @@ pub enum ChartX {
 #[ts(export)]
 pub struct ChartPoint {
     pub x: ChartX,
-    pub y: f64,
+    /// `None`: the file row has this `x` but no value in the series (line and area charts
+    /// only; the line breaks there). Inline points always have a value.
+    pub y: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -106,6 +109,13 @@ pub struct ChartSpec {
     pub unit: Option<String>,
     pub series: Vec<ChartSeries>,
     pub source: ChartSource,
+}
+
+impl ChartSeries {
+    /// The values the series has (missing ones skipped).
+    pub fn values(&self) -> impl Iterator<Item = f64> + '_ {
+        self.points.iter().filter_map(|p| p.y)
+    }
 }
 
 /// Fields of a `create_chart` call other than its data.
@@ -221,7 +231,7 @@ pub(crate) fn inline_series(v: &Value) -> Result<Vec<ChartSeries>, String> {
                 .and_then(Value::as_f64)
                 .filter(|y| y.is_finite())
                 .ok_or_else(|| format!("{at}: `y` must be a finite number"))?;
-            parsed.push(ChartPoint { x, y });
+            parsed.push(ChartPoint { x, y: Some(y) });
         }
         out.push(ChartSeries {
             name,
@@ -238,7 +248,14 @@ pub(crate) fn finish(
     source: ChartSource,
 ) -> Result<ChartSpec, String> {
     let t = head.chart_type;
-    if series.iter().all(|s| s.points.is_empty()) {
+    let mut series = series;
+    // Only lines and areas draw a missing value (as a break); other types drop it.
+    if !matches!(t, ChartType::Line | ChartType::Area) {
+        for s in &mut series {
+            s.points.retain(|p| p.y.is_some());
+        }
+    }
+    if series.iter().all(|s| s.values().next().is_none()) {
         return Err("the chart has no data points".into());
     }
     let numeric = series
@@ -276,10 +293,10 @@ pub(crate) fn finish(
                     slices.len()
                 ));
             }
-            if slices.iter().any(|p| p.y < 0.0) {
+            if series[0].values().any(|y| y < 0.0) {
                 return Err("pie chart values can't be negative".into());
             }
-            if slices.iter().map(|p| p.y).sum::<f64>() <= 0.0 {
+            if series[0].values().sum::<f64>() <= 0.0 {
                 return Err("pie chart values add up to zero".into());
             }
         }
@@ -349,18 +366,46 @@ fn repeated_x(series: &[ChartSeries], t: ChartType, source: &ChartSource) -> Res
     Ok(())
 }
 
-fn number(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e15 {
-        format!("{}", v as i64)
+/// A value as the model reads it, with the same digits the app shows (`format.ts` `full`):
+/// at least 4 decimals and at least 6 significant digits, so a small or high-precision value
+/// never rounds to 0 or to its neighbour; below 1e-6, scientific notation.
+pub(crate) fn number(v: f64) -> String {
+    let abs = v.abs();
+    if abs == 0.0 {
+        return "0".to_owned();
+    }
+    if abs < SCIENTIFIC_BELOW {
+        let s = format!("{v:.5e}");
+        let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+        return format!("{}e{exp}", trim_decimals(mantissa));
+    }
+    if v == v.trunc() && abs < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let decimals = fraction_digits(abs);
+    trim_decimals(&format!("{v:.decimals$}")).to_owned()
+}
+
+/// Below this magnitude a value is written in scientific notation.
+const SCIENTIFIC_BELOW: f64 = 1e-6;
+
+/// Decimals for a value of magnitude `abs` (1e-6 ≤ abs): 4, or more for 6 significant digits.
+fn fraction_digits(abs: f64) -> usize {
+    let lead = abs.log10().floor() as i32;
+    (5 - lead).clamp(4, 12) as usize
+}
+
+fn trim_decimals(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
     } else {
-        let s = format!("{v:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        s
     }
 }
 
 /// What the model learns about the chart it made: counts and ranges, never the data.
 pub fn summary(spec: &ChartSpec) -> String {
-    let points: usize = spec.series.iter().map(|s| s.points.len()).sum();
+    let points: usize = spec.series.iter().map(|s| s.values().count()).sum();
     let mut s = format!(
         "Created a {} chart \"{}\" and showed it to the user below this tool call: {} series, \
          {} point(s).",
@@ -380,17 +425,22 @@ pub fn summary(spec: &ChartSpec) -> String {
         .map(|u| format!(" {u}"))
         .unwrap_or_default();
     for series in &spec.series {
-        let ys = series.points.iter().map(|p| p.y);
-        let (min, max) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), y| {
-            (a.min(y), b.max(y))
-        });
-        if series.points.is_empty() {
+        let (count, min, max) = series.values().fold(
+            (0usize, f64::INFINITY, f64::NEG_INFINITY),
+            |(n, a, b), y| (n + 1, a.min(y), b.max(y)),
+        );
+        let missing = series.points.len() - count;
+        let missing = if missing > 0 {
+            format!(", {missing} missing (drawn as a break in the line)")
+        } else {
+            String::new()
+        };
+        if count == 0 {
             s.push_str(&format!("\n- {}: no values", series.name));
         } else {
             s.push_str(&format!(
-                "\n- {}: {} point(s), min {}{unit}, max {}{unit}",
+                "\n- {}: {count} point(s){missing}, min {}{unit}, max {}{unit}",
                 series.name,
-                series.points.len(),
                 number(min),
                 number(max)
             ));
@@ -548,5 +598,83 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Q1"));
+    }
+
+    #[test]
+    fn summary_numbers_keep_small_and_precise_values() {
+        assert_eq!(number(0.0), "0");
+        assert_eq!(number(3.0), "3");
+        assert_eq!(number(-1.5), "-1.5");
+        assert_eq!(number(1234567.891), "1234567.891");
+        assert_eq!(number(0.00004), "0.00004");
+        assert_eq!(number(0.000123456), "0.000123456");
+        assert_eq!(number(1.000049), "1.00005", "6 significant digits");
+        assert_eq!(number(1.00004), "1.00004");
+        assert_eq!(number(2.0 / 3.0), "0.666667");
+        assert_eq!(number(0.1 + 0.2), "0.3");
+        assert_eq!(number(4e-8), "4e-8");
+        assert_eq!(number(-1.23456789e-9), "-1.23457e-9");
+        let s = spec(json!({
+            "type": "line", "title": "Rate",
+            "series": [{ "name": "p", "points": [{ "x": 1, "y": 0.00004 }, { "x": 2, "y": 0.00009 }] }]
+        }))
+        .unwrap();
+        let text = summary(&s);
+        assert!(text.contains("min 0.00004, max 0.00009"), "{text}");
+    }
+
+    fn gapped(t: ChartType) -> Result<ChartSpec, String> {
+        let pt = |x: f64, y: Option<f64>| ChartPoint {
+            x: ChartX::Number(x),
+            y,
+        };
+        let h = ChartHead {
+            chart_type: t,
+            title: "t".into(),
+            x_label: None,
+            y_label: None,
+            unit: None,
+        };
+        let series = vec![ChartSeries {
+            name: "s".into(),
+            points: vec![pt(1.0, Some(1.0)), pt(2.0, None), pt(3.0, Some(3.0))],
+        }];
+        finish(
+            h,
+            series,
+            ChartSource::File {
+                path: "d.csv".into(),
+                rows: 3,
+            },
+        )
+    }
+
+    #[test]
+    fn only_lines_and_areas_keep_missing_values() {
+        for t in [ChartType::Line, ChartType::Area] {
+            let s = gapped(t).unwrap();
+            assert_eq!(s.series[0].points.len(), 3, "{t:?}");
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["series"][0]["points"][1]["y"], Value::Null);
+            assert_eq!(serde_json::from_value::<ChartSpec>(json).unwrap(), s);
+        }
+        for t in [ChartType::Bar, ChartType::Scatter] {
+            let s = gapped(t).unwrap();
+            assert_eq!(s.series[0].points.len(), 2, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_series_of_only_missing_values_is_no_data() {
+        let h = head(json!({ "type": "line", "title": "t" }).as_object().unwrap()).unwrap();
+        let series = vec![ChartSeries {
+            name: "s".into(),
+            points: vec![ChartPoint {
+                x: ChartX::Number(1.0),
+                y: None,
+            }],
+        }];
+        let e = finish(h, series, ChartSource::Inline).unwrap_err();
+        assert!(e.contains("no data points"), "{e}");
     }
 }

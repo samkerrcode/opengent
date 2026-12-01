@@ -42,8 +42,9 @@
   const rowXs = $derived(model.rows.map((_, i) => xAt(i)));
   const bandLabels = $derived(model.bands ? visibleLabels(model.rows.length, plot.x1 - plot.x0, 56) : []);
   const baseY = $derived(y(Math.min(Math.max(0, yTicks.domain[0]), yTicks.domain[1])));
+  // Per series, its runs of points: lines and areas break at a missing value.
   const series = $derived(
-    model.points.map((pts) => pts.map(([row, v]) => [xAt(row), y(v)] as Pt)),
+    model.runs.map((runs) => runs.map((run) => run.map(([row, v]) => [xAt(row), y(v)] as Pt))),
   );
   const barWidth = $derived(model.names.length ? bands.width / model.names.length : 0);
   const dots = $derived(model.rows.length <= 40 || spec.type === "scatter");
@@ -60,7 +61,13 @@
       return `${tip.label}: ${withUnit(full(s?.value ?? 0), spec.unit)} (${Math.round((s?.share ?? 0) * 1000) / 10}%)`;
     }
     const values = model.names
-      .map((n, i) => (tip.cells[i]?.length ? `${n} ${tip.cells[i]!.map((v) => withUnit(full(v), spec.unit)).join(", ")}` : null))
+      .map((n, i) =>
+        tip.cells[i]?.length
+          ? `${n} ${tip.cells[i]!.map((v) => withUnit(full(v), spec.unit)).join(", ")}`
+          : tip.missing[i]
+            ? `${n} no value`
+            : null,
+      )
       .filter(Boolean);
     return `${tip.label}: ${values.join("; ") || "no values"}`;
   });
@@ -192,7 +199,7 @@
           {/if}
         {/if}
 
-        {#each series as pts, si (si)}
+        {#each series as runs, si (si)}
           {#if spec.type === "bar"}
             {#each model.points[si] as [row, v], k (k)}
               <rect
@@ -206,18 +213,21 @@
             {/each}
           {:else}
             {#if spec.type === "area"}
-              <path class="area" d={areaPath(pts, baseY)} fill={color(si)} />
+              <path class="area" d={areaPath(runs, baseY)} fill={color(si)} />
             {/if}
             {#if spec.type !== "scatter"}
-              <path class="line" d={linePath(pts)} stroke={color(si)} />
+              <path class="line" d={linePath(runs)} stroke={color(si)} />
             {/if}
-            {#if dots}
-              <!-- No dot depends on the hovered row, so moving the pointer re-renders only
-                   the highlight markers below, not every dot (up to 60,000 on a scatter). -->
-              {#each pts as [px, py], k (k)}
-                <circle cx={px} cy={py} r={spec.type === "scatter" ? 3.5 : 2.5} fill={color(si)} class="dot" />
-              {/each}
-            {/if}
+            <!-- No dot depends on the hovered row, so moving the pointer re-renders only
+                 the highlight markers below, not every dot (up to 60,000 on a scatter). A
+                 value alone between two gaps draws no line, so it always gets a dot. -->
+            {#each runs as run, ri (ri)}
+              {#if dots || run.length === 1}
+                {#each run as [px, py], k (k)}
+                  <circle cx={px} cy={py} r={spec.type === "scatter" ? 3.5 : 2.5} fill={color(si)} class="dot" />
+                {/each}
+              {/if}
+            {/each}
           {/if}
         {/each}
         {#if tip && active !== null && spec.type !== "bar"}
@@ -239,6 +249,8 @@
           {#each model.names as n, i (i)}
             {#if tip.cells[i]?.length}
               <div class="tval"><span class="sw" style:background={color(i)}></span>{n}: {tip.cells[i]!.map((v) => withUnit(full(v), spec.unit)).join(", ")}</div>
+            {:else if tip.missing[i]}
+              <div class="tval"><span class="sw" style:background={color(i)}></span>{n}: <span class="none">no value</span></div>
             {/if}
           {/each}
         {/if}
@@ -261,7 +273,9 @@
           {#each model.rows as r, ri (ri)}
             <tr>
               <th scope="row">{r.label}</th>
-              {#each r.cells as c, i (i)}<td>{c.map(full).join(", ")}</td>{/each}
+              {#each r.cells as c, i (i)}
+                {#if c.length === 0 && r.missing[i]}<td class="none">no value</td>{:else}<td>{c.map(full).join(", ")}</td>{/if}
+              {/each}
             </tr>
           {/each}
         </tbody>
@@ -396,7 +410,8 @@
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
-  .tval small {
+  .tval small,
+  .none {
     color: var(--fg-faint);
   }
   .sr {

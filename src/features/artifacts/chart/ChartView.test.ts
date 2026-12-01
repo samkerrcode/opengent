@@ -59,4 +59,74 @@ describe("ChartView", () => {
       unmount(view);
     });
   }
+
+  const open = (target: HTMLElement) => {
+    const details = target.querySelector<HTMLDetailsElement>("details.data")!;
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    flushSync();
+  };
+
+  for (const type of ["line", "area"] as const) {
+    it(`breaks a ${type} chart at a missing value`, () => {
+      const target = document.createElement("div");
+      const gapped: ChartSpec = {
+        ...spec(type),
+        series: [
+          {
+            name: "Visits",
+            points: [
+              { x: "W1", y: 1 },
+              { x: "W2", y: 2 },
+              { x: "W3", y: null },
+              { x: "W4", y: 4 },
+              { x: "W5", y: 5 },
+            ],
+          },
+        ],
+      };
+      const view = mount(ChartView, { target, props: { spec: gapped } });
+      flushSync();
+      const segments = (sel: string) => (target.querySelector(sel)?.getAttribute("d")?.match(/M/g) ?? []).length;
+      expect(segments("path.line")).toBe(2);
+      if (type === "area") {
+        expect(segments("path.area")).toBe(2);
+        expect(target.querySelector("path.area")?.getAttribute("d")?.match(/Z/g)).toHaveLength(2);
+      }
+      // The missing week keeps its slot on the axis and reads as "no value".
+      expect(target.querySelector(".plot")?.getAttribute("aria-label")).toContain("5 x values");
+      expect(target.querySelector(".plot")?.getAttribute("aria-label")).toContain("1 missing value");
+      const plot = target.querySelector<HTMLElement>(".plot")!;
+      for (let i = 0; i < 3; i++) plot.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      flushSync();
+      expect(target.querySelector(".sr")?.textContent).toBe("W3: Visits no value");
+      expect(target.querySelector(".tip")?.textContent).toContain("no value");
+      open(target);
+      const cells = [...target.querySelectorAll("tbody td")].map((td) => td.textContent);
+      expect(cells).toEqual(["1", "2", "no value", "4", "5"]);
+      unmount(view);
+    });
+  }
+
+  it("dots a value alone between two gaps even when dots are hidden", () => {
+    const target = document.createElement("div");
+    const points = Array.from({ length: 60 }, (_, i) => ({ x: i, y: i === 29 || i === 31 ? null : i }));
+    const view = mount(ChartView, { target, props: { spec: { ...spec("line"), series: [{ name: "s", points }] } } });
+    flushSync();
+    // More than 40 rows hides dots; the isolated value at x = 30 still gets one.
+    expect(target.querySelectorAll("circle.dot")).toHaveLength(1);
+    expect(target.querySelector("path.line")?.getAttribute("d")?.match(/M/g)).toHaveLength(3);
+    unmount(view);
+  });
+
+  it("shows small values without rounding them to zero", () => {
+    const target = document.createElement("div");
+    const tiny: ChartSpec = { ...spec("line"), series: [{ name: "p", points: [{ x: "a", y: 0.00004 }, { x: "b", y: 0.00009 }] }] };
+    const view = mount(ChartView, { target, props: { spec: tiny } });
+    flushSync();
+    target.querySelector<HTMLElement>(".plot")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flushSync();
+    expect(target.querySelector(".sr")?.textContent).toBe("a: p 0.00004 USD");
+    unmount(view);
+  });
 });

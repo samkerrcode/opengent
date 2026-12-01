@@ -20,7 +20,9 @@ under *Unreleased*.
   line, bar, area, scatter or pie chart below its tool call, from values the model passes
   or, with native tools on, from a CSV, TSV, JSON or JSON Lines file in the workspace. The
   file's rows are copied when the chart is made, so later edits don't change it. Point at a
-  chart (or use the arrow keys) to see its values, or open **View data** for a table. The
+  chart (or use the arrow keys) to see its values, or open **View data** for a table. An
+  empty cell in the file is a break in a line or area, not a line drawn across it, and very
+  small values are shown in full rather than rounded to 0. The
   app draws the chart from checked values with no charting library, and the model sees
   only counts and ranges, never the file's data. Charts from a file need `preview_data` set
   to *Allow*, and bar and pie charts take one value per category. On by default; turn it off or change its

@@ -4,17 +4,24 @@ export type Pt = [number, number];
 
 const n = (v: number) => (Math.round(v * 100) / 100).toString();
 
-/** A polyline through `pts` (`M x y L x y …`); empty for no points. */
-export function linePath(pts: Pt[]): string {
-  return pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${n(x)},${n(y)}`).join("");
+/**
+ * A polyline per run (`M x y L x y …`), so a missing value between two runs is a break, not a
+ * straight line across it. A one-point run draws nothing (the caller marks it with a dot).
+ */
+export function linePath(runs: Pt[][]): string {
+  return runs.map((pts) => pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${n(x)},${n(y)}`).join("")).join("");
 }
 
-/** A closed area between `pts` and the horizontal line at `baseY`. */
-export function areaPath(pts: Pt[], baseY: number): string {
-  if (pts.length === 0) return "";
-  const first = pts[0]!;
-  const last = pts[pts.length - 1]!;
-  return `M${n(first[0])},${n(baseY)}` + pts.map(([x, y]) => `L${n(x)},${n(y)}`).join("") + `L${n(last[0])},${n(baseY)}Z`;
+/** A closed area between each run and the horizontal line at `baseY`. */
+export function areaPath(runs: Pt[][], baseY: number): string {
+  return runs
+    .map((pts) => {
+      if (pts.length === 0) return "";
+      const first = pts[0]!;
+      const last = pts[pts.length - 1]!;
+      return `M${n(first[0])},${n(baseY)}` + pts.map(([x, y]) => `L${n(x)},${n(y)}`).join("") + `L${n(last[0])},${n(baseY)}Z`;
+    })
+    .join("");
 }
 
 export type Slice = { index: number; value: number; start: number; end: number; share: number };
