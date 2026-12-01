@@ -4,6 +4,7 @@
 
 mod commands;
 mod scheduler;
+mod spike;
 mod state;
 mod window;
 
@@ -45,13 +46,21 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(spike::nav_guard())
+        .register_asynchronous_uri_scheme_protocol("artifact", spike::artifact_protocol)
         .setup(|app| {
             #[cfg(target_os = "macos")]
             install_menu(app)?;
+            #[cfg(target_os = "macos")]
+            spike::maybe_build_main_with_custom_store(app)?;
             let state = AppState::initialize(app.handle())?;
             // Before the window is first shown, so it never paints in the wrong theme.
             window::apply_theme(app.handle(), state.services.settings.get().appearance.theme);
             window::fit_and_show(app);
+            #[cfg(target_os = "macos")]
+            spike::maybe_disable_webrtc(app);
+            #[cfg(target_os = "macos")]
+            spike::maybe_dead_end_proxy(app);
             tracing::info!(
                 product = agent_core::config::product().display_name,
                 data_root = %state.data_root.path().display(),
@@ -124,6 +133,11 @@ pub fn run() {
             commands::set_schedule_enabled,
             commands::delete_schedule,
             commands::run_schedule_now,
+            spike::spike_canary,
+            spike::spike_config,
+            spike::spike_log,
+            spike::spike_listener_hits,
+            spike::spike_report,
         ])
         .on_menu_event(|app, event| {
             if event.id() == SETTINGS_MENU_ID {

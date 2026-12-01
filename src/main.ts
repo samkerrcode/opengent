@@ -8,3 +8,9 @@ import "./styles/hljs.css";
 document.title = product.displayName;
 
 export default mount(App, { target: document.getElementById("app")! });
+
+// THROWAWAY #54 spike harness.
+import Spike from "./features/spike/Spike.svelte";
+const spikeHost = document.createElement("div");
+document.body.appendChild(spikeHost);
+mount(Spike, { target: spikeHost });

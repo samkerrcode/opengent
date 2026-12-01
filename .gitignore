@@ -14,3 +14,6 @@ node_modules
 # OS / editor
 .DS_Store
 *.log
+
+# spike #54 run output
+spike-runs/

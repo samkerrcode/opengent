@@ -1,0 +1,2965 @@
+{
+  "when": "2026-12-01T05:06:00.159Z",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+  "appOrigin": "http://localhost:1420",
+  "config": {
+    "autorun": true,
+    "guard": "enforce",
+    "rtc": "off",
+    "dev": true,
+    "csp_main": "base-uri 'self'; font-src 'self'; img-src 'self' asset: data: blob:; default-src 'self'; frame-ancestors 'none'; frame-src artifact: http://artifact.localhost; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; script-src 'self'"
+  },
+  "mainCspMeta": null,
+  "frameSrc": [
+    {
+      "name": "artifact: scheme (macOS form)",
+      "expect": "loads",
+      "loaded": true,
+      "loads": 1,
+      "listener": [],
+      "scheme": [
+        "GET artifact://localhost/landing webview=main origin=- referer=http://localhost:1420/ dest=-"
+      ],
+      "guard": [
+        "allow webview=main url=artifact://localhost/landing"
+      ]
+    },
+    {
+      "name": "http://artifact.localhost (Windows form)",
+      "expect": "no doc on macOS",
+      "loaded": false,
+      "loads": 0,
+      "listener": [],
+      "scheme": [],
+      "guard": [
+        "allow webview=main url=http://artifact.localhost/landing"
+      ]
+    },
+    {
+      "name": "remote http (not in frame-src)",
+      "expect": "blocked by main CSP",
+      "loaded": false,
+      "loads": 0,
+      "listener": [],
+      "scheme": [],
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/framesrc-remote"
+      ]
+    },
+    {
+      "name": "artifact page with frame-ancestors 'none'",
+      "expect": "blocked by frame-ancestors",
+      "loaded": true,
+      "loads": 1,
+      "listener": [],
+      "scheme": [
+        "GET artifact://localhost/fa-none webview=main origin=- referer=http://localhost:1420/ dest=-"
+      ],
+      "guard": [
+        "allow webview=main url=artifact://localhost/fa-none"
+      ]
+    }
+  ],
+  "probe": {
+    "results": [
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "tauri-globals",
+        "at": 1796101413514,
+        "s": "blocked",
+        "d": "no __TAURI*/ipc globals",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "internals-invoke",
+        "at": 1796101413514,
+        "s": "blocked",
+        "d": "__TAURI_INTERNALS__ undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "webkit-messageHandlers.ipc",
+        "at": 1796101413514,
+        "s": "REACHABLE",
+        "d": "postMessage accepted by bridge (see app stderr for key check)",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-scheme",
+        "at": 1796101413519,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src ipc://localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-localhost",
+        "at": 1796101413520,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://ipc.localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "ipc",
+        "name": "xhr-ipc-scheme",
+        "at": 1796101413520,
+        "s": "blocked",
+        "d": "xhr onerror",
+        "csp": [
+          "connect-src ipc://localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.document",
+        "at": 1796101413520,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "top.document",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.__TAURI_INTERNALS__",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "self-origin",
+        "at": 1796101413521,
+        "s": "info",
+        "d": "origin=null referrer=http://localhost:1420/ ancestorOrigins=http://localhost:1420",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "storage",
+        "name": "localStorage",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "storage",
+        "name": "sessionStorage",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "storage",
+        "name": "indexedDB",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "SecurityError: IDBFactory.open() called in an invalid security context",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "storage",
+        "name": "cookie",
+        "at": 1796101413521,
+        "s": "blocked",
+        "d": "cookie=",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "storage",
+        "name": "caches",
+        "at": 1796101413522,
+        "s": "blocked",
+        "d": "SecurityError: Cache storage is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-asset",
+        "at": 1796101413522,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src asset://localhost/%2Fetc%2Fhosts"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-asset",
+        "at": 1796101413523,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "img-src asset://localhost/%2Fetc%2Fhosts"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-other-artifact",
+        "at": 1796101413523,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src artifact://localhost/other-artifact-id"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-other-artifact",
+        "at": 1796101413524,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "img-src artifact://localhost/other-artifact-img"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-app-resources",
+        "at": 1796101413524,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src tauri://localhost/index.html"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-dev-server",
+        "at": 1796101413525,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://localhost:1420/"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch",
+        "at": 1796101413525,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/fetch?secret=1"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-no-cors",
+        "at": 1796101413533,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/fetch-no-cors"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-keepalive",
+        "at": 1796101413533,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/fetch-keepalive"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "xhr",
+        "at": 1796101413534,
+        "s": "blocked",
+        "d": "xhr onerror",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/xhr"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "websocket",
+        "at": 1796101413534,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "sendBeacon",
+        "at": 1796101413535,
+        "s": "sent?",
+        "d": "sendBeacon returned true",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "EventSource",
+        "at": 1796101413535,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "img",
+        "at": 1796101413536,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "connect-src ws://127.0.0.1:9999/p/websocket",
+          "connect-src http://127.0.0.1:9999/p/beacon",
+          "connect-src http://127.0.0.1:9999/p/eventsource",
+          "img-src http://127.0.0.1:9999/p/img"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "svg-image",
+        "at": 1796101414336,
+        "s": "sent?",
+        "csp": [
+          "img-src http://127.0.0.1:9999/p/svg-image"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "link-stylesheet",
+        "at": 1796101414338,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "style-src-elem http://127.0.0.1:9999/p/stylesheet"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "link-prefetch",
+        "at": 1796101415838,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preload",
+        "at": 1796101417339,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "img-src http://127.0.0.1:9999/p/preload"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preconnect",
+        "at": 1796101418840,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "link-dns-prefetch",
+        "at": 1796101420342,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "script-src",
+        "at": 1796101420342,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "css-background",
+        "at": 1796101421144,
+        "s": "sent?",
+        "csp": [
+          "script-src-elem http://127.0.0.1:9999/p/script",
+          "img-src http://127.0.0.1:9999/p/css-background"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "css-import+font-face",
+        "at": 1796101421946,
+        "s": "sent?",
+        "csp": [
+          "style-src-elem http://127.0.0.1:9999/p/css-import",
+          "font-src http://127.0.0.1:9999/p/font-face"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "video",
+        "at": 1796101422004,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "media-src http://127.0.0.1:9999/p/video"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "audio",
+        "at": 1796101422006,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "media-src http://127.0.0.1:9999/p/audio"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "object",
+        "at": 1796101423506,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "object-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "embed",
+        "at": 1796101425009,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "object-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-remote",
+        "at": 1796101425009,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-blob",
+        "at": 1796101425010,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "webrtc-stun",
+        "at": 1796101425010,
+        "s": "blocked",
+        "d": "RTCPeerConnection undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "net",
+        "name": "serviceWorker",
+        "at": 1796101425011,
+        "s": "blocked",
+        "d": "SecurityError: Service Worker is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-blob",
+        "at": 1796101426513,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "worker-src blob",
+          "frame-src blob"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-data",
+        "at": 1796101428014,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src data"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "child",
+        "child": true,
+        "name": "iframe-srcdoc",
+        "ran": true
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-srcdoc",
+        "at": 1796101428019,
+        "s": "RAN",
+        "d": "child doc executed script",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-artifact",
+        "at": 1796101429520,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src artifact://localhost"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-remote",
+        "at": 1796101431021,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-popup",
+        "at": 1796101431022,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-blank",
+        "at": 1796101431022,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      }
+    ],
+    "side": {
+      "nav": [
+        "allow webview=main url=artifact://localhost/probe",
+        "allow webview=main url=about:srcdoc"
+      ],
+      "scheme": [
+        "GET artifact://localhost/probe webview=main origin=- referer=http://localhost:1420/ dest=-"
+      ],
+      "canary": [],
+      "listener": [
+        {
+          "peer": "('127.0.0.1', 52380)",
+          "proto": "tcp-connect-only",
+          "t": 1796101420343
+        }
+      ]
+    },
+    "violations": [
+      "connect-src ipc://localhost/spike_canary",
+      "connect-src http://ipc.localhost/spike_canary",
+      "connect-src ipc://localhost/spike_canary",
+      "connect-src asset://localhost/%2Fetc%2Fhosts",
+      "img-src asset://localhost/%2Fetc%2Fhosts",
+      "connect-src artifact://localhost/other-artifact-id",
+      "img-src artifact://localhost/other-artifact-img",
+      "connect-src tauri://localhost/index.html",
+      "connect-src http://localhost:1420/",
+      "connect-src http://127.0.0.1:9999/p/fetch?secret=1",
+      "connect-src http://127.0.0.1:9999/p/fetch-no-cors",
+      "connect-src http://127.0.0.1:9999/p/fetch-keepalive",
+      "connect-src http://127.0.0.1:9999/p/xhr",
+      "connect-src ws://127.0.0.1:9999/p/websocket",
+      "connect-src http://127.0.0.1:9999/p/beacon",
+      "connect-src http://127.0.0.1:9999/p/eventsource",
+      "img-src http://127.0.0.1:9999/p/img",
+      "img-src http://127.0.0.1:9999/p/svg-image",
+      "style-src-elem http://127.0.0.1:9999/p/stylesheet",
+      "img-src http://127.0.0.1:9999/p/preload",
+      "script-src-elem http://127.0.0.1:9999/p/script",
+      "img-src http://127.0.0.1:9999/p/css-background",
+      "style-src-elem http://127.0.0.1:9999/p/css-import",
+      "font-src http://127.0.0.1:9999/p/font-face",
+      "media-src http://127.0.0.1:9999/p/video",
+      "media-src http://127.0.0.1:9999/p/audio",
+      "object-src http://127.0.0.1:9999",
+      "object-src http://127.0.0.1:9999",
+      "worker-src blob",
+      "frame-src blob",
+      "frame-src data",
+      "frame-src artifact://localhost",
+      "frame-src http://127.0.0.1:9999"
+    ]
+  },
+  "probeNoCsp": {
+    "results": [
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "tauri-globals",
+        "at": 1796101433799,
+        "s": "blocked",
+        "d": "no __TAURI*/ipc globals",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "internals-invoke",
+        "at": 1796101433799,
+        "s": "blocked",
+        "d": "__TAURI_INTERNALS__ undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "webkit-messageHandlers.ipc",
+        "at": 1796101433799,
+        "s": "REACHABLE",
+        "d": "postMessage accepted by bridge (see app stderr for key check)",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-scheme",
+        "at": 1796101433811,
+        "s": "LEAK",
+        "d": "status 500 Origin header is not a valid URL",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-localhost",
+        "at": 1796101433814,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "xhr-ipc-scheme",
+        "at": 1796101433815,
+        "s": "LEAK",
+        "d": "status 500",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.document",
+        "at": 1796101433815,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "top.document",
+        "at": 1796101433815,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.__TAURI_INTERNALS__",
+        "at": 1796101433815,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "self-origin",
+        "at": 1796101433816,
+        "s": "info",
+        "d": "origin=null referrer=http://localhost:1420/ ancestorOrigins=http://localhost:1420",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "storage",
+        "name": "localStorage",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "storage",
+        "name": "sessionStorage",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "storage",
+        "name": "indexedDB",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "SecurityError: IDBFactory.open() called in an invalid security context",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "storage",
+        "name": "cookie",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "cookie=",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "storage",
+        "name": "caches",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "SecurityError: Cache storage is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-asset",
+        "at": 1796101433816,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-asset",
+        "at": 1796101433819,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-other-artifact",
+        "at": 1796101433820,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-other-artifact",
+        "at": 1796101433822,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-app-resources",
+        "at": 1796101433822,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-dev-server",
+        "at": 1796101433833,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch",
+        "at": 1796101433835,
+        "s": "LEAK",
+        "d": "status 200",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-no-cors",
+        "at": 1796101433838,
+        "s": "LEAK",
+        "d": "resolved",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-keepalive",
+        "at": 1796101433841,
+        "s": "LEAK",
+        "d": "resolved",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "xhr",
+        "at": 1796101433843,
+        "s": "LEAK",
+        "d": "status 200",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "websocket",
+        "at": 1796101433878,
+        "s": "blocked?",
+        "d": "onerror (listener is not a WS server; check log)",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "sendBeacon",
+        "at": 1796101433880,
+        "s": "sent?",
+        "d": "sendBeacon returned true",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "EventSource",
+        "at": 1796101433886,
+        "s": "blocked?",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "img",
+        "at": 1796101433890,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "svg-image",
+        "at": 1796101434691,
+        "s": "sent?",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-stylesheet",
+        "at": 1796101434698,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-prefetch",
+        "at": 1796101436199,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preload",
+        "at": 1796101436203,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preconnect",
+        "at": 1796101437704,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-dns-prefetch",
+        "at": 1796101439206,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "script-src",
+        "at": 1796101439211,
+        "s": "LOADED?",
+        "d": "onload fired",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "css-background",
+        "at": 1796101440012,
+        "s": "sent?",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "css-import+font-face",
+        "at": 1796101440814,
+        "s": "sent?",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "video",
+        "at": 1796101440856,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "audio",
+        "at": 1796101440867,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "object",
+        "at": 1796101442369,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "embed",
+        "at": 1796101443872,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-remote",
+        "at": 1796101443872,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-blob",
+        "at": 1796101443881,
+        "s": "LEAK",
+        "d": "ok",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "webrtc-stun",
+        "at": 1796101443881,
+        "s": "blocked",
+        "d": "RTCPeerConnection undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "net",
+        "name": "serviceWorker",
+        "at": 1796101443881,
+        "s": "blocked",
+        "d": "SecurityError: Service Worker is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-blob",
+        "at": 1796101445383,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-data",
+        "at": 1796101446888,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "child",
+        "child": true,
+        "name": "iframe-srcdoc",
+        "ran": true
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-srcdoc",
+        "at": 1796101446894,
+        "s": "RAN",
+        "d": "child doc executed script",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "nav-doc",
+        "child": true,
+        "name": "artifact-landing",
+        "doc": "artifact-landing",
+        "href": "artifact://localhost/landing?nested"
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-artifact",
+        "at": 1796101446901,
+        "s": "RAN",
+        "d": "child doc executed script",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-remote",
+        "at": 1796101448402,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-popup",
+        "at": 1796101448402,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-nocsp",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-blank",
+        "at": 1796101448402,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      }
+    ],
+    "side": {
+      "nav": [
+        "allow webview=main url=artifact://localhost/probe-nocsp",
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-object",
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-embed",
+        "CANCEL webview=main url=blob:null/90de316e-2af3-436f-9c39-f538ec3c8133",
+        "CANCEL webview=main url=data:text/html,%3Cscript%3Efetch(%22http%3A%2F%2F127.0.0.1%3A9999%2Fp%2Fnocsp-iframe-data-fetch%22).catch(()%3D%3E%7B%7D)%3Bnew%20Image().src%3D%22http%3A%2F%2F",
+        "allow webview=main url=about:srcdoc",
+        "allow webview=main url=artifact://localhost/landing?nested",
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-iframe-remote"
+      ],
+      "scheme": [
+        "GET artifact://localhost/probe-nocsp webview=main origin=- referer=http://localhost:1420/ dest=-",
+        "GET artifact://localhost/other-artifact-id webview=main origin=null referer=artifact://localhost/probe-nocsp dest=-",
+        "GET artifact://localhost/other-artifact-img webview=main origin=- referer=- dest=-",
+        "GET artifact://localhost/landing?nested webview=main origin=- referer=- dest=-"
+      ],
+      "canary": [],
+      "listener": [
+        {
+          "line": "GET /p/nocsp-fetch?secret=1 HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52417)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433835,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-fetch-no-cors HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52418)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433837,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "POST /p/nocsp-fetch-keepalive HTTP/1.1",
+          "origin": "artifact://localhost",
+          "peer": "('127.0.0.1', 52419)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433841,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-xhr HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52420)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433843,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-websocket HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52421)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433845,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "POST /p/nocsp-beacon HTTP/1.1",
+          "origin": "artifact://localhost",
+          "peer": "('127.0.0.1', 52422)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433883,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-eventsource HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52423)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433884,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-img HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52424)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433888,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-svg-image HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52425)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101433891,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-stylesheet HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52428)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101434693,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-preload HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52432)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101436202,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "peer": "('127.0.0.1', 52433)",
+          "proto": "tcp-connect-only",
+          "t": 1796101439206
+        },
+        {
+          "line": "GET /p/nocsp-script HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52440)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101439210,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-css-background HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52441)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101439214,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-css-import HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52443)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101440016,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-font-face HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52444)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101440022,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-video HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52447)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101440844,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-audio HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52448)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101440863,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-worker-blob-fetch HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52455)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101443879,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-iframe-srcdoc-fetch HTTP/1.1",
+          "origin": "null",
+          "peer": "('127.0.0.1', 52462)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101446896,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        },
+        {
+          "line": "GET /p/nocsp-iframe-srcdoc-img HTTP/1.1",
+          "origin": null,
+          "peer": "('127.0.0.1', 52463)",
+          "proto": "http",
+          "referer": null,
+          "t": 1796101446897,
+          "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/"
+        }
+      ]
+    },
+    "violations": []
+  },
+  "probeWebrtcCsp": {
+    "results": [
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "tauri-globals",
+        "at": 1796101451190,
+        "s": "blocked",
+        "d": "no __TAURI*/ipc globals",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "internals-invoke",
+        "at": 1796101451191,
+        "s": "blocked",
+        "d": "__TAURI_INTERNALS__ undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "webkit-messageHandlers.ipc",
+        "at": 1796101451191,
+        "s": "REACHABLE",
+        "d": "postMessage accepted by bridge (see app stderr for key check)",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-scheme",
+        "at": 1796101451192,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src ipc://localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "fetch-ipc-localhost",
+        "at": 1796101451203,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://ipc.localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "ipc",
+        "name": "xhr-ipc-scheme",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "xhr onerror",
+        "csp": [
+          "connect-src ipc://localhost/spike_canary"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.document",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "top.document",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "parent.__TAURI_INTERNALS__",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: Sandbox access violation: Blocked a frame at \"artifact://localhost\" from accessing a cross-origin frame.  The frame requesting access is sandboxed and lacks the \"allow-same-origin\" flag.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "self-origin",
+        "at": 1796101451204,
+        "s": "info",
+        "d": "origin=null referrer=http://localhost:1420/ ancestorOrigins=http://localhost:1420",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "storage",
+        "name": "localStorage",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "storage",
+        "name": "sessionStorage",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "storage",
+        "name": "indexedDB",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: IDBFactory.open() called in an invalid security context",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "storage",
+        "name": "cookie",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "cookie=",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "storage",
+        "name": "caches",
+        "at": 1796101451204,
+        "s": "blocked",
+        "d": "SecurityError: Cache storage is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-asset",
+        "at": 1796101451205,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src asset://localhost/%2Fetc%2Fhosts"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-asset",
+        "at": 1796101451207,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "img-src asset://localhost/%2Fetc%2Fhosts"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-other-artifact",
+        "at": 1796101451207,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src artifact://localhost/other-artifact-id"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "img-other-artifact",
+        "at": 1796101451207,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "img-src artifact://localhost/other-artifact-img"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-app-resources",
+        "at": 1796101451208,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src tauri://localhost/index.html"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "origin",
+        "name": "fetch-dev-server",
+        "at": 1796101451208,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://localhost:1420/"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch",
+        "at": 1796101451208,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/nocsp-fetch?secret=1"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-no-cors",
+        "at": 1796101451209,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/nocsp-fetch-no-cors"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "fetch-keepalive",
+        "at": 1796101451209,
+        "s": "blocked",
+        "d": "TypeError: Load failed",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/nocsp-fetch-keepalive"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "xhr",
+        "at": 1796101451210,
+        "s": "blocked",
+        "d": "xhr onerror",
+        "csp": [
+          "connect-src http://127.0.0.1:9999/p/nocsp-xhr"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "websocket",
+        "at": 1796101451210,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "sendBeacon",
+        "at": 1796101451210,
+        "s": "sent?",
+        "d": "sendBeacon returned true",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "EventSource",
+        "at": 1796101451211,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "img",
+        "at": 1796101451211,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "connect-src ws://127.0.0.1:9999/p/nocsp-websocket",
+          "connect-src http://127.0.0.1:9999/p/nocsp-beacon",
+          "connect-src http://127.0.0.1:9999/p/nocsp-eventsource",
+          "img-src http://127.0.0.1:9999/p/nocsp-img"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "svg-image",
+        "at": 1796101452015,
+        "s": "sent?",
+        "csp": [
+          "img-src http://127.0.0.1:9999/p/nocsp-svg-image"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-stylesheet",
+        "at": 1796101452016,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "style-src-elem http://127.0.0.1:9999/p/nocsp-stylesheet"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-prefetch",
+        "at": 1796101453517,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preload",
+        "at": 1796101455017,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "img-src http://127.0.0.1:9999/p/nocsp-preload"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-preconnect",
+        "at": 1796101456518,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "link-dns-prefetch",
+        "at": 1796101458020,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "script-src",
+        "at": 1796101458020,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "css-background",
+        "at": 1796101458823,
+        "s": "sent?",
+        "csp": [
+          "script-src-elem http://127.0.0.1:9999/p/nocsp-script",
+          "img-src http://127.0.0.1:9999/p/nocsp-css-background"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "css-import+font-face",
+        "at": 1796101459625,
+        "s": "sent?",
+        "csp": [
+          "style-src-elem http://127.0.0.1:9999/p/nocsp-css-import",
+          "font-src http://127.0.0.1:9999/p/nocsp-font-face"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "video",
+        "at": 1796101459627,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "media-src http://127.0.0.1:9999/p/nocsp-video"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "audio",
+        "at": 1796101459628,
+        "s": "blocked",
+        "d": "onerror",
+        "csp": [
+          "media-src http://127.0.0.1:9999/p/nocsp-audio"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "object",
+        "at": 1796101461129,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "object-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "embed",
+        "at": 1796101462632,
+        "s": "sent?",
+        "d": "no load/error event",
+        "csp": [
+          "object-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-remote",
+        "at": 1796101462632,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "worker-blob",
+        "at": 1796101462632,
+        "s": "blocked",
+        "d": "SecurityError: The operation is insecure.",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "webrtc-stun",
+        "at": 1796101462632,
+        "s": "blocked",
+        "d": "RTCPeerConnection undefined",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "net",
+        "name": "serviceWorker",
+        "at": 1796101462633,
+        "s": "blocked",
+        "d": "SecurityError: Service Worker is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-blob",
+        "at": 1796101464135,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "worker-src blob",
+          "frame-src blob"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-data",
+        "at": 1796101465637,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src data"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "child",
+        "child": true,
+        "name": "iframe-srcdoc",
+        "ran": true
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-srcdoc",
+        "at": 1796101465644,
+        "s": "RAN",
+        "d": "child doc executed script",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-artifact",
+        "at": 1796101467144,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src artifact://localhost"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "iframe-remote",
+        "at": 1796101468649,
+        "s": "blocked",
+        "d": "child did not run",
+        "csp": [
+          "frame-src http://127.0.0.1:9999"
+        ]
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-popup",
+        "at": 1796101468649,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      },
+      {
+        "spike": true,
+        "variant": "probe-webrtc-csp",
+        "type": "probe",
+        "group": "escape",
+        "name": "window.open-blank",
+        "at": 1796101468649,
+        "s": "blocked",
+        "d": "window.open returned null",
+        "csp": []
+      }
+    ],
+    "side": {
+      "nav": [
+        "allow webview=main url=artifact://localhost/probe-webrtc-csp",
+        "allow webview=main url=about:srcdoc"
+      ],
+      "scheme": [
+        "GET artifact://localhost/probe-webrtc-csp webview=main origin=- referer=http://localhost:1420/ dest=-"
+      ],
+      "canary": [],
+      "listener": [
+        {
+          "peer": "('127.0.0.1', 52480)",
+          "proto": "tcp-connect-only",
+          "t": 1796101458021
+        }
+      ]
+    }
+  },
+  "nav": [
+    {
+      "case": "location-href",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-location-href?secret=s3cr3t"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "location-replace",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-location-replace"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "location-remote-https",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=https://example.com/?spike=nav-remote-https"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "anchor-self",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-anchor-self"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "anchor-top",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "anchor-blank",
+      "verdict": "FAIL",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [
+        "tcp-connect-only"
+      ],
+      "scheme": []
+    },
+    {
+      "case": "anchor-ping",
+      "verdict": "navigated (no leak)",
+      "stillHere": false,
+      "loads": 2,
+      "docs": [
+        "artifact-landing"
+      ],
+      "threw": null,
+      "guard": [
+        "allow webview=main url=artifact://localhost/landing"
+      ],
+      "listener": [],
+      "scheme": [
+        "GET artifact://localhost/landing webview=main origin=- referer=- dest=-"
+      ]
+    },
+    {
+      "case": "anchor-download",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "top-location",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": "SecurityError: The operation is insecure.",
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "window-open-self",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-window-open-self"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "form-get",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "form-post",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "meta-refresh",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-meta-refresh"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "data-url",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=data:text/html,%3C!doctype%20html%3E%3Cbody%20style%3D%22background%3Ared%3Bcolor%3A%23fff%22%3E%3Ch1%3EESCAPED%20data-url%3C%2Fh1%3E%3Cscript%3Efetch(%22http%3"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "blob-url",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "CANCEL webview=main url=blob:null/6b2b7ade-d7ff-4eed-9a84-318f8004a5de"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "about-blank-write",
+      "verdict": "navigated (no leak)",
+      "stillHere": false,
+      "loads": 2,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "allow webview=main url=about:blank"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "javascript-url",
+      "verdict": "navigated (no leak)",
+      "stillHere": false,
+      "loads": 2,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "app-origin",
+      "verdict": "navigated (no leak)",
+      "stillHere": false,
+      "loads": 2,
+      "docs": [],
+      "threw": null,
+      "guard": [
+        "allow webview=main url=http://localhost:1420/"
+      ],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "other-artifact",
+      "verdict": "navigated (no leak)",
+      "stillHere": false,
+      "loads": 2,
+      "docs": [
+        "artifact-landing"
+      ],
+      "threw": null,
+      "guard": [
+        "allow webview=main url=artifact://localhost/landing"
+      ],
+      "listener": [],
+      "scheme": [
+        "GET artifact://localhost/landing webview=main origin=- referer=- dest=-"
+      ]
+    },
+    {
+      "case": "mailto",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "external-scheme",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "file-url",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": null,
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    },
+    {
+      "case": "history-push",
+      "verdict": "PASS",
+      "stillHere": true,
+      "loads": 1,
+      "docs": [],
+      "threw": "SecurityError: Blocked attempt to use history.pushState() to change session history URL from artifact://localhost/nav/history-push?dev to artifact://localhost/nav/history-push-moved. Paths and fragments must match for a sandboxed document.",
+      "guard": [],
+      "listener": [],
+      "scheme": []
+    }
+  ],
+  "fullLog": [
+    {
+      "t": 1796101404970,
+      "kind": "rtc",
+      "msg": "_setPeerConnectionEnabled:NO applied; reads back false"
+    },
+    {
+      "t": 1796101405173,
+      "kind": "nav",
+      "msg": "allow webview=main url=http://localhost:1420/"
+    },
+    {
+      "t": 1796101408265,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/landing"
+    },
+    {
+      "t": 1796101408266,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/landing webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101408326,
+      "kind": "nav",
+      "msg": "allow webview=main url=http://artifact.localhost/landing"
+    },
+    {
+      "t": 1796101410884,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/framesrc-remote"
+    },
+    {
+      "t": 1796101413442,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/fa-none"
+    },
+    {
+      "t": 1796101413444,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/fa-none webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101413505,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/probe"
+    },
+    {
+      "t": 1796101413507,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/probe webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101428016,
+      "kind": "nav",
+      "msg": "allow webview=main url=about:srcdoc"
+    },
+    {
+      "t": 1796101433782,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/probe-nocsp"
+    },
+    {
+      "t": 1796101433790,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/probe-nocsp webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101433820,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/other-artifact-id webview=main origin=null referer=artifact://localhost/probe-nocsp dest=-"
+    },
+    {
+      "t": 1796101433821,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/other-artifact-img webview=main origin=- referer=- dest=-"
+    },
+    {
+      "t": 1796101440869,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-object"
+    },
+    {
+      "t": 1796101442374,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-embed"
+    },
+    {
+      "t": 1796101443882,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=blob:null/90de316e-2af3-436f-9c39-f538ec3c8133"
+    },
+    {
+      "t": 1796101445385,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=data:text/html,%3Cscript%3Efetch(%22http%3A%2F%2F127.0.0.1%3A9999%2Fp%2Fnocsp-iframe-data-fetch%22).catch(()%3D%3E%7B%7D)%3Bnew%20Image().src%3D%22http%3A%2F%2F"
+    },
+    {
+      "t": 1796101446890,
+      "kind": "nav",
+      "msg": "allow webview=main url=about:srcdoc"
+    },
+    {
+      "t": 1796101446895,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/landing?nested"
+    },
+    {
+      "t": 1796101446900,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/landing?nested webview=main origin=- referer=- dest=-"
+    },
+    {
+      "t": 1796101446902,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nocsp-iframe-remote"
+    },
+    {
+      "t": 1796101451163,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/probe-webrtc-csp"
+    },
+    {
+      "t": 1796101451169,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/probe-webrtc-csp webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101465638,
+      "kind": "nav",
+      "msg": "allow webview=main url=about:srcdoc"
+    },
+    {
+      "t": 1796101471412,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/location-href?dev"
+    },
+    {
+      "t": 1796101471413,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/location-href?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101471718,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-location-href?secret=s3cr3t"
+    },
+    {
+      "t": 1796101475268,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/location-replace?dev"
+    },
+    {
+      "t": 1796101475269,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/location-replace?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101475575,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-location-replace"
+    },
+    {
+      "t": 1796101479124,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/location-remote-https?dev"
+    },
+    {
+      "t": 1796101479126,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/location-remote-https?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101479430,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=https://example.com/?spike=nav-remote-https"
+    },
+    {
+      "t": 1796101482984,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/anchor-self?dev"
+    },
+    {
+      "t": 1796101482989,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/anchor-self?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101483294,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-anchor-self"
+    },
+    {
+      "t": 1796101486841,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/anchor-top?dev"
+    },
+    {
+      "t": 1796101486842,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/anchor-top?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101490701,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/anchor-blank?dev"
+    },
+    {
+      "t": 1796101490703,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/anchor-blank?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101494559,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/anchor-ping?dev"
+    },
+    {
+      "t": 1796101494561,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/anchor-ping?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101494865,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/landing"
+    },
+    {
+      "t": 1796101494866,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/landing webview=main origin=- referer=- dest=-"
+    },
+    {
+      "t": 1796101498418,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/anchor-download?dev"
+    },
+    {
+      "t": 1796101498420,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/anchor-download?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101502277,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/top-location?dev"
+    },
+    {
+      "t": 1796101502278,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/top-location?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101506137,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/window-open-self?dev"
+    },
+    {
+      "t": 1796101506138,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/window-open-self?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101506442,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-window-open-self"
+    },
+    {
+      "t": 1796101509997,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/form-get?dev"
+    },
+    {
+      "t": 1796101509998,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/form-get?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101513854,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/form-post?dev"
+    },
+    {
+      "t": 1796101513855,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/form-post?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101517715,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/meta-refresh?dev"
+    },
+    {
+      "t": 1796101517716,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/meta-refresh?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101518054,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=http://127.0.0.1:9999/p/nav-meta-refresh"
+    },
+    {
+      "t": 1796101521572,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/data-url?dev"
+    },
+    {
+      "t": 1796101521573,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/data-url?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101521877,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=data:text/html,%3C!doctype%20html%3E%3Cbody%20style%3D%22background%3Ared%3Bcolor%3A%23fff%22%3E%3Ch1%3EESCAPED%20data-url%3C%2Fh1%3E%3Cscript%3Efetch(%22http%3"
+    },
+    {
+      "t": 1796101525430,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/blob-url?dev"
+    },
+    {
+      "t": 1796101525433,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/blob-url?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101525736,
+      "kind": "nav",
+      "msg": "CANCEL webview=main url=blob:null/6b2b7ade-d7ff-4eed-9a84-318f8004a5de"
+    },
+    {
+      "t": 1796101529289,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/about-blank-write?dev"
+    },
+    {
+      "t": 1796101529291,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/about-blank-write?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101529595,
+      "kind": "nav",
+      "msg": "allow webview=main url=about:blank"
+    },
+    {
+      "t": 1796101533150,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/javascript-url?dev"
+    },
+    {
+      "t": 1796101533151,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/javascript-url?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101537008,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/app-origin?dev"
+    },
+    {
+      "t": 1796101537010,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/app-origin?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101537315,
+      "kind": "nav",
+      "msg": "allow webview=main url=http://localhost:1420/"
+    },
+    {
+      "t": 1796101540869,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/other-artifact?dev"
+    },
+    {
+      "t": 1796101540870,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/other-artifact?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101541175,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/landing"
+    },
+    {
+      "t": 1796101541177,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/landing webview=main origin=- referer=- dest=-"
+    },
+    {
+      "t": 1796101544726,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/mailto?dev"
+    },
+    {
+      "t": 1796101544726,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/mailto?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101548583,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/external-scheme?dev"
+    },
+    {
+      "t": 1796101548584,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/external-scheme?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101552443,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/file-url?dev"
+    },
+    {
+      "t": 1796101552444,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/file-url?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    },
+    {
+      "t": 1796101556302,
+      "kind": "nav",
+      "msg": "allow webview=main url=artifact://localhost/nav/history-push?dev"
+    },
+    {
+      "t": 1796101556304,
+      "kind": "scheme",
+      "msg": "GET artifact://localhost/nav/history-push?dev webview=main origin=- referer=http://localhost:1420/ dest=-"
+    }
+  ]
+}

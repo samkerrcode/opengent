@@ -20,6 +20,7 @@
         "font-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost",
         "object-src": "'none'",
+        "frame-src": "artifact: http://artifact.localhost",
         "base-uri": "'self'",
         "frame-ancestors": "'none'"
       },
