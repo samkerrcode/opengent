@@ -565,7 +565,9 @@ where
 struct McpState {
     tools: Vec<serde_json::Value>,
     calls: Vec<String>,
-    requests: usize,
+    /// `initialize` handshakes: every new client (each CLI process) sends one first. Raw
+    /// request counts would race with a client's background stream `GET` after connecting.
+    sessions: usize,
 }
 
 /// A Streamable HTTP MCP server answering with plain JSON.
@@ -584,7 +586,6 @@ async fn mcp_mock(tools: &[&str]) -> (String, Arc<Mutex<McpState>>) {
     }));
     let s = Arc::clone(&state);
     let origin = serve(move |req| {
-        s.lock().unwrap().requests += 1;
         if req.method != "POST" {
             return ("405 Method Not Allowed".into(), String::new());
         }
@@ -593,11 +594,14 @@ async fn mcp_mock(tools: &[&str]) -> (String, Arc<Mutex<McpState>>) {
             return ("202 Accepted".into(), String::new());
         };
         let result = match msg["method"].as_str().unwrap_or("") {
-            "initialize" => serde_json::json!({
+            "initialize" => {
+                s.lock().unwrap().sessions += 1;
+                serde_json::json!({
                 "protocolVersion": msg["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mock", "version": "1"},
-            }),
+                })
+            }
             "tools/list" => serde_json::json!({"tools": s.lock().unwrap().tools}),
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("").to_owned();
@@ -977,7 +981,7 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
     let other_id = app
         .server("other", &other_url, ToolPolicy::AlwaysAllow)
         .await;
-    let other_requests = other.lock().unwrap().requests;
+    let other_sessions = other.lock().unwrap().sessions;
     let model = app.model();
 
     let o = app
@@ -1003,8 +1007,8 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
         "the model couldn't call add"
     );
     assert_eq!(
-        other.lock().unwrap().requests,
-        other_requests,
+        other.lock().unwrap().sessions,
+        other_sessions,
         "unselected: not contacted"
     );
     let chat = chat_of(&o);
