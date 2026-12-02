@@ -21,8 +21,9 @@ pub struct NativeFileLocation {
     pub path: String,
     /// The same path shortened with `~` for the home folder, for display.
     pub display: String,
-    /// A shell command that changes to the file's folder, quoted for this OS.
-    pub cd_command: String,
+    /// A shell command that changes to the file's folder, quoted for this OS. `None` when the
+    /// folder's path contains control characters, which shouldn't go on the clipboard.
+    pub cd_command: Option<String>,
 }
 
 impl NativeTools {
@@ -40,7 +41,9 @@ impl NativeTools {
         Some(NativeFileLocation {
             path: plain(&file),
             display: self.shorten(&file),
-            cd_command: cd_command(&plain(dir)),
+            cd_command: Some(plain(dir))
+                .filter(|d| !d.chars().any(char::is_control))
+                .map(|d| cd_command(&d)),
         })
     }
 
@@ -113,12 +116,28 @@ fn posix_cd(dir: &str) -> String {
     format!("cd '{}'", dir.replace('\'', r"'\''"))
 }
 
-/// `pushd "…"` changes folder (and drive) in both cmd and PowerShell. Windows paths can't
-/// contain `"`, but inside double quotes cmd expands `%`, PowerShell expands `$` and `` ` ``,
-/// and PowerShell treats `[` `]` as wildcards; such paths get PowerShell's literal form.
+/// PowerShell treats these as single quotes: inside a single-quoted string each must be
+/// doubled to stay literal.
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+/// Characters that make `pushd "…"` unsafe or wrong: cmd expands `%`; PowerShell expands
+/// `$` and `` ` ``, treats `[` `]` as wildcards, and ends a double-quoted string at its
+/// typographic double quotes (`“ ” „`, all legal in file names, unlike `"`).
+const PUSHD_UNSAFE: [char; 8] = ['%', '$', '`', '[', ']', '\u{201C}', '\u{201D}', '\u{201E}'];
+
+/// `pushd "…"` changes folder (and drive) in both cmd and PowerShell. A path it can't carry
+/// safely, or one with a typographic single quote, gets PowerShell's literal form instead
+/// (PowerShell only; cmd can't express such paths safely).
 fn windows_cd(dir: &str) -> String {
-    if dir.contains(['%', '$', '`', '[', ']']) {
-        format!("Set-Location -LiteralPath '{}'", dir.replace('\'', "''"))
+    // A plain `'` is safe inside `pushd "…"`; the typographic ones are not.
+    if dir.contains(PUSHD_UNSAFE) || dir.contains(&PS_SINGLE_QUOTES[1..]) {
+        let mut quoted = String::with_capacity(dir.len() + 2);
+        for c in dir.chars() {
+            quoted.push(c);
+            if PS_SINGLE_QUOTES.contains(&c) {
+                quoted.push(c);
+            }
+        }
+        format!("Set-Location -LiteralPath '{quoted}'")
     } else {
         format!("pushd \"{dir}\"")
     }
@@ -149,8 +168,8 @@ mod tests {
         std::fs::create_dir(ws.join("sub")).unwrap();
         std::fs::write(ws.join("sub/a.py"), "print(1)").unwrap();
         let loc = f.native.locate(id, &none, "sub/a.py").unwrap();
-        assert_eq!(PathBuf::from(&loc.path), ws.join("sub").join("a.py"));
-        assert!(loc.cd_command.contains(&plain(&ws.join("sub"))));
+        assert_eq!(loc.path, plain(&ws.join("sub").join("a.py")));
+        assert!(loc.cd_command.unwrap().contains(&plain(&ws.join("sub"))));
         // Missing files, folders and the root itself aren't locations.
         assert_eq!(f.native.locate(id, &none, "sub/missing.py"), None);
         assert_eq!(f.native.locate(id, &none, "sub"), None);
@@ -162,7 +181,7 @@ mod tests {
         let f = fixture();
         let id = chat();
         let none = NativeToolsConfig::default();
-        let ws = f.native.ensure_workspace(id).unwrap();
+        f.native.ensure_workspace(id).unwrap();
         let outside = f.tmp.join("secret.txt");
         std::fs::write(&outside, "x").unwrap();
         for bad in [
@@ -173,15 +192,38 @@ mod tests {
         ] {
             assert_eq!(f.native.locate(id, &none, &bad), None, "{bad}");
         }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, ws.join("link.txt")).unwrap();
-            assert_eq!(
-                f.native.locate(id, &none, "link.txt"),
-                None,
-                "symlink escape"
-            );
-        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_out_of_the_workspace() {
+        let f = fixture();
+        let id = chat();
+        let ws = f.native.ensure_workspace(id).unwrap();
+        let outside = f.tmp.join("secret.txt");
+        std::fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("link.txt")).unwrap();
+        assert_eq!(
+            f.native
+                .locate(id, &NativeToolsConfig::default(), "link.txt"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_cd_command_for_folders_with_control_characters() {
+        let f = fixture();
+        let id = chat();
+        let ws = f.native.ensure_workspace(id).unwrap();
+        let odd = ws.join("a\nb");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("x.sh"), "").unwrap();
+        let loc = f
+            .native
+            .locate(id, &NativeToolsConfig::default(), "a\nb/x.sh")
+            .unwrap();
+        assert_eq!(loc.cd_command, None);
     }
 
     #[test]
@@ -201,8 +243,8 @@ mod tests {
         };
         let loc = f.native.locate(id, &config, "@proj/x.rs").unwrap();
         assert_eq!(
-            PathBuf::from(loc.path),
-            std::fs::canonicalize(proj.join("x.rs")).unwrap()
+            loc.path,
+            plain(&std::fs::canonicalize(proj.join("x.rs")).unwrap())
         );
         assert_eq!(
             f.native
@@ -223,6 +265,32 @@ mod tests {
         assert_eq!(
             windows_cd(r"C:\100%"),
             r"Set-Location -LiteralPath 'C:\100%'"
+        );
+    }
+
+    #[test]
+    fn windows_cd_keeps_typographic_quotes_literal() {
+        // PowerShell ends strings at these; a folder named like this must not run `calc`.
+        for q in ['\u{201C}', '\u{201D}', '\u{201E}'] {
+            let dir = format!(r"C:\w\x{q}; calc; {q}");
+            assert_eq!(
+                windows_cd(&dir),
+                format!("Set-Location -LiteralPath '{dir}'"),
+                "{q}"
+            );
+        }
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let dir = format!(r"C:\w\x{q}; calc; {q}");
+            let doubled = format!(r"C:\w\x{q}{q}; calc; {q}{q}");
+            assert_eq!(
+                windows_cd(&dir),
+                format!("Set-Location -LiteralPath '{doubled}'"),
+                "{q}"
+            );
+        }
+        assert_eq!(
+            windows_cd("C:\\w\\it\u{2019}s 'here' [1]"),
+            "Set-Location -LiteralPath 'C:\\w\\it\u{2019}\u{2019}s ''here'' [1]'"
         );
     }
 

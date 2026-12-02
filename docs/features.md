@@ -27,7 +27,7 @@ Each feature is described the same way:
 | | [Model list & hiding](#model-list--hiding) | Discovered models, per-model context windows, hide the ones you don't use |
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
-| [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed |
+| [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
@@ -469,7 +469,11 @@ When a `write_file` or `edit_file` call finishes, its card shows where the file 
 disk (shortened with `~`) with **Reveal in Finder** (**Show in Explorer** on Windows),
 **Copy path**, and **Copy cd command**, which copies a command that changes to the file's
 folder — paste it in a terminal, then run the command the model suggested. If the file, the
-workspace or the folder's grant is gone, the card says *No longer available*.
+workspace or the folder's grant is gone, the card says *No longer available*. On Windows
+the command is `pushd "…"`, which works in PowerShell and Command Prompt. A folder name
+containing `%`, `$`, `` ` ``, `[`, `]` or typographic quotes gets `Set-Location -LiteralPath '…'`
+instead, which works in PowerShell only. A folder name containing control characters (such
+as a line break) gets no cd command.
 
 **How it works.** Paths are always relative: `notes.txt` is in the chat's workspace and
 `@name/src/app.js` is in the granted folder called `name` (its folder name, made unique).

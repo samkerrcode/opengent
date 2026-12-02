@@ -101,11 +101,13 @@ pub fn load_config(
 }
 
 /// The folders a chat's runs use: its agent's for an agent chat, else the chat's own.
+/// Picks the scope, then loads through `load_config` so per-scope loading lives in one place.
 pub fn config_for_chat(conn: &rusqlite::Connection, chat_id: ChatId) -> Result<NativeToolsConfig> {
-    match chats_repo::get_summary(conn, chat_id)?.agent_id {
-        Some(agent) => Ok(agents_repo::get_agent(conn, agent)?.native_tools),
-        None => Ok(chats_repo::get_native_tools(conn, chat_id)?.unwrap_or_default()),
-    }
+    let scope = match chats_repo::get_summary(conn, chat_id)?.agent_id {
+        Some(agent) => PermissionScope::Agent(agent),
+        None => PermissionScope::Chat(chat_id),
+    };
+    load_config(conn, scope)
 }
 
 /// Stores a scope's folders (validated by the caller).

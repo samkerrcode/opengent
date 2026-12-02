@@ -122,8 +122,21 @@
     copiedTimer = setTimeout(() => (copied = null), 1500);
   }
 
-  function reveal() {
-    if (written) commands.revealNativeFile(chatId, written).catch(() => (location = null));
+  // A failed reveal may mean the file is gone, or only that the file manager couldn't open:
+  // look the file up again rather than assume.
+  let revealFailed = $state(false);
+  async function reveal() {
+    const path = written;
+    if (!path) return;
+    revealFailed = false;
+    try {
+      await commands.revealNativeFile(chatId, path);
+    } catch {
+      const now = await commands.nativeFileLocation(chatId, path).catch(() => null);
+      if (written !== path) return;
+      location = now;
+      revealFailed = now !== null;
+    }
   }
 
   function decide(decision: "allow_once" | "always_allow" | "deny") {
@@ -158,14 +171,14 @@
           <button class="btn-ghost btn-sm" onclick={() => location && copy("path", location.path)}>
             {copied === "path" ? "Copied" : "Copy path"}
           </button>
-          <button
-            class="btn-ghost btn-sm"
-            onclick={() => location && copy("cd", location.cd_command)}
-            title={location.cd_command}
-          >
-            {copied === "cd" ? "Copied" : "Copy cd command"}
-          </button>
+          {#if location.cd_command}
+            {@const cd = location.cd_command}
+            <button class="btn-ghost btn-sm" onclick={() => copy("cd", cd)} title={cd}>
+              {copied === "cd" ? "Copied" : "Copy cd command"}
+            </button>
+          {/if}
         </div>
+        {#if revealFailed}<span class="gone" role="status">Couldn't open the file manager</span>{/if}
       {:else}
         <span class="gone">No longer available</span>
       {/if}

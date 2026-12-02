@@ -13,6 +13,7 @@ path: string,
  */
 display: string, 
 /**
- * A shell command that changes to the file's folder, quoted for this OS.
+ * A shell command that changes to the file's folder, quoted for this OS. `None` when the
+ * folder's path contains control characters, which shouldn't go on the clipboard.
  */
-cd_command: string, };
+cd_command: string | null, };
