@@ -7,7 +7,10 @@ param(
   [Parameter(Mandatory)] [string] $Name,
   [ValidateSet("log", "enforce")] [string] $Guard = "log",
   [ValidateSet("dev", "release")] [string] $Mode = "dev",
-  [int] $TimeoutSec = 900
+  [int] $TimeoutSec = 900,
+  # Release binary by default. A production-mode debug build (embedded frontend, CSP header,
+  # is_dev() false) works too: target\spike-prod\debug\opengent-desktop.exe
+  [string] $Exe = ".\target\release\opengent-desktop.exe"
 )
 $Root = Resolve-Path (Join-Path $PSScriptRoot "../..")
 $Out = Join-Path $Root "spike-runs"
@@ -28,7 +31,7 @@ try {
     $p = Start-Process -PassThru -NoNewWindow -FilePath "cmd.exe" `
       -ArgumentList "/c npm run tauri:dev > `"$log`" 2>&1"
   } else {
-    $p = Start-Process -PassThru -NoNewWindow -FilePath ".\target\release\opengent-desktop.exe" `
+    $p = Start-Process -PassThru -NoNewWindow -FilePath $Exe `
       -RedirectStandardError $log -RedirectStandardOutput "$log.stdout"
   }
   if (-not $p.WaitForExit($TimeoutSec * 1000)) { $p.Kill($true); Write-Host "TIMEOUT" }

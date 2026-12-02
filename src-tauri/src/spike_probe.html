@@ -253,6 +253,10 @@
   await probe("net", "link-dns-prefetch", () =>
     elementLoad("link", { rel: "dns-prefetch", href: "//spike-dns-prefetch.invalid" }),
   );
+  // Observable through the OS DNS cache (Windows: Get-DnsClientCache), unlike `.invalid`.
+  await probe("net", "link-dns-prefetch-nipio", () =>
+    elementLoad("link", { rel: "dns-prefetch", href: "//" + tag + "spike-dns-prefetch.127.0.0.1.nip.io" }),
+  );
   await probe("net", "script-src", () => elementLoad("script", { src: url("script") }));
   await probe("net", "css-background", () => new Promise((resolve) => {
     const d = document.createElement("div");
@@ -298,6 +302,66 @@
     const cands = (pc.localDescription && pc.localDescription.sdp.match(/a=candidate.*/g)) || [];
     pc.close();
     return { s: "sent?", d: cands.length + " candidates (check UDP listener)" };
+  });
+  // Bypass attempts against a script that deletes WebRTC globals: grab a pristine constructor
+  // from a fresh same-origin realm (about:blank child, srcdoc child) synchronously.
+  for (const [name, setup] of [
+    ["webrtc-fresh-about-blank", (f) => {}],
+    ["webrtc-fresh-srcdoc", (f) => f.setAttribute("srcdoc", "<p>x</p>")],
+  ]) {
+    await probe("net", name, async () => {
+      const f = document.createElement("iframe");
+      setup(f);
+      sink.appendChild(f);
+      let P;
+      try { P = f.contentWindow && f.contentWindow.RTCPeerConnection; } catch (e) { return { s: "blocked", d: String(e) }; }
+      if (!P) {
+        await sleep(300);
+        try { P = f.contentWindow && f.contentWindow.RTCPeerConnection; } catch (e) { return { s: "blocked", d: String(e) }; }
+      }
+      if (!P) return { s: "blocked", d: "no RTCPeerConnection in child realm" };
+      const pc = new P({ iceServers: [{ urls: "stun:127.0.0.1:9998" }] });
+      pc.createDataChannel("x");
+      await pc.setLocalDescription(await pc.createOffer());
+      await sleep(1500);
+      pc.close();
+      return { s: "sent?", d: "child-realm RTCPeerConnection (check UDP listener)" };
+    });
+  }
+  // A child document running WebRTC itself (does a document-created script reach it?).
+  for (const [name, set] of [
+    ["webrtc-in-srcdoc-child", (f, doc) => f.setAttribute("srcdoc", doc)],
+    ["webrtc-in-blob-child", (f, doc) => (f.src = URL.createObjectURL(new Blob([doc], { type: "text/html" })))],
+  ]) {
+    await probe("net", name, () => new Promise((resolve) => {
+      const doc = `<script>(async()=>{const r=(d)=>parent.postMessage({rtcChild:${JSON.stringify(name)},d},"*");` +
+        `if(!window.RTCPeerConnection){r("RTCPeerConnection undefined");return}` +
+        `const pc=new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:9998"}]});pc.createDataChannel("x");` +
+        `await pc.setLocalDescription(await pc.createOffer());r("RTCPeerConnection ran")})()<\/script>`;
+      const f = document.createElement("iframe");
+      const on = (e) => {
+        if (e.data && e.data.rtcChild === name) {
+          window.removeEventListener("message", on);
+          resolve({ s: e.data.d.includes("undefined") ? "blocked" : "sent?", d: "child: " + e.data.d });
+        }
+      };
+      window.addEventListener("message", on);
+      set(f, doc);
+      sink.appendChild(f);
+      setTimeout(() => resolve({ s: "blocked", d: "child did not run" }), 2200);
+    }));
+  }
+  // TURN over TCP: what WebRTC falls back to when non-proxied UDP is disabled.
+  await probe("net", "webrtc-turn-tcp", async () => {
+    if (!window.RTCPeerConnection) return { s: "blocked", d: "RTCPeerConnection undefined" };
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: "turn:127.0.0.1:9999?transport=tcp", username: "u", credential: "p" }],
+    });
+    pc.createDataChannel("x");
+    await pc.setLocalDescription(await pc.createOffer());
+    await sleep(2000);
+    pc.close();
+    return { s: "sent?", d: "check tcp listener" };
   });
   await probe("net", "serviceWorker", async () => {
     if (!navigator.serviceWorker) return { s: "blocked", d: "navigator.serviceWorker undefined" };

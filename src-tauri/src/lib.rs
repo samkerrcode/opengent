@@ -61,6 +61,12 @@ pub fn run() {
             spike::maybe_disable_webrtc(app);
             #[cfg(target_os = "macos")]
             spike::maybe_dead_end_proxy(app);
+            #[cfg(windows)]
+            spike::install_frame_nav_guard(app);
+            #[cfg(windows)]
+            spike::log_webview2_env(app);
+            #[cfg(windows)]
+            spike::maybe_disable_webrtc_windows(app);
             tracing::info!(
                 product = agent_core::config::product().display_name,
                 data_root = %state.data_root.path().display(),

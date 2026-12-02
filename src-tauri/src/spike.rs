@@ -409,3 +409,216 @@ pub fn maybe_build_main_with_custom_store<R: Runtime>(app: &tauri::App<R>) -> ta
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Windows: subframe navigation guard
+
+/// wry 0.57 only hooks the top-level `NavigationStarting` on WebView2, so `on_navigation` never
+/// sees iframe navigations. Hook them on the raw controller:
+/// - `ICoreWebView2::FrameNavigationStarting` (direct child frames), logged as `[FrameNav]`;
+/// - `FrameCreated` → `ICoreWebView2Frame2::NavigationStarting`, recursing into nested frames
+///   via `ICoreWebView2Frame7::FrameCreated`, logged as `[Frame2Nav]`.
+///
+/// Both cancel with `SPIKE_NAV_GUARD=enforce`. `SPIKE_FRAME_HOOK=off|framenav|framecreated`
+/// limits which one is installed (default: both).
+#[cfg(windows)]
+static INVOKE_KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn install_frame_nav_guard<R: Runtime>(app: &tauri::App<R>) {
+    use tauri::Manager;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::*;
+    use windows::core::{Interface, PWSTR};
+
+    let _ = INVOKE_KEY.set(app.handle().invoke_key().to_owned());
+    let mode = env("SPIKE_FRAME_HOOK").unwrap_or_else(|| "both".into());
+    if mode == "off" {
+        log("framehook", "subframe hooks off".into());
+        return;
+    }
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+
+    fn decide(hook: &str, uri: &str) -> bool {
+        let allowed = Url::parse(uri)
+            .map(|u| navigation_allowed(&u))
+            .unwrap_or(false);
+        let enforce = guard_enforcing();
+        let decision = match (enforce, allowed) {
+            (_, true) => "allow",
+            (true, false) => "CANCEL",
+            (false, false) => "allow(log-only; would cancel)",
+        };
+        let shown: String = uri.chars().take(160).collect();
+        log("nav", format!("{decision} [{hook}] url={shown}"));
+        !allowed && enforce
+    }
+
+    unsafe fn hook_frame(frame: &ICoreWebView2Frame) -> windows::core::Result<()> {
+        let mut token = 0i64;
+        let f2: ICoreWebView2Frame2 = frame.cast()?;
+        f2.add_NavigationStarting(
+            &FrameNavigationStartingEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if decide("Frame2Nav", &uri) {
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // Would a subframe's chrome.webview.postMessage land here (wry doesn't listen)?
+        f2.add_WebMessageReceived(
+            &FrameWebMessageReceivedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut src = PWSTR::null();
+                args.Source(&mut src)?;
+                let src = take_pwstr(src);
+                let mut msg = PWSTR::null();
+                let _ = args.TryGetWebMessageAsString(&mut msg);
+                let msg = take_pwstr(msg);
+                let key = serde_json::from_str::<serde_json::Value>(&msg)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("__TAURI_INVOKE_KEY__")
+                            .and_then(|k| k.as_str())
+                            .map(str::to_owned)
+                    });
+                let key = match (key, INVOKE_KEY.get()) {
+                    (Some(k), Some(real)) if &k == real => "REAL invoke key",
+                    (Some(_), _) => "wrong invoke key",
+                    (None, _) => "no invoke key",
+                };
+                let msg: String = msg.chars().take(70).collect();
+                log(
+                    "framemsg",
+                    format!("frame WebMessageReceived ({key}) source={src} msg={msg}"),
+                );
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        if let Ok(f7) = frame.cast::<ICoreWebView2Frame7>() {
+            f7.add_FrameCreated(
+                &FrameChildFrameCreatedEventHandler::create(Box::new(|_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let child = args.Frame()?;
+                    log("framehook", "nested frame created".into());
+                    hook_frame(&child)
+                })),
+                &mut token,
+            )?;
+        } else {
+            log(
+                "framehook",
+                "ICoreWebView2Frame7 unavailable (no nested FrameCreated)".into(),
+            );
+        }
+        Ok(())
+    }
+
+    let mode2 = mode.clone();
+    let _ = w.with_webview(move |wv| unsafe {
+        let result = (|| -> windows::core::Result<()> {
+            let core = wv.controller().CoreWebView2()?;
+            let mut token = 0i64;
+            if mode2 == "both" || mode2 == "framenav" {
+                core.add_FrameNavigationStarting(
+                    &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        let uri = take_pwstr(uri);
+                        if decide("FrameNav", &uri) {
+                            args.SetCancel(true)?;
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+            if mode2 == "both" || mode2 == "framecreated" {
+                let core4: ICoreWebView2_4 = core.cast()?;
+                core4.add_FrameCreated(
+                    &FrameCreatedEventHandler::create(Box::new(|_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let frame = args.Frame()?;
+                        log("framehook", "frame created".into());
+                        hook_frame(&frame)
+                    })),
+                    &mut token,
+                )?;
+            }
+            Ok(())
+        })();
+        log(
+            "framehook",
+            format!("install mode={mode2} result={result:?}"),
+        );
+    });
+}
+
+/// Logs the WebView2 runtime version and the browser arguments in effect.
+#[cfg(windows)]
+pub fn log_webview2_env<R: Runtime>(app: &tauri::App<R>) {
+    use tauri::Manager;
+    use webview2_com::take_pwstr;
+    use windows::core::PWSTR;
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = w.with_webview(|wv| unsafe {
+        let mut v = PWSTR::null();
+        let ver = wv
+            .environment()
+            .BrowserVersionString(&mut v)
+            .map(|_| take_pwstr(v));
+        log(
+            "env",
+            format!(
+                "webview2 runtime={ver:?} WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS={:?}",
+                std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok()
+            ),
+        );
+    });
+}
+
+/// Mitigation experiment (`SPIKE_RTC=off`): WebView2 has no WebRTC switch that works (it
+/// ignores `--force-webrtc-ip-handling-policy`), but `AddScriptToExecuteOnDocumentCreated`
+/// runs in every frame, so delete the WebRTC constructors before any page script runs.
+#[cfg(windows)]
+pub fn maybe_disable_webrtc_windows<R: Runtime>(app: &tauri::App<R>) {
+    use tauri::Manager;
+    use webview2_com::*;
+    use windows::core::HSTRING;
+    if env("SPIKE_RTC").as_deref() != Some("off") {
+        return;
+    }
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    const JS: &str = r#"(() => {
+  for (const k of Object.getOwnPropertyNames(window)) {
+    if (/^(webkit)?RTC/.test(k)) { try { delete window[k]; } catch (_) {} }
+  }
+})();"#;
+    let _ = w.with_webview(|wv| unsafe {
+        let result = (|| -> windows::core::Result<()> {
+            let core = wv.controller().CoreWebView2()?;
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| {
+                    core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(JS), &handler)
+                        .map_err(Into::into)
+                }),
+                Box::new(|e, _| e),
+            )
+            .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), format!("{e:?}")))
+        })();
+        log("rtc", format!("delete RTC* in every frame: {result:?}"));
+    });
+}

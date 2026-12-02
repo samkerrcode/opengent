@@ -16,6 +16,7 @@ Findings are posted on issue #54; this branch only exists to reproduce them.
 | `scripts/spike/summarize.py` | Prints a report as tables |
 | `scripts/spike/run.sh` / `run.ps1` | One automated run (macOS / Windows) |
 | `scripts/spike/macos-reports/` | The macOS 12 reports behind the #54 comment |
+| `scripts/spike/windows-reports/` | The Windows 11 / WebView2 158 reports behind the #54 Windows comment |
 
 `main` CSP on this branch gains `frame-src artifact: http://artifact.localhost`.
 
@@ -28,8 +29,11 @@ Findings are posted on issue #54; this branch only exists to reproduce them.
 | `SPIKE_REPORT=<file>` | Where the JSON report goes |
 | `SPIKE_LISTENER_LOG=<file>` | The listener's JSON-lines log (merged into the report) |
 | `SPIKE_NAV_GUARD=log\|enforce` | Log every navigation, or also cancel ones outside the app origin / artifact scheme |
-| `SPIKE_RTC=off` | macOS: `_setPeerConnectionEnabled:NO` |
+| `SPIKE_RTC=off` (macOS) | macOS: `_setPeerConnectionEnabled:NO` |
 | `SPIKE_STORE=custom` | macOS: build `main` in code with `allowsServerPreconnect=NO` (needs `--config '{"app":{"windows":[]}}'`) |
+| `SPIKE_RTC=off` (Windows) | Document-created script (runs in every frame on WebView2) deletes all `RTC*` globals |
+| `SPIKE_FRAME_HOOK=both\|framenav\|framecreated\|off` | Windows: which subframe navigation hooks to install (default both; they log as `[FrameNav]` / `[Frame2Nav]`) |
+| `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | Windows: extra Chromium switches (merged with wry's). Keep wry's `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection` |
 
 Use a scratch data root (`OPENGENT_DATA_DIR`, the run scripts set `spike-runs/data`).
 Keep the app window frontmost during a run: occluded windows throttle timers and nav cases
@@ -50,6 +54,24 @@ pwsh scripts/spike/run.ps1 -Name win-rel-log     -Guard log     -Mode release
 pwsh scripts/spike/run.ps1 -Name win-rel-enforce -Guard enforce -Mode release
 python -I scripts/spike/summarize.py spike-runs/win-rel-enforce.json
 ```
+
+Without a release build, a production-mode debug build exercises the same origin and CSP
+(`tauri.localhost`, CSP header, `is_dev()` false):
+
+```powershell
+npm run build
+$env:TAURI_CONFIG = Get-Content -Raw src-tauri/tauri.product.conf.json
+cargo build -p opengent-desktop --features tauri/custom-protocol --target-dir target/spike-prod
+pwsh scripts/spike/run.ps1 -Name win-rel-log -Guard log -Mode release -Exe .\target\spike-prod\debug\opengent-desktop.exe
+# hardened run (dead-end proxy + WebRTC removed):
+$env:SPIKE_RTC = "off"
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback>"
+pwsh scripts/spike/run.ps1 -Name win-rel-enforce-hardened -Guard enforce -Mode release -Exe .\target\spike-prod\debug\opengent-desktop.exe
+```
+
+Use `--proxy-server=http://127.0.0.1:9997` instead to see what would have left (the listener's
+proxy port logs each `CONNECT`/`GET`). On Windows the app's stderr also has `[spike:framemsg]`
+lines: `chrome.webview.postMessage` from the frame, tagged with whether it carried the real invoke key.
 
 Things to read in each report: the `nav` table (does the guard log subframe navigations at all
 on WebView2?), listener hits under `probe` (anything with the artifact CSP on is a leak), and

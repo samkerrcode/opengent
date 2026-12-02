@@ -29,3 +29,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "std"]
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5" # SPIKE ONLY
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebViewConfiguration"] } # SPIKE ONLY
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1" # SPIKE ONLY
+windows = { version = "=0.62.2", default-features = false } # SPIKE ONLY
