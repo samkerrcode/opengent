@@ -550,7 +550,8 @@ command* is listed as *not available* and isn't offered to models at all.
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
 `@folder/...`, checked like any native tool path). It gets a small, fixed environment:
 `PATH` and `LANG` from the app (on Windows also the system variables Windows programs need,
-such as `SystemRoot` and `PATHEXT`), with `HOME` (and on Windows the user-profile and
+such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locations, plus
+`PSModulePath` set to Windows PowerShell's own module folders), with `HOME` (and on Windows the user-profile and
 AppData variables) pointing at a private `.home` folder and the temporary folder at `.tmp`,
 both in the workspace. Nothing else from the app's environment is passed on. There is no
 input: interactive prompts fail. Output and errors are returned together, in the order

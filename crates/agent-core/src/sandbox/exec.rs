@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -74,6 +76,15 @@ const PASS_THROUGH: &[&str] = &[
     "OS",
     "PROCESSOR_ARCHITECTURE",
     "NUMBER_OF_PROCESSORS",
+    // Where programs and shared data are installed; many tools look these up.
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "ProgramData",
+    "ALLUSERSPROFILE",
 ];
 
 /// Lines PowerShell runs before the command: no progress records on the error stream, and
@@ -125,6 +136,17 @@ pub fn shell_launch(
             .get(std::ffi::OsStr::new("SystemRoot"))
             .cloned()
             .unwrap_or_else(|| r"C:\Windows".into());
+        // Without `PSModulePath`, Windows PowerShell 5.1 spends ~22 s working out a default
+        // on every launch (measured on CI). It is set rather than inherited: an app started
+        // from PowerShell 7 inherits one that breaks 5.1's module loading.
+        let program_files = env
+            .get(std::ffi::OsStr::new("ProgramFiles"))
+            .cloned()
+            .unwrap_or_else(|| r"C:\Program Files".into());
+        env.insert(
+            "PSModulePath".into(),
+            ps_module_path(Path::new(&program_files), Path::new(&system_root)),
+        );
         let (cwd, home, tmp) = (plain(&dirs.cwd), plain(&dirs.home), plain(&dirs.tmp));
         for name in ["HOME", "USERPROFILE"] {
             env.insert(name.into(), home.clone().into_os_string());
@@ -151,6 +173,17 @@ pub fn shell_launch(
             env,
         }
     }
+}
+
+/// Windows PowerShell's system module folders, as its own default lists them.
+#[cfg(windows)]
+fn ps_module_path(program_files: &Path, system_root: &Path) -> OsString {
+    let mut v = program_files
+        .join(r"WindowsPowerShell\Modules")
+        .into_os_string();
+    v.push(";");
+    v.push(system_root.join(r"system32\WindowsPowerShell\v1.0\Modules"));
+    v
 }
 
 /// A canonical Windows path without its verbatim prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\s\x`
@@ -480,6 +513,27 @@ mod tests {
         )
         .await;
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
+    }
+
+    /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s per
+    /// launch, eating most of the default 30 s timeout.
+    #[tokio::test]
+    async fn the_shell_starts_quickly() {
+        let (d, base) = dirs();
+        let launch = shell_launch(pick("true", "$null = 1"), &d, |n| std::env::var_os(n));
+        if cfg!(windows) {
+            let module_path = launch.env.get(std::ffi::OsStr::new("PSModulePath"));
+            assert!(
+                module_path.is_some_and(|p| p.to_string_lossy().contains("WindowsPowerShell")),
+                "{module_path:?}"
+            );
+        }
+        let out = run(launch, finishes(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(out.elapsed < Duration::from_secs(15), "{}", report(&out));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
