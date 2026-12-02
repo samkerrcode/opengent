@@ -515,8 +515,9 @@ mod tests {
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
     }
 
-    /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s per
-    /// launch, eating most of the default 30 s timeout.
+    /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on
+    /// every launch, eating most of the default 30 s timeout. The first launch on a fresh CI
+    /// runner can stall for a minute regardless, so only a second, warm launch is timed.
     #[tokio::test]
     async fn the_shell_starts_quickly() {
         let (d, base) = dirs();
@@ -528,9 +529,10 @@ mod tests {
                 "{module_path:?}"
             );
         }
-        let out = run(launch, finishes(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let cancel = CancellationToken::new();
+        let warm_up = run(launch.clone(), finishes(), &cancel).await.unwrap();
+        assert_eq!(warm_up.exit, Exit::Code(0), "{}", report(&warm_up));
+        let out = run(launch, finishes(), &cancel).await.unwrap();
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         assert!(out.elapsed < Duration::from_secs(15), "{}", report(&out));
         let _ = std::fs::remove_dir_all(base);
