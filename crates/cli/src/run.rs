@@ -26,7 +26,7 @@ use agent_core::mcp::{
 };
 use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
 use agent_core::providers::registry::{ProviderConfig, ProviderStore};
-use agent_core::settings::SettingsStore;
+use agent_core::settings::{SettingsStore, RUN_COMMAND};
 use agent_core::storage::agents as agents_repo;
 use agent_core::storage::chats as chats_repo;
 use agent_core::storage::{AttachmentStore, ChatSummary, Db, MessageStatus, ProcessLock};
@@ -946,13 +946,19 @@ impl Writer {
                  reviewed in the app — review it under Connections to let it run without a prompt"
             ));
         }
-        let decision = if self.interactive {
+        // A shell command is shown whole: a hidden tail could be anything.
+        let whole = tool == RUN_COMMAND;
+        let prompt = term::approval_prompt(server.as_deref(), &tool, &arguments, whole);
+        let decision = if let (true, Err(len)) = (self.interactive, &prompt) {
+            note(&format!(
+                "denied {label}: its arguments are {len} characters, too long to review in \
+                 full here (at most {})",
+                term::MAX_ARGS_WHOLE
+            ));
+            ApprovalDecision::Deny
+        } else if let (true, Ok(prompt)) = (self.interactive, &prompt) {
             let mut err = std::io::stderr().lock();
-            let _ = write!(
-                err,
-                "{}",
-                term::approval_prompt(server.as_deref(), &tool, &arguments)
-            );
+            let _ = write!(err, "{prompt}");
             let _ = err.flush();
             drop(err);
             let mut answer = String::new();

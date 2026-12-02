@@ -160,15 +160,20 @@ pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
     let mut notes = String::new();
     if o.incomplete {
         notes.push_str(
-            "\n[A process that detached itself from the command still held its output open; \
-             anything it printed afterwards is missing.]",
+            "\n[A process that detached itself from the command was not stopped and still \
+             held its output open; anything it printed afterwards is missing.]",
         );
     }
     match o.exit {
         Exit::TimedOut => Err(format!(
-            "Timed out after {}; the command and every process it started were stopped. \
-             Output so far:\n{output}{notes}",
-            seconds(timeout)
+            "Timed out after {}; {}. Output so far:\n{output}{notes}",
+            seconds(timeout),
+            if o.incomplete {
+                "the command and the processes it started were stopped, except one that \
+                 detached itself (see the note below)"
+            } else {
+                "the command and every process it started were stopped"
+            }
         )),
         Exit::Code(code) => Ok(format!(
             "Exit code: {code} ({})\n{output}{notes}",
@@ -269,7 +274,16 @@ mod tests {
         assert!(format(&ran(Exit::Signal(9), "x"), t)
             .unwrap()
             .starts_with("Killed by signal 9"));
+        let mut detached = ran(Exit::TimedOut, "partial");
+        detached.outcome.incomplete = true;
+        let e = format(&detached, t).unwrap_err();
+        assert!(!e.contains("every process"), "{e}");
+        assert!(
+            e.contains("except one that detached") && e.contains("was not stopped"),
+            "{e}"
+        );
         let e = format(&ran(Exit::TimedOut, "partial"), t).unwrap_err();
+        assert!(e.contains("every process"), "{e}");
         assert!(
             e.starts_with("Timed out after 30 s") && e.ends_with("partial"),
             "{e}"

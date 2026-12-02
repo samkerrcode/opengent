@@ -109,7 +109,7 @@
 
 <SettingsGroup
   title="Tool permissions"
-  description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here. Tools never reach outside the workspace and the folders you grant."
+  description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here. File tools never reach outside the workspace and the folders you grant; Run command does when it runs without a sandbox."
 >
   <SettingRow
     label="Default permission"

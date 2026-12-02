@@ -24,75 +24,55 @@ const EXTRA: &[&str] = &[
     "COMPUTERNAME",
 ];
 
-fn time(label: &str, base: &Path, inherit_all: bool, extra: bool, appdata: bool) -> String {
-    let dir = base.join(label);
+/// One launch with the shipped allow-list plus `add`; the elapsed seconds.
+fn once(base: &Path, add: &[&str]) -> f64 {
+    let dir = base.join(format!("{}", add.len()));
     let (home, tmp) = (dir.join("home"), dir.join("tmp"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&tmp).unwrap();
-    if appdata {
-        std::fs::create_dir_all(home.join(r"AppData\Local")).unwrap();
-        std::fs::create_dir_all(home.join(r"AppData\Roaming")).unwrap();
-    }
     let launch = shell_launch(
         "Write-Output ok",
         &ShellDirs {
             cwd: dir.clone(),
-            home: home.clone(),
+            home,
             tmp,
         },
         |n| std::env::var_os(n),
     );
-    let mut runs = Vec::new();
-    for _ in 0..4 {
-        let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
-            .current_dir(&launch.cwd)
-            .stdin(Stdio::null());
-        if !inherit_all {
-            cmd.env_clear().envs(&launch.env);
-            if extra {
-                for name in EXTRA {
-                    if let Some(v) = std::env::var_os(name) {
-                        cmd.env(OsString::from(name), v);
-                    }
-                }
-            }
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.args)
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::null())
+        .env_clear()
+        .envs(&launch.env);
+    for name in add {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(OsString::from(name), v);
         }
-        let started = Instant::now();
-        let out = cmd.output().unwrap();
-        runs.push(format!(
-            "{:.2}s{}",
-            started.elapsed().as_secs_f64(),
-            if out.status.success() {
-                ""
-            } else {
-                " (failed)"
-            }
-        ));
     }
-    let cache = std::fs::read_dir(home.join(r"AppData\Local\Microsoft\Windows\PowerShell"))
-        .map(|d| d.count())
-        .unwrap_or(0);
-    format!(
-        "{label:<28} {} | cache entries afterwards: {cache}",
-        runs.join("  ")
-    )
+    let started = Instant::now();
+    cmd.output().unwrap();
+    started.elapsed().as_secs_f64()
 }
 
 #[test]
 fn measure_powershell_startup() {
     let base = std::env::temp_dir().join(format!("og-ps-{}", std::process::id()));
-    let mut lines = vec![
-        time("allowlist (as shipped)", &base, false, false, false),
-        time("allowlist + AppData dirs", &base, false, false, true),
-        time("allowlist + system vars", &base, false, true, false),
-        time("allowlist + both", &base, false, true, true),
-        time("full app environment", &base, true, false, false),
-    ];
-    lines.insert(
-        0,
-        String::from("PowerShell launch times (4 sequential runs each):"),
-    );
+    let mut lines = vec![String::from("PowerShell launch, allow-list plus:")];
+    lines.push(format!("{:<26} {:.2}s", "(nothing)", once(&base, &[])));
+    lines.push(format!("{:<26} {:.2}s", "(all)", once(&base, EXTRA)));
+    for name in EXTRA {
+        lines.push(format!("only {name:<21} {:.2}s", once(&base, &[name])));
+    }
+    for name in EXTRA {
+        let rest: Vec<&str> = EXTRA.iter().copied().filter(|n| n != name).collect();
+        lines.push(format!("all but {name:<18} {:.2}s", once(&base, &rest)));
+    }
+    let present: Vec<String> = EXTRA
+        .iter()
+        .map(|n| format!("{n}={}", std::env::var_os(n).is_some()))
+        .collect();
+    lines.push(format!("set in CI: {}", present.join(" ")));
     let _ = std::fs::remove_dir_all(&base);
     panic!("\n{}\n", lines.join("\n"));
 }

@@ -8,6 +8,9 @@ use std::io::{IsTerminal, Write};
 
 /// Longest argument preview shown in an approval prompt.
 const MAX_ARGS_PREVIEW: usize = 2_000;
+/// Longest arguments shown whole: a call that must be seen in full (`run_command`) and is
+/// longer than this can't be approved on a terminal.
+pub const MAX_ARGS_WHOLE: usize = 20_000;
 
 /// Removes control characters (C0, DEL, C1 — which covers ESC and CSI, so no escape
 /// sequence survives), bidirectional controls that reorder how text displays, and the
@@ -55,22 +58,32 @@ pub fn tool_label(server: Option<&str>, tool: &str) -> String {
 
 /// The approval question for a tool call. Every untrusted part is sanitized; arguments are
 /// shown as compact JSON (strings stay escaped) and truncated, saying how much is hidden so
-/// nobody approves a call believing they saw all of it.
-pub fn approval_prompt(server: Option<&str>, tool: &str, arguments: &serde_json::Value) -> String {
+/// nobody approves a call believing they saw all of it. With `whole` (a shell command, where
+/// a hidden tail could be anything) nothing is truncated: arguments longer than
+/// `MAX_ARGS_WHOLE` characters give `Err(length)`, and the caller denies the call.
+pub fn approval_prompt(
+    server: Option<&str>,
+    tool: &str,
+    arguments: &serde_json::Value,
+    whole: bool,
+) -> Result<String, usize> {
     let args = serde_json::to_string(arguments).unwrap_or_default();
     let mut preview = sanitize(&args, false);
     let total = preview.chars().count();
-    if total > MAX_ARGS_PREVIEW {
+    if whole && total > MAX_ARGS_WHOLE {
+        return Err(total);
+    }
+    if !whole && total > MAX_ARGS_PREVIEW {
         preview = format!(
             "{}… ({} more characters not shown)",
             preview.chars().take(MAX_ARGS_PREVIEW).collect::<String>(),
             total - MAX_ARGS_PREVIEW
         );
     }
-    format!(
+    Ok(format!(
         "\nAllow tool {}?\n  arguments: {preview}\n  [y] allow once   [N] deny: ",
         tool_label(server, tool)
-    )
+    ))
 }
 
 /// Whether both stdin and stderr are terminals, i.e. someone can answer a prompt.
@@ -129,7 +142,13 @@ mod tests {
     #[test]
     fn approval_prompt_neutralizes_names_and_arguments() {
         let args = serde_json::json!({ "path": "/tmp/x\u{1b}[8m hidden \u{1b}[0m", "n": 1 });
-        let prompt = approval_prompt(Some("fs\u{1b}]0;title\u{7}"), "rm\r\u{1b}[2Kread", &args);
+        let prompt = approval_prompt(
+            Some("fs\u{1b}]0;title\u{7}"),
+            "rm\r\u{1b}[2Kread",
+            &args,
+            false,
+        )
+        .unwrap();
         assert!(!prompt.contains('\u{1b}') && !prompt.contains('\r') && !prompt.contains('\u{7}'));
         assert!(
             prompt.contains("Allow tool fs]0;title/rm[2Kread?"),
@@ -138,12 +157,28 @@ mod tests {
         // JSON keeps the escape visible as text rather than executing it.
         assert!(prompt.contains("\\u001b[8m hidden"), "{prompt}");
         let long = serde_json::json!({ "x": "a".repeat(5_000) });
-        let prompt = approval_prompt(None, "t", &long);
+        let prompt = approval_prompt(None, "t", &long, false).unwrap();
         assert!(prompt.chars().count() < MAX_ARGS_PREVIEW + 150);
         // `{"x":"` + 5000 + `"}` = 5008 characters.
         assert!(
             prompt.contains("(3008 more characters not shown)"),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn whole_prompts_never_hide_part_of_the_call() {
+        // A command whose dangerous part sits past the usual preview is shown in full.
+        let cmd = format!("echo {}; rm -rf ~/important", "a".repeat(3_000));
+        let args = serde_json::json!({ "command": cmd });
+        let prompt = approval_prompt(None, "run_command", &args, true).unwrap();
+        assert!(prompt.contains("rm -rf ~/important"), "shown whole");
+        assert!(!prompt.contains("not shown"));
+        // Too long to show in full (`{"command":""}` adds 14): no prompt, so no blind approval.
+        let huge = serde_json::json!({ "command": "a".repeat(MAX_ARGS_WHOLE) });
+        assert_eq!(
+            approval_prompt(None, "run_command", &huge, true),
+            Err(MAX_ARGS_WHOLE + 14)
         );
     }
 
