@@ -101,6 +101,10 @@ under *Unreleased*.
 - **Chat**: A reply stopped because nobody was listening any more (for example the window
   went away mid-reply) is now saved as stopped rather than interrupted.
 
+- **Platform**: `LICENSE-APACHE` now contains the unmodified Apache License 2.0 text; two
+  reworded sentences (in the patent and warranty sections) are restored. `LICENSE-MIT`
+  credits Sam Kerr and the OpenGent contributors.
+
 ## 0.2.2 — 2026-11-21
 
 ### Fixed
