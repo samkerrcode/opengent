@@ -366,6 +366,13 @@ const CHART_FILE_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+/// Works the same in bash and PowerShell.
+const RUN_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo ran; echo hi > made.txt\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 const DONE_TEXT: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#,
     "\n\n",
@@ -558,6 +565,67 @@ async fn native_tools_are_offered_only_where_allowed() {
     run(model, chat.id).await;
     assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
     assert!(!h.services.native.workspace_path(chat.id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    // No sandbox backend and no opt-in: hidden, and not reported as disabled either.
+    assert!(!h.services.native.sandbox().enforced());
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "hi"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let first = &requests.await.unwrap()[0];
+    assert!(!offered_tools(first).iter().any(|t| t == "run_command"));
+    assert!(!first.contains("run_command"), "not mentioned anywhere");
+
+    // Opted in (and allowed without asking, so the scripted run doesn't wait).
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![RUN_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "run"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let requests = requests.await.unwrap();
+    assert!(offered_tools(&requests[0])
+        .iter()
+        .any(|t| t == "run_command"));
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(system.contains("not sandboxed"), "{system}");
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content.to_string();
+    assert!(
+        text.contains("Exit code: 0") && text.contains("ran"),
+        "{text}"
+    );
+    let ws = h.services.native.workspace_path(chat.id);
+    assert!(ws.join("made.txt").is_file(), "ran in the workspace");
+    assert!(ws.join(".home").is_dir() && ws.join(".tmp").is_dir());
 }
 
 #[tokio::test(flavor = "multi_thread")]

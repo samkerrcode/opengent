@@ -1,4 +1,4 @@
-//! The five file tools. Each takes the run's `Roots` and the model's arguments and returns
+//! The five file tools (`run_command` is in `command`). Each takes the run's `Roots` and the model's arguments and returns
 //! text for the model; every path goes through `paths::Roots::resolve`.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,6 +25,7 @@ pub(crate) const MAX_LIST_ENTRIES: usize = 500;
 const DEFAULT_LIST_DEPTH: u64 = 2;
 const MAX_LIST_DEPTH: u64 = 6;
 
+#[derive(Clone, Copy)]
 pub(crate) struct ToolDef {
     pub name: &'static str,
     pub title: &'static str,
@@ -127,10 +128,6 @@ pub(crate) const TOOLS: [ToolDef; 5] = [
         },
     },
 ];
-
-pub(crate) fn def(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name)
-}
 
 /// Runs `tool`. `result_cap` bounds the characters returned. `Err` texts are tool errors.
 pub(crate) fn run(
@@ -947,11 +944,14 @@ mod tests {
 
     #[test]
     fn definitions_are_well_formed() {
-        for t in &TOOLS {
+        for t in &super::super::TOOLS {
             let p = (t.parameters)();
             assert_eq!(p["type"], "object", "{}", t.name);
             assert!(super::super::RESERVED_TOOL_NAMES.contains(&t.name));
         }
-        assert!(def("read_file").is_some() && def("run_command").is_none());
+        use super::super::def;
+        assert!(def("read_file").is_some() && def("run_command").is_some());
+        assert!(def("create_chart").is_none());
+        assert_eq!(super::super::TOOLS.len(), TOOLS.len() + 1);
     }
 }

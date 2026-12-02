@@ -53,6 +53,10 @@ pub struct NativeToolsSettings {
     /// chat or agent can turn that tool on. Names this build doesn't know are kept, unused.
     #[ts(type = "Record<string, ToolPolicy>")]
     pub tool_policies: BTreeMap<String, ToolPolicy>,
+    /// `run_command` may run commands without a sandbox while no sandbox backend is
+    /// available. Off by default; only the app turns it on, after a native confirmation
+    /// dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
+    pub allow_unsandboxed_commands: bool,
 }
 
 impl Default for NativeToolsSettings {
@@ -61,17 +65,23 @@ impl Default for NativeToolsSettings {
             enabled: false,
             default_policy: ToolPolicy::AlwaysAllow,
             tool_policies: BTreeMap::new(),
+            allow_unsandboxed_commands: false,
         }
     }
 }
 
+/// The built-in tool that runs shell commands. Without its own entry in `tool_policies` it
+/// asks before every call, whatever the group default.
+pub const RUN_COMMAND: &str = "run_command";
+
 impl NativeToolsSettings {
     /// The global policy of one built-in tool, before any chat or agent applies its own.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
-        self.tool_policies
-            .get(tool)
-            .copied()
-            .unwrap_or(self.default_policy)
+        match self.tool_policies.get(tool) {
+            Some(p) => *p,
+            None if tool == RUN_COMMAND => ToolPolicy::Ask,
+            None => self.default_policy,
+        }
     }
 }
 
@@ -258,15 +268,42 @@ impl SettingsStore {
 
     /// Applies a partial update — `{ section: { field: value } }`, each value replacing the
     /// stored one — validates and persists it, and returns the new settings. Unknown keys
-    /// and invalid values are rejected; on any error nothing changes.
+    /// and invalid values are rejected; on any error nothing changes. Settings that need a
+    /// confirmation outside the webview (`allow_unsandboxed_commands`) can't be changed here.
     pub fn update(&self, patch: &Value) -> Result<Settings> {
+        self.apply(|current| {
+            let next: Settings = apply_patch(current, patch)?;
+            if next.native_tools.allow_unsandboxed_commands
+                != current.native_tools.allow_unsandboxed_commands
+            {
+                return Err(Error::InvalidInput(
+                    "running commands without a sandbox is changed with its own confirmation"
+                        .into(),
+                ));
+            }
+            Ok(next)
+        })
+    }
+
+    /// Turns unsandboxed commands on or off. The host calls this only after the user
+    /// confirmed turning it on in a native dialog.
+    pub fn set_unsandboxed_commands(&self, allow: bool) -> Result<Settings> {
+        self.apply(|current| {
+            let mut next = current.clone();
+            next.native_tools.allow_unsandboxed_commands = allow;
+            Ok(next)
+        })
+    }
+
+    fn apply(&self, edit: impl FnOnce(&Settings) -> Result<Settings>) -> Result<Settings> {
         if self.read_only {
             return Err(Error::InvalidInput(
                 "settings can only be changed in the app".into(),
             ));
         }
         let mut state = self.state.lock().unwrap();
-        let next: Settings = apply_patch(&state.settings, patch)?;
+        let next = edit(&state.settings)?;
+        next.validate()?;
         if next == state.settings {
             return Ok(next);
         }
@@ -481,8 +518,12 @@ mod tests {
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
         expected["appearance"] = json!({ "theme": "system" });
-        expected["native_tools"] =
-            json!({ "enabled": false, "default_policy": "always_allow", "tool_policies": {} });
+        expected["native_tools"] = json!({
+            "enabled": false,
+            "default_policy": "always_allow",
+            "tool_policies": {},
+            "allow_unsandboxed_commands": false
+        });
         expected["artifacts"] =
             json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
         assert_eq!(on_disk, expected);
@@ -512,6 +553,61 @@ mod tests {
             .update(&json!({ "general": { "share_environment": "no" } }))
             .is_err());
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn unsandboxed_commands_need_their_own_setter() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        let on = json!({ "native_tools": { "allow_unsandboxed_commands": true } });
+        assert!(matches!(store.update(&on), Err(Error::InvalidInput(_))));
+        assert!(!store.get().native_tools.allow_unsandboxed_commands);
+        // Sending the current value back (a whole section) is fine.
+        let section = serde_json::to_value(&store.get().native_tools).unwrap();
+        store.update(&json!({ "native_tools": section })).unwrap();
+        assert!(
+            store
+                .set_unsandboxed_commands(true)
+                .unwrap()
+                .native_tools
+                .allow_unsandboxed_commands
+        );
+        assert!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allow_unsandboxed_commands,
+            "persisted"
+        );
+        let off = json!({ "native_tools": { "allow_unsandboxed_commands": false } });
+        assert!(
+            store.update(&off).is_err(),
+            "turning it off goes through the setter too"
+        );
+        assert!(
+            !store
+                .set_unsandboxed_commands(false)
+                .unwrap()
+                .native_tools
+                .allow_unsandboxed_commands
+        );
+        let ro = SettingsStore::load_read_only(&root).unwrap();
+        assert!(
+            ro.set_unsandboxed_commands(true).is_err(),
+            "the CLI can't flip it"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn run_command_asks_unless_set_explicitly() {
+        let mut s = NativeToolsSettings::default();
+        assert_eq!(s.policy("read_file"), ToolPolicy::AlwaysAllow);
+        assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::Ask);
+        s.tool_policies
+            .insert(RUN_COMMAND.into(), ToolPolicy::AlwaysAllow);
+        assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::AlwaysAllow);
     }
 
     #[cfg(unix)]

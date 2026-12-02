@@ -212,7 +212,7 @@ numbered phases:
 |---|---|
 | **Encrypted chats** | A lock toggle in the composer prompts for a password. Every message in that chat is encrypted at rest with a strong, ideally quantum-resistant algorithm, and you have to unlock the chat again after navigating away or relaunching. |
 | **Security policies** | A policies menu with configurable data masking. Sensitive values are detected and replaced with placeholder tokens before a prompt leaves the app, the model is told to keep the tokens, and the original values are restored in the response. Each classification (phone numbers, SSN/TIN, email addresses) can be toggled separately. |
-| **Sandboxed runtime & web search** | Building on the native file tools and per-chat workspace: a basic POSIX command set (curl, grep, glob, cat, …) running in an isolated per-chat filesystem (a headless container or an embedded runtime, whichever balances security and performance best), with a domain-allowlist network proxy; and web search over free, configurable sources and APIs. Sandboxed commands: [#50](https://github.com/samkerrcode/opengent/issues/50)–[#52](https://github.com/samkerrcode/opengent/issues/52). |
+| **Sandboxed runtime & web search** | Building on the native file tools and per-chat workspace: a basic POSIX command set (curl, grep, glob, cat, …) running in an isolated per-chat filesystem (a headless container or an embedded runtime, whichever balances security and performance best), with a domain-allowlist network proxy; and web search over free, configurable sources and APIs. The command runner itself (`run_command`, unsandboxed behind an opt-in) has shipped; the sandbox backends and network proxy remain: [#50](https://github.com/samkerrcode/opengent/issues/50)–[#52](https://github.com/samkerrcode/opengent/issues/52). |
 | **Image generation** | Text-to-image, with automatic detection of provider models that support it. |
 
 Also being designed in open issues, not yet approved: shipping the command line in the
@@ -240,9 +240,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved.
   doesn't run them.
 - **Command line.** Not in the release downloads yet (build it from source), and it can't
   attach files or change providers, connections or permissions.
-- **Native tools** work on UTF-8 text files only. They don't run commands or reach the
-  network yet (see [Sandboxed runtime](#proposed-features)), and a workspace has no total
-  size limit. Per-tool limits are in the
+- **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
+  `run_command` has no sandbox yet: commands run only after you opt in, with your account's
+  full permissions (see [Sandboxed runtime](#proposed-features)). Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.
@@ -269,6 +269,10 @@ regularly. In short:
   Folders come only from the native folder picker, start read-only, and need a native
   confirmation dialog to become read-write; their paths aren't shown to the model. File
   contents a tool reads are sent to your model provider, like the rest of the chat.
+- Shell commands (`run_command`) have no sandbox yet. They are off until you turn on *Run
+  commands without a sandbox* and confirm in a native dialog; then they run with your
+  account's privileges, ask for approval by default, get a scrubbed environment, and are
+  stopped with every process they started when they finish or time out.
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk
   encryption). Per-chat encryption is on the [roadmap](#proposed-features).
 

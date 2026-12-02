@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
-import { activeBuiltins, displayPath, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy, writtenPath } from "./native";
+import {
+  activeBuiltins,
+  commandsUnavailable,
+  displayPath,
+  globalPolicy,
+  isBuiltinCall,
+  nativeSource,
+  nativeView,
+  NATIVE_SERVER_ID,
+  unsandboxedCall,
+  withToolPolicy,
+  writtenPath,
+} from "./native";
 import { snapshotAccess } from "$features/mcp/permissions";
 
 const status: NativeToolsStatus = {
@@ -9,6 +21,8 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
+  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet" },
+  commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
     { name: "write_file", exposed: "write_file", title: "Write file", description: null, policy: "always_allow", access: "modify", changed: false },
@@ -68,6 +82,30 @@ describe("native tools", () => {
     expect(withToolPolicy(base, "write_file", "block")).toEqual({ read_file: "ask", write_file: "block" });
     expect(withToolPolicy(base, "read_file", null)).toEqual({});
     expect(base).toEqual({ read_file: "ask" });
+  });
+});
+
+describe("run_command", () => {
+  it("asks unless set, whatever the default", () => {
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "run_command")).toBe("ask");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { run_command: "always_allow" } }, "run_command")).toBe("always_allow");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "read_file")).toBe("always_allow");
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "block" } }, "read_file")).toBe("block");
+  });
+
+  it("is unavailable until commands are allowed", () => {
+    expect(commandsUnavailable("run_command", status)).toBe(true);
+    expect(commandsUnavailable("read_file", status)).toBe(false);
+    expect(commandsUnavailable("run_command", { commands_allowed: true })).toBe(false);
+  });
+
+  it("badges command calls only while no sandbox enforces them", () => {
+    const call = { name: "run_command", tool: "run_command", server: "Native tools" };
+    expect(unsandboxedCall(call, status)).toBe(true);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null } })).toBe(false);
+    expect(unsandboxedCall({ ...call, tool: "read_file", name: "read_file" }, status)).toBe(false);
+    expect(unsandboxedCall({ name: "sh__run_command", tool: "run_command", server: "sh" }, status)).toBe(false);
+    expect(unsandboxedCall(call, null)).toBe(false);
   });
 });
 

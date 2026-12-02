@@ -10,6 +10,7 @@
 //! `NATIVE_SERVER_ID`; the global policies (a default plus per-tool entries, where Disable
 //! is a ceiling) come from Settings → Native tools.
 
+pub(crate) mod command;
 pub(crate) mod files;
 mod folders;
 mod host;
@@ -28,6 +29,7 @@ use ts_rs::TS;
 use crate::config::DataRoot;
 use crate::domain::ChatId;
 use crate::mcp::{PermissionScope, ToolInfo};
+use crate::sandbox::{Sandbox, SandboxStatus};
 use crate::settings::NativeToolsSettings;
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
@@ -55,6 +57,21 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "run_command",
     "create_chart",
 ];
+
+/// Every native tool, in the order Settings and the Tools menu list them: the file tools,
+/// then `run_command` (offered only while commands are allowed, see `commands_allowed`).
+pub(crate) const TOOLS: [files::ToolDef; 6] = [
+    files::TOOLS[0],
+    files::TOOLS[1],
+    files::TOOLS[2],
+    files::TOOLS[3],
+    files::TOOLS[4],
+    command::TOOL,
+];
+
+pub(crate) fn def(name: &str) -> Option<&'static files::ToolDef> {
+    TOOLS.iter().find(|t| t.name == name)
+}
 
 /// Server ids that belong to built-in tools rather than MCP connections.
 pub fn is_reserved_server(id: &str) -> bool {
@@ -139,6 +156,11 @@ pub struct NativeToolsStatus {
     /// How many folders one chat or agent may be granted.
     #[ts(type = "number")]
     pub max_folders: usize,
+    /// Whether `run_command` would run confined on this host, and why not.
+    pub sandbox: SandboxStatus,
+    /// `run_command` can be offered: a sandbox enforces it, or the user allowed running
+    /// commands without one. Native tools must be on as well.
+    pub commands_allowed: bool,
 }
 
 /// Process-wide native tool service: where workspaces live and what folders may never be
@@ -152,17 +174,39 @@ pub struct NativeTools {
     /// Serializes workspace lifecycle operations with filesystem work in that workspace.
     /// Tool calls hold a read lock; deletion and orphan pruning hold the write lock.
     workspace_locks: Mutex<HashMap<ChatId, Arc<RwLock<()>>>>,
+    /// Where `run_command` processes run.
+    sandbox: Sandbox,
 }
 
 impl NativeTools {
     pub fn new(root: &DataRoot) -> Self {
+        Self::with_sandbox(root, Sandbox::platform())
+    }
+
+    /// With a specific sandbox (tests, or a host that picks the backend itself).
+    pub fn with_sandbox(root: &DataRoot, sandbox: Sandbox) -> Self {
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         Self {
             workspaces: canonical(&root.workspaces_dir()),
             data_root: canonical(root.path()),
             home: dirs::home_dir().map(|h| canonical(&h)),
             workspace_locks: Mutex::new(HashMap::new()),
+            sandbox,
         }
+    }
+
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
+    }
+
+    /// `run_command` may be offered (when native tools are on): a sandbox enforces it on
+    /// this host, or the user opted in to running commands without one.
+    pub fn commands_allowed(&self, settings: &NativeToolsSettings) -> bool {
+        self.sandbox.enforced() || settings.allow_unsandboxed_commands
+    }
+
+    pub(crate) fn data_root(&self) -> &Path {
+        &self.data_root
     }
 
     pub fn workspaces_dir(&self) -> &Path {
@@ -179,7 +223,7 @@ impl NativeTools {
             enabled: settings.enabled,
             server_id: NATIVE_SERVER_ID.into(),
             name: NATIVE_DISPLAY_NAME.into(),
-            tools: files::TOOLS
+            tools: TOOLS
                 .iter()
                 .map(|t| ToolInfo {
                     name: t.name.into(),
@@ -193,6 +237,8 @@ impl NativeTools {
                 .collect(),
             workspaces_dir: self.workspaces.display().to_string(),
             max_folders: MAX_FOLDERS,
+            sandbox: self.sandbox.status(),
+            commands_allowed: self.commands_allowed(settings),
         }
     }
 

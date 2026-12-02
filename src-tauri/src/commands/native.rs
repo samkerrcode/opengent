@@ -7,6 +7,7 @@ use agent_core::native::{
     config_for_chat, load_config as load, store_config as store, NativeFileLocation, NativeFolder,
     NativeToolsConfig, NativeToolsStatus, MAX_FOLDERS,
 };
+use agent_core::settings::Settings;
 use agent_core::storage::chats as chats_repo;
 use agent_core::Error;
 use tauri::{AppHandle, Emitter, State};
@@ -21,6 +22,50 @@ pub fn get_native_tools_status(state: State<'_, AppState>) -> NativeToolsStatus 
         .services
         .native
         .status(&state.services.settings.get().native_tools)
+}
+
+/// Turns running commands without a sandbox on or off (Settings → Native tools). Turning it
+/// on must be confirmed in a native dialog, so a compromised webview can't give the model a
+/// shell with the user's privileges; declining returns the settings unchanged. It's only
+/// offered while no sandbox can confine commands. Turning it off needs no confirmation and
+/// applies to running chats at their next call.
+#[tauri::command]
+pub async fn set_unsandboxed_commands(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    allow: bool,
+) -> Result<Settings, Error> {
+    let settings = state.services.settings.clone();
+    if allow && !settings.get().native_tools.allow_unsandboxed_commands {
+        let sandbox = state.services.native.sandbox().status();
+        if sandbox.enforced {
+            return Err(Error::InvalidInput(
+                "commands already run in a sandbox on this computer".into(),
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(
+                "Native tools will be able to run shell commands with your account's full \
+                 permissions. No sandbox is available on this computer, so the workspace and \
+                 folder limits and any network rules do not apply to these commands: a command \
+                 can read, change or delete any of your files and reach the internet.\n\n\
+                 Commands still ask for approval unless you allow them, and they stop when they \
+                 time out or finish. Only turn this on if you will check what each command does.",
+            )
+            .title("Run commands without a sandbox?")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow unsandboxed commands".into(),
+                "Cancel".into(),
+            ))
+            .show(move |ok| {
+                let _ = tx.send(ok);
+            });
+        if !rx.await.unwrap_or(false) {
+            return Ok(settings.get());
+        }
+    }
+    super::blocking(move || settings.set_unsandboxed_commands(allow)).await
 }
 
 /// Read-modify-write of a scope's folders; returns the stored list. The change applies to

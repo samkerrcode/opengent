@@ -18,4 +18,10 @@ default_policy: ToolPolicy,
  * Per-tool policies, the defaults for every chat and agent. `Block` is a ceiling: no
  * chat or agent can turn that tool on. Names this build doesn't know are kept, unused.
  */
-tool_policies: Record<string, ToolPolicy>, };
+tool_policies: Record<string, ToolPolicy>, 
+/**
+ * `run_command` may run commands without a sandbox while no sandbox backend is
+ * available. Off by default; only the app turns it on, after a native confirmation
+ * dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
+ */
+allow_unsandboxed_commands: boolean, };

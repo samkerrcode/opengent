@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::files::{self, ToolDef, TOOLS};
+use super::command::{self, RUN_COMMAND};
+use super::files::{self, ToolDef};
 use super::paths::{Root, Roots};
-use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID};
+use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
 use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
 use crate::artifacts::{self, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME};
 use crate::domain::{ChatId, ToolPolicy};
@@ -34,6 +35,8 @@ pub struct NativeBrief {
     pub tool_count: usize,
     /// Native tools turned off in this scope.
     pub disabled: Vec<String>,
+    /// `run_command` is offered; `Some(true)` when a sandbox confines it.
+    pub commands: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -92,7 +95,7 @@ impl Group {
 
     pub fn def(self, tool: &str) -> Option<&'static ToolDef> {
         match self {
-            Self::Native => files::def(tool),
+            Self::Native => super::def(tool),
             Self::Artifacts => chart_tool::def(tool),
         }
     }
@@ -200,6 +203,20 @@ impl BuiltinHost {
         }
     }
 
+    /// Whether `tool` exists for this run at all, before any policy: `run_command` only
+    /// while commands are allowed (a sandbox enforces them, or the user opted in to running
+    /// them unsandboxed). An unavailable tool is hidden, not reported as disabled.
+    fn available(&self, group: Group, settings: &Settings, tool: &str) -> bool {
+        !(group == Group::Native
+            && tool == RUN_COMMAND
+            && !self.inner.native.commands_allowed(&settings.native_tools))
+    }
+
+    /// `run_command` is offered to this run right now (the chart error suggests it then).
+    fn commands_offered(&self) -> bool {
+        self.policy(NATIVE_SERVER_ID, RUN_COMMAND) != ToolPolicy::Block
+    }
+
     /// A group's offered entries and the names it reports as disabled — `None` when the
     /// group is off in Settings or the scope doesn't use it.
     fn group_catalog(
@@ -218,6 +235,9 @@ impl BuiltinHost {
         let mut entries = Vec::new();
         let mut disabled = Vec::new();
         for t in group.tools() {
+            if !self.available(group, settings, t.name) {
+                continue;
+            }
             let global = group.global(settings, t.name).1;
             let Some(r) = policies.resolve(group.server_id(), t.name, global) else {
                 continue;
@@ -292,6 +312,10 @@ impl BuiltinHost {
                     .collect(),
                 tool_count: e.len(),
                 disabled: off.clone(),
+                commands: e
+                    .iter()
+                    .any(|e| e.tool == RUN_COMMAND)
+                    .then(|| self.inner.native.sandbox().enforced()),
             });
             entries.extend(e);
             disabled.extend(off);
@@ -330,6 +354,9 @@ impl BuiltinHost {
         Box::pin(async move {
             let native = inner.native.clone();
             let chat_id = inner.chat_id;
+            // `run_command` drives its process from the blocking worker (which holds the
+            // workspace lock) on the run's runtime.
+            let runtime = tokio::runtime::Handle::current();
             let workspace_lock = needs_workspace.then(|| native.workspace_lock(chat_id));
             let ran = tokio::task::spawn_blocking(move || -> Result<Ran, String> {
                 // The blocking worker re-checks cancellation itself, since the async side
@@ -359,12 +386,21 @@ impl BuiltinHost {
                     return Err("this tool is disabled".into());
                 }
                 match group {
+                    Group::Native if tool == RUN_COMMAND => {
+                        let roots = roots.expect("native calls have roots");
+                        let allow = host.settings.get().native_tools.allow_unsandboxed_commands;
+                        run_command(&inner, &roots, &arguments, allow, &cancel, &runtime)
+                            .map(Ran::Text)
+                    }
                     Group::Native => {
                         let roots = roots.expect("native calls have roots");
                         files::run(&roots, &tool, &arguments, inner.result_cap, &cancel)
                             .map(Ran::Text)
                     }
-                    Group::Artifacts => create_chart(&inner, &arguments, roots.as_deref()),
+                    Group::Artifacts => {
+                        let commands = host.commands_offered();
+                        create_chart(&inner, &arguments, roots.as_deref(), commands)
+                    }
                 }
             })
             .await;
@@ -384,10 +420,38 @@ impl BuiltinHost {
     }
 }
 
+/// Runs one `run_command` call through the sandbox launch path; `allow_unsandboxed` is the
+/// user's opt-in, read at dispatch.
+fn run_command(
+    inner: &Inner,
+    roots: &Roots,
+    arguments: &Value,
+    allow_unsandboxed: bool,
+    cancel: &CancellationToken,
+    runtime: &tokio::runtime::Handle,
+) -> Result<String, String> {
+    let req = command::parse(arguments)?;
+    let (launch, policy) = command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
+    let limits = command::limits(&req, inner.result_cap);
+    let ran = runtime.block_on(inner.native.sandbox().run(
+        launch,
+        &policy,
+        allow_unsandboxed,
+        limits,
+        cancel,
+    ))?;
+    command::format(&ran, req.timeout)
+}
+
 /// Validates and stores a chart; the result is the summary for the model plus the part
-/// the UI renders it from.
-fn create_chart(inner: &Inner, arguments: &Value, roots: Option<&Roots>) -> Result<Ran, String> {
-    let spec = chart_tool::build(arguments, roots)?;
+/// the UI renders it from. `commands` says whether `run_command` is offered to the run.
+fn create_chart(
+    inner: &Inner,
+    arguments: &Value,
+    roots: Option<&Roots>,
+    commands: bool,
+) -> Result<Ran, String> {
+    let spec = chart_tool::build(arguments, roots, commands)?;
     let summary = artifacts::chart::summary(&spec);
     let payload = ArtifactPayload::Chart(spec);
     let chat_id = inner.chat_id;
@@ -409,7 +473,7 @@ impl ToolHost for BuiltinHost {
         };
         let settings = self.settings.get();
         let (enabled, global) = group.global(&settings, tool);
-        if !enabled || group.def(tool).is_none() {
+        if !enabled || group.def(tool).is_none() || !self.available(group, &settings, tool) {
             return ToolPolicy::Block;
         }
         if group == Group::Native && !self.inner.native_ready {
@@ -440,16 +504,19 @@ impl ToolHost for BuiltinHost {
 }
 
 /// The built-in groups as seen from `scope` (Tools menu, agent editor), each in the shape
-/// of an MCP server's view. A group off in Settings, or a tool disabled there, is a ceiling.
+/// of an MCP server's view. A group off in Settings, a tool disabled there, or
+/// `run_command` while commands aren't allowed, is a ceiling.
 pub fn scoped_views(
+    native: &NativeTools,
     mcp: &McpManager,
     scope: &PermissionScope,
     settings: &SettingsStore,
 ) -> Vec<ScopedServerView> {
     let settings = settings.get();
+    let commands = native.commands_allowed(&settings.native_tools);
     [Group::Native, Group::Artifacts]
         .into_iter()
-        .map(|g| group_view(g, mcp, scope, &settings))
+        .map(|g| group_view(g, mcp, scope, &settings, commands))
         .collect()
 }
 
@@ -458,6 +525,7 @@ fn group_view(
     mcp: &McpManager,
     scope: &PermissionScope,
     settings: &Settings,
+    commands: bool,
 ) -> ScopedServerView {
     let id = group.server_id();
     let policies = mcp.scope_policies(scope);
@@ -476,6 +544,7 @@ fn group_view(
             .iter()
             .map(|t| {
                 let (enabled, global) = group.global(settings, t.name);
+                let enabled = enabled && (commands || t.name != RUN_COMMAND);
                 let r = policies.policy_for(id, t.name, global);
                 ScopedToolView {
                     name: t.name.into(),

@@ -17,7 +17,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {} },
+      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { appearance: { theme: "light" } }).appearance.theme).toBe("light");
@@ -28,9 +28,14 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" } },
+      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
-    expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({ enabled: true, default_policy: "ask", tool_policies: { write_file: "block" } });
+    expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({
+      enabled: true,
+      default_policy: "ask",
+      tool_policies: { write_file: "block" },
+      allow_unsandboxed_commands: false,
+    });
   });
 });

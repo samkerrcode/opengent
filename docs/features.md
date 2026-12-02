@@ -28,6 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — without a sandbox for now, only after you opt in |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
@@ -510,9 +511,73 @@ command line uses native tools under the same settings and permissions.
 | `list_files` | 500 entries per call, up to 6 levels; symlinks are listed, not followed |
 
 There is no total size limit on a workspace. If the app quits in the middle of a write, a
-hidden `.<name>.<id>.tmp` file can be left next to the target. Native tools don't run
-commands or reach the network yet. Folder access is checked when a path is used, so a folder another program
-swaps for a symlink at that very moment is a remaining edge case.
+hidden `.<name>.<id>.tmp` file can be left next to the target. The file tools don't reach
+the network; running commands is a separate tool (see [Commands](#commands)). Folder access
+is checked when a path is used, so a folder another program swaps for a symlink at that
+very moment is a remaining edge case.
+
+### Commands
+
+**What.** `run_command` lets a model run a shell command in the chat's workspace: **bash**
+on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the command's
+output. It is one more native tool, with the *Destructive* badge.
+
+> **No sandbox yet.** Commands are meant to run in a sandbox that keeps them to the
+> workspace and the folders you grant. This version has no sandbox for macOS or Windows, so
+> commands can only run **unsandboxed**, with your account's full permissions, and only
+> after you turn that on. An unsandboxed command can read, change or delete any of your
+> files and reach the internet; folder limits and network rules don't apply to it. A model
+> can be tricked into running a harmful command by text it reads (a web page, a file, a
+> tool result), so check each command before you allow it.
+
+**How to use.**
+
+1. Turn on native tools (see [Native tools & workspace](#native-tools--workspace)).
+2. In *Settings → Native tools → Commands*, *Sandbox* shows whether a sandbox is available
+   and, if not, why. While none is available, turn on **Run commands without a sandbox**
+   and confirm in the system dialog. Turning it off needs no confirmation; from then on
+   commands are refused, also in replies already running (one already running finishes).
+3. Ask for something that needs a command: "count the lines in inputs/log.txt with wc",
+   "run the tests in @project". Each call asks for approval by default: **Run command**
+   follows *Ask* unless you give it its own permission, whatever the *Default permission*
+   is. You can choose *Allow* per tool, chat or agent like any other tool.
+
+While commands run unsandboxed, a red **Not sandboxed** badge is shown on every
+`run_command` card (including while it waits for approval), next to *Native tools* in the
+⚒ Tools menu, and next to the switch in Settings. Until you turn the switch on, *Run
+command* is listed as *not available* and isn't offered to models at all.
+
+**How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
+`@folder/...`, checked like any native tool path). It gets a small, fixed environment:
+`PATH` and `LANG` from the app (on Windows also the system variables Windows programs need,
+such as `SystemRoot` and `PATHEXT`), with `HOME` (and on Windows the user-profile and
+AppData variables) pointing at a private `.home` folder and the temporary folder at `.tmp`,
+both in the workspace. Nothing else from the app's environment is passed on. There is no
+input: interactive prompts fail. Output and errors are returned together, in the order
+they were written.
+
+Each command runs as its own process group (a job object on Windows). When it finishes,
+times out or is cancelled — or you stop the reply — every process it started is stopped
+too, so background processes and servers don't keep running. The permission and the
+switch are checked at every call, in Rust. The [command line](#command-line-opengent) runs
+commands under the same stored switch and permissions, and can't turn the switch on.
+
+Sandbox enforcement for macOS and Windows will plug into the same path. Once a sandbox is
+available, commands run in it without asking you to opt in, the badge disappears, and the
+switch remains only for computers where the sandbox can't run.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
+| Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
+| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive` (Windows PowerShell 5.1) on Windows |
+
+A process that detaches itself from its process group (for example with `setsid` on macOS)
+escapes the stop at the end; its later output is reported missing. `PATH` is the app's own:
+started from Finder, that is the system default, so programs installed elsewhere (such as
+Homebrew's) need their full path.
 
 ### Charts
 

@@ -241,6 +241,7 @@ pub async fn list_tool_permissions(
     state.services.mcp.set_scope(scope, policies);
     let mut views = state.services.mcp.list_scoped(&scope);
     views.extend(native::scoped_views(
+        &state.services.native,
         &state.services.mcp,
         &scope,
         &state.services.settings,

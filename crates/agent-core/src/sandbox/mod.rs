@@ -1,0 +1,361 @@
+//! Where `run_command` processes run: the platform-neutral sandbox abstraction and the
+//! process runner every command goes through.
+//!
+//! A [`SandboxBackend`] reports whether it can enforce anything on this host (`probe`) and,
+//! when it can, rewrites a [`Launch`] so the spawned process tree runs under a
+//! [`SandboxPolicy`] (`confine`). [`Sandbox::run`] is the single launch path: it probes, lets an
+//! enforcing backend confine the launch, falls back to an unsandboxed launch only when the
+//! caller says the user opted in, and hands the result to the runner (`exec`), which owns the
+//! process tree, the timeout and the output capture.
+//!
+//! This build ships only [`NullBackend`] (always `Unavailable`); platform backends plug in
+//! through `Sandbox::platform` without touching the runner. A network proxy's environment is
+//! injected into `Launch::env` before `confine`, on the same path.
+//!
+//! Self-contained on purpose: nothing here depends on MCP or the rest of the crate, so the
+//! runner builds without the `mcp` feature.
+
+mod exec;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use ts_rs::TS;
+
+pub use exec::{shell_launch, CommandOutcome, Exit, Limits, ShellDirs};
+
+/// What the confined processes may reach on the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    /// No rules: the processes use the network like any program the user runs.
+    Unrestricted,
+    /// No network access.
+    Blocked,
+}
+
+/// What a confined command may touch, built from the run's workspace and granted folders.
+/// Paths are canonical. Defined here, consumed by enforcing backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    /// Readable, not writable (read-only granted folders).
+    pub read: Vec<PathBuf>,
+    /// Readable and writable (the chat workspace and read-write granted folders).
+    pub read_write: Vec<PathBuf>,
+    /// Never readable or writable, except where a `read`/`read_write` path lies inside one
+    /// (the workspace is inside the app's data root, which is denied).
+    pub deny: Vec<PathBuf>,
+    pub network: Network,
+}
+
+impl SandboxPolicy {
+    /// The policy for one run: `folders` are `(path, writable)` pairs.
+    pub fn for_run(
+        workspace: &Path,
+        folders: impl IntoIterator<Item = (PathBuf, bool)>,
+        deny: Vec<PathBuf>,
+    ) -> Self {
+        let mut read = Vec::new();
+        let mut read_write = vec![workspace.to_path_buf()];
+        for (path, writable) in folders {
+            if writable {
+                read_write.push(path);
+            } else {
+                read.push(path);
+            }
+        }
+        Self {
+            read,
+            read_write,
+            deny,
+            network: Network::Unrestricted,
+        }
+    }
+}
+
+/// Whether a backend can enforce a policy on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Enforced,
+    /// Why not, worded for the user.
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// One process to start: the program, its arguments, working directory and complete
+/// environment (nothing else is inherited).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<OsString, OsString>,
+}
+
+/// A platform's enforcement mechanism.
+pub trait SandboxBackend: Send + Sync {
+    /// Short name shown in Settings, e.g. `seatbelt`.
+    fn name(&self) -> &'static str;
+    /// Whether enforcement works on this host. Called once per process and cached.
+    fn probe(&self) -> Probe;
+    /// Rewrites `launch` (program, arguments, environment) so the process tree it starts is
+    /// confined to `policy`. Only called after `probe` returned `Enforced`; an `Err` refuses
+    /// the command rather than running it unconfined.
+    fn confine(&self, launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String>;
+}
+
+/// The backend of a build with no enforcement for this platform: always `Unavailable`.
+pub struct NullBackend;
+
+impl NullBackend {
+    fn reason() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "this build has no macOS sandbox backend yet"
+        } else if cfg!(windows) {
+            "this build has no Windows sandbox backend yet"
+        } else {
+            "this build has no sandbox backend for this platform"
+        }
+    }
+}
+
+impl SandboxBackend for NullBackend {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn probe(&self) -> Probe {
+        Probe::Unavailable {
+            reason: Self::reason().into(),
+        }
+    }
+
+    fn confine(&self, _launch: &mut Launch, _policy: &SandboxPolicy) -> Result<(), String> {
+        Err("no sandbox is available".into())
+    }
+}
+
+/// What Settings and the Tools menu show about command sandboxing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct SandboxStatus {
+    /// The backend's short name (`none` when this build has none for the platform).
+    pub backend: String,
+    /// Commands run confined. When false, they can only run unsandboxed, after the user
+    /// opts in.
+    pub enforced: bool,
+    /// Why enforcement is unavailable; `None` when enforced.
+    pub reason: Option<String>,
+}
+
+/// A finished command and whether it ran confined.
+#[derive(Debug, Clone)]
+pub struct Ran {
+    pub outcome: CommandOutcome,
+    pub enforced: bool,
+}
+
+/// The process-wide sandbox: a backend and its cached probe.
+pub struct Sandbox {
+    backend: Arc<dyn SandboxBackend>,
+    probe: OnceLock<Probe>,
+}
+
+impl Sandbox {
+    /// The backend for this platform and build.
+    pub fn platform() -> Self {
+        Self::with_backend(Arc::new(NullBackend))
+    }
+
+    pub fn with_backend(backend: Arc<dyn SandboxBackend>) -> Self {
+        Self {
+            backend,
+            probe: OnceLock::new(),
+        }
+    }
+
+    pub fn probe(&self) -> &Probe {
+        self.probe.get_or_init(|| self.backend.probe())
+    }
+
+    pub fn enforced(&self) -> bool {
+        *self.probe() == Probe::Enforced
+    }
+
+    pub fn status(&self) -> SandboxStatus {
+        let reason = match self.probe() {
+            Probe::Enforced => None,
+            Probe::Unavailable { reason } => Some(reason.clone()),
+        };
+        SandboxStatus {
+            backend: self.backend.name().into(),
+            enforced: reason.is_none(),
+            reason,
+        }
+    }
+
+    /// The launch path every command takes. An enforcing backend confines `launch`;
+    /// otherwise it runs unconfined only when `allow_unsandboxed` (the user's opt-in), and is
+    /// refused when not. `Err` texts are tool errors for the model.
+    pub async fn run(
+        &self,
+        mut launch: Launch,
+        policy: &SandboxPolicy,
+        allow_unsandboxed: bool,
+        limits: Limits,
+        cancel: &CancellationToken,
+    ) -> Result<Ran, String> {
+        let enforced = match self.probe() {
+            Probe::Enforced => {
+                self.backend.confine(&mut launch, policy).map_err(|e| {
+                    format!("the command couldn't be sandboxed ({e}); it was not run")
+                })?;
+                true
+            }
+            Probe::Unavailable { .. } if allow_unsandboxed => false,
+            Probe::Unavailable { reason } => {
+                return Err(format!(
+                    "commands are off: no sandbox is available ({reason}) and running \
+                     commands without one isn't turned on"
+                ))
+            }
+        };
+        let outcome = exec::run(launch, limits, cancel).await?;
+        Ok(Ran { outcome, enforced })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn null_backend_is_unavailable_with_a_reason() {
+        let sandbox = Sandbox::platform();
+        let status = sandbox.status();
+        assert!(!status.enforced);
+        assert_eq!(status.backend, "none");
+        let reason = status.reason.expect("a reason");
+        assert!(reason.contains("sandbox backend"), "{reason}");
+        assert!(!sandbox.enforced());
+    }
+
+    #[test]
+    fn policy_splits_folders_by_access() {
+        let p = SandboxPolicy::for_run(
+            Path::new("/ws"),
+            [("/ro".into(), false), ("/rw".into(), true)],
+            vec!["/data".into()],
+        );
+        assert_eq!(p.read, vec![PathBuf::from("/ro")]);
+        assert_eq!(
+            p.read_write,
+            vec![PathBuf::from("/ws"), PathBuf::from("/rw")]
+        );
+        assert_eq!(p.deny, vec![PathBuf::from("/data")]);
+        assert_eq!(p.network, Network::Unrestricted);
+    }
+
+    /// Records what it was asked to confine; enforcement is "rewrite the command".
+    struct Recording {
+        seen: Mutex<Option<SandboxPolicy>>,
+        fail: bool,
+    }
+
+    impl SandboxBackend for Recording {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn confine(&self, launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
+            *self.seen.lock().unwrap() = Some(policy.clone());
+            if self.fail {
+                return Err("profile rejected".into());
+            }
+            *launch = test_launch(if cfg!(windows) {
+                "Write-Output confined"
+            } else {
+                "echo confined"
+            });
+            Ok(())
+        }
+    }
+
+    fn test_launch(command: &str) -> Launch {
+        let dir = std::env::temp_dir();
+        shell_launch(
+            command,
+            &ShellDirs {
+                cwd: dir.clone(),
+                home: dir.clone(),
+                tmp: dir,
+            },
+            |name| std::env::var_os(name),
+        )
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            timeout: Duration::from_secs(20),
+            max_output: 10_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launch_path_enforces_or_needs_the_opt_in() {
+        let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let cancel = CancellationToken::new();
+        let echo = if cfg!(windows) {
+            "Write-Output plain"
+        } else {
+            "echo plain"
+        };
+
+        let null = Sandbox::platform();
+        let e = null
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(e.contains("commands are off"), "{e}");
+        let ran = null
+            .run(test_launch(echo), &policy, true, limits(), &cancel)
+            .await
+            .unwrap();
+        assert!(!ran.enforced);
+        assert_eq!(ran.outcome.output.trim(), "plain");
+
+        let backend = Arc::new(Recording {
+            seen: Mutex::new(None),
+            fail: false,
+        });
+        let enforced = Sandbox::with_backend(backend.clone());
+        assert!(enforced.status().enforced && enforced.status().reason.is_none());
+        // Enforced runs never need the opt-in, and the backend got the policy.
+        let ran = enforced
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.enforced);
+        assert_eq!(ran.outcome.output.trim(), "confined");
+        assert_eq!(backend.seen.lock().unwrap().as_ref(), Some(&policy));
+
+        // A backend that can't confine refuses the command instead of running it unconfined.
+        let failing = Sandbox::with_backend(Arc::new(Recording {
+            seen: Mutex::new(None),
+            fail: true,
+        }));
+        let e = failing
+            .run(test_launch(echo), &policy, true, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not run"), "{e}");
+    }
+}

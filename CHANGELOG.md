@@ -16,6 +16,15 @@ under *Unreleased*.
 
 ### Added
 
+- **Tools**: Models can run shell commands with the new `run_command` native tool — bash on
+  macOS, PowerShell on Windows — in the chat's workspace, with a 30-second default timeout
+  (up to 10 minutes) and the exit code and output returned. There is no sandbox yet, so it
+  is off until you turn on *Run commands without a sandbox* in *Settings → Native tools* and
+  confirm in a system dialog; a **Not sandboxed** badge then shows on every command card and
+  in the ⚒ Tools menu. Commands ask for approval by default, get only a minimal environment
+  (no API keys or other app variables), and are stopped together with every process they
+  started when they finish, time out or are cancelled. The command line honours the stored
+  switch but can't turn it on — see the [feature guide](docs/features.md#commands).
 - **Tools**: A finished `write_file` or `edit_file` card shows where the file is on disk, with
   **Reveal in Finder** / **Show in Explorer**, **Copy path** and **Copy cd command**, so you
   can run what the model saved. The path is shown only to you, never sent to the model.

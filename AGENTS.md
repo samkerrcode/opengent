@@ -34,6 +34,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
   first-party CSV/JSON table reader.
+- `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
+  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`, `confine` rewrites a `Launch` for a `SandboxPolicy`),
+  `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
+  `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
+  Ships only `NullBackend`; platform backends plug in at `Sandbox::platform`. No `crate::` deps, so it builds
+  without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
+  (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
 - `crates/agent-core/src/artifacts` – `create_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a

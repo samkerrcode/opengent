@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod native;
 pub mod pdf;
 pub mod providers;
+pub mod sandbox;
 pub mod secrets;
 pub mod settings;
 pub mod storage;

@@ -29,6 +29,17 @@ class SettingsStore {
       throw e;
     }
   }
+
+  /** Running commands without a sandbox has its own command: turning it on is confirmed in
+   * a native dialog, so it never goes through `update`. Shows what Rust stored either way. */
+  async setUnsandboxedCommands(allow: boolean): Promise<void> {
+    try {
+      this.settings = await commands.setUnsandboxedCommands(allow);
+    } catch (e) {
+      this.settings = await commands.getSettings().catch(() => this.settings);
+      throw e;
+    }
+  }
 }
 
 export const settingsStore = new SettingsStore();

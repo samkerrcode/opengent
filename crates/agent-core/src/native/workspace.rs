@@ -23,6 +23,10 @@ use crate::{Error, Result};
 
 /// Folder inside the workspace that holds copies of the chat's attachments.
 pub(crate) const INPUTS_DIR: &str = "inputs";
+/// `HOME` of `run_command` processes.
+pub(crate) const HOME_DIR: &str = ".home";
+/// The temporary directory of `run_command` processes.
+pub(crate) const TMP_DIR: &str = ".tmp";
 const MAX_NAME_CHARS: usize = 120;
 const MAX_SUFFIX: u32 = 100;
 
@@ -118,6 +122,16 @@ fn ensure_child_dir(parent: &Path, path: &Path) -> Result<PathBuf> {
         std::fs::set_permissions(&canonical, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(canonical)
+}
+
+/// `run_command`'s private `HOME` and temporary folders inside a workspace: created (or
+/// validated as real directories, never links) and owner-only. `workspace` is the run's
+/// canonical workspace root, which the caller holds the lifecycle lock for.
+pub(super) fn command_dirs(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
+    Ok((
+        ensure_child_dir(workspace, &workspace.join(HOME_DIR))?,
+        ensure_child_dir(workspace, &workspace.join(TMP_DIR))?,
+    ))
 }
 
 pub(super) fn ensure(native: &NativeTools, chat_id: ChatId) -> Result<Workspace> {

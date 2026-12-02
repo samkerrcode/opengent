@@ -1,9 +1,37 @@
 // Built-in native tools as the UI sees them. Rust (`agent-core/src/native`) owns them and
 // enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
-import type { NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+import type { NativeToolsSettings, NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
 
 /** Reserved server id of the built-in tools in chat overrides and agent access. */
 export const NATIVE_SERVER_ID = "builtin:native";
+
+/** The built-in tool that runs shell commands. */
+export const RUN_COMMAND = "run_command";
+
+/** A native tool's policy in Settings: its own entry, else the default — except
+ * `run_command`, which asks unless set. Mirrors `NativeToolsSettings::policy`. */
+export function globalPolicy(native: Pick<NativeToolsSettings, "default_policy" | "tool_policies">, name: string): ToolPolicy {
+  return native.tool_policies[name] ?? (name === RUN_COMMAND ? "ask" : native.default_policy);
+}
+
+/** `run_command` can't be offered: no sandbox confines commands and the user hasn't allowed
+ * running them without one. */
+export function commandsUnavailable(name: string, status: Pick<NativeToolsStatus, "commands_allowed">): boolean {
+  return name === RUN_COMMAND && !status.commands_allowed;
+}
+
+/** Commands run without a sandbox on this computer (no backend enforces them). */
+export function commandsUnsandboxed(status: Pick<NativeToolsStatus, "sandbox"> | null): boolean {
+  return status !== null && !status.sandbox.enforced;
+}
+
+/** A `run_command` call that runs, or ran, without a sandbox: its card carries the badge. */
+export function unsandboxedCall(
+  call: Pick<ToolCallInfo, "name" | "tool" | "server">,
+  status: Pick<NativeToolsStatus, "name" | "sandbox"> | null,
+): boolean {
+  return isBuiltinCall(call, status) && call.tool === RUN_COMMAND && commandsUnsandboxed(status);
+}
 
 /** What the permission helpers need from a tool server (an MCP server view or the built-ins). */
 export type ToolSource = { id: string; tools: ToolInfo[] };

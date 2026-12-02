@@ -86,8 +86,14 @@ pub(crate) fn parameters(file_allowed: bool) -> Value {
 }
 
 /// Builds the chart a call describes. `roots` is `None` when native tools aren't available
-/// to the run, which rules out `data_file`. `Err` texts are tool errors for the model.
-pub(crate) fn build(args: &Value, roots: Option<&Roots>) -> Result<ChartSpec, String> {
+/// to the run, which rules out `data_file`. `commands` says whether `run_command` is offered
+/// to the run (an over-limit file error suggests aggregating with it only then). `Err` texts
+/// are tool errors for the model.
+pub(crate) fn build(
+    args: &Value,
+    roots: Option<&Roots>,
+    commands: bool,
+) -> Result<ChartSpec, String> {
     let args = args.as_object().ok_or("the arguments must be an object")?;
     let head = chart::head(args)?;
     let file = args.get("data_file").filter(|v| !v.is_null());
@@ -102,7 +108,7 @@ pub(crate) fn build(args: &Value, roots: Option<&Roots>) -> Result<ChartSpec, St
                  as inline `series`",
             )?;
             let path = f.as_str().ok_or("`data_file` must be a path string")?;
-            let (series, path, rows) = file_series(roots, path, args)?;
+            let (series, path, rows) = file_series(roots, path, args, commands)?;
             chart::finish(head, series, ChartSource::File { path, rows })
         }
     }
@@ -112,6 +118,7 @@ fn file_series(
     roots: &Roots,
     path: &str,
     args: &Map<String, Value>,
+    commands: bool,
 ) -> Result<(Vec<ChartSeries>, String, u32), String> {
     let x = args
         .get("x_column")
@@ -146,9 +153,13 @@ fn file_series(
         preview::read_columns(&text, format, x, &ys, MAX_FILE_ROWS).map_err(|e| match e {
             ColumnsError::TooManyRows { rows, limit } => format!(
                 "`{}` has {rows} rows; a chart reads at most {limit}. Aggregate the data into a \
-             smaller file first (for example with write_file), or pass a summarized inline \
-             `series`.",
-                r.display
+                 smaller file first ({}), or pass a summarized inline `series`.",
+                r.display,
+                if commands {
+                    "for example with a run_command script that writes a summary CSV"
+                } else {
+                    "for example with write_file"
+                }
             ),
             ColumnsError::Invalid(e) => format!("`{}`: {e}", r.display),
         })?;
@@ -201,7 +212,7 @@ mod tests {
             "type": "line", "title": "Daily", "data_file": "d.csv",
             "x_column": "day", "y_columns": ["a", "b"]
         });
-        let spec = build(&args, Some(&t.roots)).unwrap();
+        let spec = build(&args, Some(&t.roots), false).unwrap();
         assert_eq!(spec.series.len(), 2);
         assert_eq!(spec.series[0].points.len(), 3);
         assert_eq!(
@@ -243,11 +254,12 @@ mod tests {
             a
         };
         let file = json!({ "data_file": "d.csv", "x_column": "x", "y_columns": ["y"] });
-        let e = build(&base(file.clone()), None).unwrap_err();
+        let e = build(&base(file.clone()), None, false).unwrap_err();
         assert!(e.contains("needs native tools"), "{e}");
         let e = build(
             &base(json!({ "data_file": "../out/secret.txt", "x_column": "x", "y_columns": ["y"] })),
             Some(&t.roots),
+            false,
         )
         .unwrap_err();
         assert!(!e.contains(t.base.to_str().unwrap()), "no host paths: {e}");
@@ -255,6 +267,7 @@ mod tests {
         let e = build(
             &base(json!({ "data_file": "notes.txt", "x_column": "x", "y_columns": ["y"] })),
             Some(&t.roots),
+            false,
         )
         .unwrap_err();
         assert!(e.contains(".csv"), "{e}");
@@ -262,21 +275,29 @@ mod tests {
             .chain((0..=MAX_FILE_ROWS).map(|i| format!("{i},{i}\n")))
             .collect();
         std::fs::write(ws.join("d.csv"), body).unwrap();
-        let e = build(&base(file.clone()), Some(&t.roots)).unwrap_err();
+        // Without run_command offered, the advice is write_file or inline values...
+        let e = build(&base(file.clone()), Some(&t.roots), false).unwrap_err();
+        assert!(e.contains("5001 rows") && e.contains("inline"), "{e}");
+        assert!(e.contains("write_file"), "{e}");
+        assert!(!e.contains("run_command"), "not offered: {e}");
+        // ...and with it offered, aggregating with a command.
+        let e = build(&base(file.clone()), Some(&t.roots), true).unwrap_err();
         assert!(e.contains("5001 rows") && e.contains("inline"), "{e}");
         assert!(
-            !e.contains("run_command"),
-            "run_command isn't offered yet: {e}"
+            e.contains("run_command") && !e.contains("write_file"),
+            "offered: {e}"
         );
         let e = build(
             &base(json!({ "series": [], "data_file": "d.csv" })),
             Some(&t.roots),
+            false,
         )
         .unwrap_err();
         assert!(e.contains("not both"), "{e}");
         let e = build(
             &base(json!({ "data_file": "d.csv", "x_column": "x", "y_columns": ["y", "y"] })),
             Some(&t.roots),
+            false,
         )
         .unwrap_err();
         assert!(e.contains("twice"), "{e}");
@@ -297,7 +318,7 @@ mod tests {
                 "type": kind, "title": "Sales", "data_file": "sales.csv",
                 "x_column": "region", "y_columns": ["amount"]
             });
-            let e = build(&args, Some(&t.roots)).unwrap_err();
+            let e = build(&args, Some(&t.roots), false).unwrap_err();
             assert!(e.contains("Aggregate first"), "{kind}: {e}");
             assert!(!e.contains("North-Secret"), "{kind}: no file values: {e}");
         }
@@ -305,6 +326,6 @@ mod tests {
             "type": "line", "title": "Sales", "data_file": "sales.csv",
             "x_column": "region", "y_columns": ["amount"]
         });
-        assert!(build(&line, Some(&t.roots)).is_ok());
+        assert!(build(&line, Some(&t.roots), false).is_ok());
     }
 }

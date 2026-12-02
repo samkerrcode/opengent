@@ -233,6 +233,20 @@ fn builtin_section(b: &NativeBrief) -> String {
             ));
         }
     }
+    match b.commands {
+        Some(true) => s.push_str(
+            "\n`run_command` runs shell commands in the workspace (or `workdir`), sandboxed to \
+             the workspace and granted folders. Prefer the file tools for reading and editing \
+             files.",
+        ),
+        Some(false) => s.push_str(
+            "\n`run_command` runs shell commands in the workspace (or `workdir`) with the \
+             user's own permissions: it is not sandboxed, so the folder limits above don't \
+             apply to it. Keep commands to the workspace and granted folders unless the user \
+             asks otherwise, and prefer the file tools for reading and editing files.",
+        ),
+        None => {}
+    }
     if !b.disabled.is_empty() {
         s.push_str(&format!(
             "\nDisabled native tools: {}.",
@@ -1274,10 +1288,12 @@ mod tests {
                 folders: vec![("src".into(), false), ("out".into(), true)],
                 tool_count: 4,
                 disabled: vec!["write_file".into()],
+                commands: None,
             }),
             artifacts: None,
         };
         let only = tools_prompt(&[], Some(&builtin), true);
+        assert!(!only.contains("run_command"), "not offered");
         assert!(only.contains("You can call built-in native tools."));
         assert!(only.contains("`inputs/`") && only.contains("relative"));
         assert!(only.contains("- @src (read-only)") && only.contains("- @out (read-write)"));
@@ -1303,6 +1319,18 @@ mod tests {
         assert!(both.contains("Connected servers:\n- gh (2 tools)"));
         assert!(!both.contains("disabled"));
         assert!(!both.contains("create_chart"));
+
+        let commands = |sandboxed| BuiltinBrief {
+            native: Some(NativeBrief {
+                commands: Some(sandboxed),
+                ..NativeBrief::default()
+            }),
+            artifacts: None,
+        };
+        let open = tools_prompt(&[], Some(&commands(false)), false);
+        assert!(open.contains("`run_command`") && open.contains("not sandboxed"));
+        let confined = tools_prompt(&[], Some(&commands(true)), false);
+        assert!(confined.contains("`run_command`") && !confined.contains("not sandboxed"));
     }
 
     #[test]

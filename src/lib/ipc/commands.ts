@@ -55,6 +55,8 @@ import type { ScheduleOutcome } from "$lib/generated/bindings/ScheduleOutcome";
 import type { NativeFileLocation } from "$lib/generated/bindings/NativeFileLocation";
 import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
+import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSettings";
+import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
 import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
@@ -66,7 +68,9 @@ import type { ChartX } from "$lib/generated/bindings/ChartX";
 export type {
   NativeFileLocation,
   NativeFolder,
+  NativeToolsSettings,
   NativeToolsStatus,
+  SandboxStatus,
   Artifact,
   ArtifactToolsStatus,
   ChartSpec,
@@ -230,6 +234,8 @@ export const commands = {
 
   // Built-in native tools. Folders are picked natively and named by alias, never by path.
   getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
+  /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
+  setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
   listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
   /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
   addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),

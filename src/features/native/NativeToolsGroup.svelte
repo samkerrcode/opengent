@@ -8,8 +8,9 @@
   import { agentStore } from "$features/agents/agent-store.svelte";
   import { ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "$features/mcp/permissions";
   import { describeError, type Agent, type AgentServerAccess, type PermissionScope, type ToolInfo, type ToolPolicy } from "$lib/ipc/commands";
-  import { activeBuiltins, nativeSource, nativeView, NATIVE_SERVER_ID } from "./native";
+  import { activeBuiltins, commandsUnavailable, commandsUnsandboxed, nativeSource, nativeView, NATIVE_SERVER_ID, RUN_COMMAND } from "./native";
   import { nativeStore } from "./native-store.svelte";
+  import UnsandboxedBadge from "./UnsandboxedBadge.svelte";
   import NativeFolders from "./NativeFolders.svelte";
   import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
@@ -50,6 +51,15 @@
   const on = $derived(isAgent ? access !== null : (view?.in_scope ?? true));
   const own = $derived(access && status ? ownAccess(access, nativeSource(status)) : null);
   const active = $derived(activeBuiltins(view));
+  // Commands can run in this scope without a sandbox: the badge stays on the group's row.
+  const unsandboxed = $derived(
+    isNative &&
+      nativeStore.status !== null &&
+      nativeStore.status.commands_allowed &&
+      commandsUnsandboxed(nativeStore.status) &&
+      on &&
+      (view?.tools.some((t) => t.name === RUN_COMMAND && t.in_scope && !t.ceiling && t.policy !== "block") ?? false),
+  );
 
   async function act(p: Promise<unknown>) {
     error = null;
@@ -99,6 +109,7 @@
       <span class="dot" class:ok={status.enabled && on} aria-hidden="true"></span>
       <span class="glyph" aria-hidden="true">{isNative ? "▤" : "◫"}</span>
       <span class="sname">{status.name}</span>
+      {#if status.enabled && unsandboxed}<UnsandboxedBadge />{/if}
       <span class="scount">
         {#if !status.enabled}off in Settings{:else if !on}{isAgent ? "not used by agent" : "off in this chat"}{:else}{active} of {status.tools.length} tools{/if}
       </span>
@@ -120,14 +131,18 @@
         {#each status.tools as t (t.name)}
           {@const st = view?.tools.find((x) => x.name === t.name)}
           {@const agentOn = own ? toolOn(own, t.name) : false}
-          {@const ceiling = t.policy === "block"}
+          {@const unavailable = isNative && nativeStore.status !== null && commandsUnavailable(t.name, nativeStore.status)}
+          {@const ceiling = t.policy === "block" || unavailable}
           <div class="tool" class:off={ceiling || (isAgent ? !agentOn : st?.policy === "block")} title={t.description ?? t.name}>
             {#if isAgent && own && !ceiling}
               <Switch small checked={agentOn} label="Use {t.name}" onchange={(v) => setAgentTool(t, v ? "on" : "block")} />
             {/if}
             <span class="tname">{t.title ?? t.name}</span>
+            {#if isNative && t.name === RUN_COMMAND && !unavailable && commandsUnsandboxed(nativeStore.status)}<UnsandboxedBadge />{/if}
             <ToolAccessBadge access={t.access} />
-            {#if ceiling}
+            {#if unavailable}
+              <span class="ceil" title="Needs a sandbox, or Run commands without a sandbox turned on in {settingsName}">not available</span>
+            {:else if ceiling}
               <span class="ceil" title="Disabled in {settingsName} — no chat or agent can turn it on">off in Settings</span>
             {:else if isAgent && own}
               {#if agentOn}

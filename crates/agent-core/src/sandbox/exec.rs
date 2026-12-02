@@ -1,0 +1,678 @@
+//! The process runner: starts a [`Launch`] as its own process tree (a process group on
+//! Unix, a job object on Windows), waits for it within a timeout, and captures stdout and
+//! stderr merged into one bounded head + tail buffer. The timeout, cancellation and the
+//! end of the command each kill the whole tree, so nothing the command started in the
+//! background outlives it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
+use tokio_util::sync::CancellationToken;
+
+use super::Launch;
+
+/// How long a command may run and how much of its output is kept.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub timeout: Duration,
+    /// Bytes of output kept: the first ~40% and the last ~60%; the middle is dropped.
+    pub max_output: usize,
+}
+
+/// How a command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    /// Killed by a signal (Unix).
+    Signal(i32),
+    /// Still running at the timeout; its tree was killed.
+    TimedOut,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandOutcome {
+    pub exit: Exit,
+    /// stdout and stderr merged in the order written, lossily decoded as UTF-8. When output
+    /// was dropped, a marker between the head and the tail says how much.
+    pub output: String,
+    /// Bytes dropped from the middle.
+    pub omitted: u64,
+    /// A process outside the tree (one that detached itself) still held the output open
+    /// when the command ended, so later output is missing.
+    pub incomplete: bool,
+    pub elapsed: Duration,
+}
+
+/// The directories a shell launch points at: where it runs, and the `HOME` and temporary
+/// directory it is given.
+#[derive(Debug, Clone)]
+pub struct ShellDirs {
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub tmp: PathBuf,
+}
+
+/// Variables passed through from the app's environment when set: what the shell and the
+/// OS need to find programs and work at all. Everything else is dropped.
+#[cfg(unix)]
+const PASS_THROUGH: &[&str] = &["PATH", "LANG"];
+#[cfg(windows)]
+const PASS_THROUGH: &[&str] = &[
+    "PATH",
+    "LANG",
+    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Lines PowerShell runs before the command: no progress records on the error stream, and
+/// UTF-8 both ways through the pipe.
+#[cfg(windows)]
+const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
+    $OutputEncoding = [Text.Encoding]::UTF8\n";
+/// Exit with the failing native program's code (or 1) when the last statement failed, as
+/// `bash -c` would.
+#[cfg(windows)]
+const PS_EPILOGUE: &str =
+    "\n$__ok = $?\nif (-not $__ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n";
+
+/// A shell command as a launch: `/bin/bash -c` on Unix, `powershell -NoProfile
+/// -NonInteractive` on Windows. The environment is the small allowlist above, taken from
+/// `inherited`, plus `HOME` (and on Windows the profile folders) and the temporary
+/// directory pointing at `dirs`.
+pub fn shell_launch(
+    command: &str,
+    dirs: &ShellDirs,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Launch {
+    let mut env = BTreeMap::new();
+    for name in PASS_THROUGH {
+        if let Some(v) = inherited(name) {
+            env.insert(OsString::from(name), v);
+        }
+    }
+    #[cfg(unix)]
+    {
+        env.entry("PATH".into())
+            .or_insert_with(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+        env.entry("LANG".into())
+            .or_insert_with(|| "en_US.UTF-8".into());
+        env.insert("HOME".into(), dirs.home.clone().into_os_string());
+        env.insert("TMPDIR".into(), dirs.tmp.clone().into_os_string());
+        Launch {
+            program: "/bin/bash".into(),
+            args: vec!["-c".into(), command.into()],
+            cwd: dirs.cwd.clone(),
+            env,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use base64::Engine as _;
+        let system_root = env
+            .get(std::ffi::OsStr::new("SystemRoot"))
+            .cloned()
+            .unwrap_or_else(|| r"C:\Windows".into());
+        let (cwd, home, tmp) = (plain(&dirs.cwd), plain(&dirs.home), plain(&dirs.tmp));
+        for name in ["HOME", "USERPROFILE"] {
+            env.insert(name.into(), home.clone().into_os_string());
+        }
+        env.insert("APPDATA".into(), home.join(r"AppData\Roaming").into());
+        env.insert("LOCALAPPDATA".into(), home.join(r"AppData\Local").into());
+        for name in ["TEMP", "TMP"] {
+            env.insert(name.into(), tmp.clone().into_os_string());
+        }
+        // `-EncodedCommand` (UTF-16LE, base64) sidesteps command-line quoting entirely.
+        let script = format!("{PS_PRELUDE}{command}{PS_EPILOGUE}");
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        Launch {
+            program: PathBuf::from(system_root)
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-EncodedCommand".into(),
+                encoded.into(),
+            ],
+            cwd,
+            env,
+        }
+    }
+}
+
+/// A canonical Windows path without its verbatim prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\s\x`
+/// → `\\s\x`): `cmd.exe` refuses a verbatim working directory, and many programs mishandle
+/// one in `HOME` or `TEMP`.
+#[cfg(windows)]
+fn plain(path: &std::path::Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The spawned tree. Dropping it kills every process in it.
+struct Tree(Box<dyn ChildWrapper>);
+
+impl Tree {
+    /// The command's own process: the tree wrapper (process group / job object) adds the
+    /// only layer over it. Waiting on it returns when that process exits, unlike the tree
+    /// wrapper's `wait`, which also waits for everything left in the background.
+    fn leader(&mut self) -> &mut dyn ChildWrapper {
+        self.0.inner_mut()
+    }
+
+    fn kill(&mut self) {
+        // Fails harmlessly when nothing is left to kill.
+        let _ = self.0.start_kill();
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn spawn(launch: &Launch, output: std::io::PipeWriter) -> std::io::Result<Tree> {
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.args)
+        .current_dir(&launch.cwd)
+        .env_clear()
+        .envs(&launch.env)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output);
+    let mut cmd = CommandWrap::from(cmd);
+    #[cfg(unix)]
+    cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(windows)]
+    {
+        // A GUI app's console child would otherwise open a window for every command.
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
+        cmd.wrap(process_wrap::tokio::JobObject);
+    }
+    // Kill-on-close for the job object, so the tree also dies if the app does.
+    cmd.wrap(process_wrap::tokio::KillOnDrop);
+    let child = cmd.spawn()?;
+    // `cmd` (and with it this process's copies of the pipe's write end) is dropped here, so
+    // the reader sees end-of-file once every process in the tree has exited.
+    Ok(Tree(child))
+}
+
+/// Runs `launch` to completion, timeout or cancellation. `Err` texts are tool errors: the
+/// command couldn't start, or the call was cancelled (the tree is killed either way).
+pub(super) async fn run(
+    launch: Launch,
+    limits: Limits,
+    cancel: &CancellationToken,
+) -> Result<CommandOutcome, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let started = Instant::now();
+    let (reader, writer) =
+        std::io::pipe().map_err(|e| format!("the command couldn't be started ({e})"))?;
+    let mut tree = spawn(&launch, writer).map_err(|e| {
+        format!(
+            "the command couldn't be started (`{}`: {e})",
+            launch.program.display()
+        )
+    })?;
+    let capture = Arc::new(Mutex::new(Capture::new(limits.max_output)));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    {
+        let capture = capture.clone();
+        let read = move || {
+            let mut reader = reader;
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => capture.lock().expect("capture lock").push(&buf[..n]),
+                }
+            }
+            let _ = done_tx.send(());
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("command-output".into())
+            .spawn(read)
+        {
+            return Err(format!("the command couldn't be started ({e})"));
+        }
+    }
+
+    let exit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            tree.kill();
+            return Err("cancelled".into());
+        }
+        status = tree.leader().wait() => match status {
+            Ok(status) => exit_of(status),
+            Err(e) => return Err(format!("the command's status couldn't be read ({e})")),
+        },
+        _ = tokio::time::sleep(limits.timeout) => Exit::TimedOut,
+    };
+    // Stop whatever is left: everything on a timeout, background processes otherwise.
+    tree.kill();
+    if exit == Exit::TimedOut {
+        let _ = tokio::time::timeout(Duration::from_secs(2), tree.leader().wait()).await;
+    }
+    // The pipe closes once the tree is gone; a process that left the tree may keep it open.
+    let incomplete = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".into()),
+        r = tokio::time::timeout(Duration::from_secs(2), done_rx) => r.is_err(),
+    };
+    let (output, omitted) = capture.lock().expect("capture lock").text();
+    Ok(CommandOutcome {
+        exit,
+        output,
+        omitted,
+        incomplete,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn exit_of(status: ExitStatus) -> Exit {
+    if let Some(code) = status.code() {
+        return Exit::Code(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Exit::Signal(sig);
+        }
+    }
+    Exit::Code(-1)
+}
+
+/// The first `head_max` bytes and the last `tail_max` bytes of a stream.
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_max: usize,
+    tail_max: usize,
+    total: u64,
+}
+
+impl Capture {
+    fn new(max: usize) -> Self {
+        let head_max = max * 2 / 5;
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_max,
+            tail_max: max - head_max,
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        let room = self.head_max - self.head.len();
+        if room > 0 {
+            let n = room.min(bytes.len());
+            self.head.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+        }
+        if bytes.len() >= self.tail_max {
+            self.tail.clear();
+            self.tail.extend(&bytes[bytes.len() - self.tail_max..]);
+        } else {
+            let over = (self.tail.len() + bytes.len()).saturating_sub(self.tail_max);
+            self.tail.drain(..over);
+            self.tail.extend(bytes);
+        }
+    }
+
+    /// The kept output and how many bytes were dropped between head and tail.
+    fn text(&self) -> (String, u64) {
+        let kept = (self.head.len() + self.tail.len()) as u64;
+        let omitted = self.total - kept;
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        if omitted == 0 {
+            let mut all = self.head.clone();
+            all.extend(tail);
+            return (String::from_utf8_lossy(&all).into_owned(), 0);
+        }
+        let head = String::from_utf8_lossy(trim_partial_end(&self.head));
+        let tail = String::from_utf8_lossy(trim_partial_start(&tail));
+        (
+            format!("{head}\n\n[… {omitted} bytes of output omitted …]\n\n{tail}"),
+            omitted,
+        )
+    }
+}
+
+/// Drops a multi-byte character cut off at the end.
+fn trim_partial_end(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
+        _ => bytes,
+    }
+}
+
+/// Drops the continuation bytes of a multi-byte character cut off at the start.
+fn trim_partial_start(bytes: &[u8]) -> &[u8] {
+    let skip = bytes
+        .iter()
+        .take(3)
+        .take_while(|b| (**b & 0xC0) == 0x80)
+        .count();
+    &bytes[skip..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs() -> (ShellDirs, PathBuf) {
+        let base = std::env::temp_dir().join(format!("opengent-exec-{}", uuid::Uuid::new_v4()));
+        let (home, tmp) = (base.join("home"), base.join("tmp"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        (
+            ShellDirs {
+                cwd: base.clone(),
+                home: base.join("home"),
+                tmp: base.join("tmp"),
+            },
+            base,
+        )
+    }
+
+    fn limits(secs: u64) -> Limits {
+        Limits {
+            timeout: Duration::from_secs(secs),
+            max_output: 20_000,
+        }
+    }
+
+    async fn sh(command: &str, limits: Limits) -> CommandOutcome {
+        let (d, base) = dirs();
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let out = run(launch, limits, &CancellationToken::new())
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(base);
+        out
+    }
+
+    /// The same command in bash or PowerShell.
+    fn pick<'a>(bash: &'a str, ps: &'a str) -> &'a str {
+        if cfg!(windows) {
+            ps
+        } else {
+            bash
+        }
+    }
+
+    #[tokio::test]
+    async fn captures_exit_code_and_merged_output() {
+        let out = sh(
+            pick(
+                "echo out; echo err >&2; exit 3",
+                "Write-Output out; [Console]::Error.WriteLine('err'); exit 3",
+            ),
+            limits(20),
+        )
+        .await;
+        assert_eq!(out.exit, Exit::Code(3));
+        assert!(
+            out.output.contains("out") && out.output.contains("err"),
+            "{}",
+            out.output
+        );
+        assert_eq!(out.omitted, 0);
+        assert!(!out.incomplete);
+
+        let ok = sh(pick("true", "$null = 1"), limits(20)).await;
+        assert_eq!(ok.exit, Exit::Code(0));
+        assert_eq!(ok.output.trim(), "");
+
+        // A failing native program's code comes through, as from `bash -c`.
+        let failed = sh(
+            pick("/bin/bash -c 'exit 7'", "& $env:ComSpec /c exit 7"),
+            limits(20),
+        )
+        .await;
+        assert_eq!(failed.exit, Exit::Code(7));
+    }
+
+    #[tokio::test]
+    async fn runs_in_the_working_directory_with_home_and_tmp_set() {
+        let (d, base) = dirs();
+        let command = pick(
+            "pwd -P; echo \"$HOME\"; echo \"$TMPDIR\"",
+            "(Get-Location).Path; $env:HOME; $env:USERPROFILE; $env:TEMP",
+        );
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let out = run(launch, limits(20), &CancellationToken::new())
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.output.lines().map(str::trim).collect();
+        let shown = |p: &PathBuf| {
+            p.display()
+                .to_string()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        assert_eq!(lines[0], shown(&d.cwd), "{}", out.output);
+        assert!(lines.contains(&shown(&d.home).as_str()), "{}", out.output);
+        assert!(lines.contains(&shown(&d.tmp).as_str()), "{}", out.output);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn app_environment_is_not_inherited() {
+        let (d, base) = dirs();
+        // A secret in the "app" environment the launch is built from never reaches the child.
+        let launch = shell_launch(
+            pick(
+                "env",
+                "Get-ChildItem Env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }",
+            ),
+            &d,
+            |n| match n {
+                "OPENGENT_TEST_SECRET" => Some("hunter2".into()),
+                n => std::env::var_os(n),
+            },
+        );
+        assert!(!launch
+            .env
+            .contains_key(std::ffi::OsStr::new("OPENGENT_TEST_SECRET")));
+        let out = run(launch, limits(20), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!out.output.contains("hunter2"));
+        // Nothing from this (test) process's real environment leaks either, except the
+        // allowlist and what the shell sets itself.
+        let shell_own: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PSModulePath"];
+        let child: Vec<String> = out
+            .output
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_ascii_uppercase()))
+            .collect();
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().to_ascii_uppercase();
+            let allowed = PASS_THROUGH.iter().any(|p| p.eq_ignore_ascii_case(&name))
+                || shell_own.iter().any(|p| p.eq_ignore_ascii_case(&name))
+                || [
+                    "HOME",
+                    "TMPDIR",
+                    "USERPROFILE",
+                    "TEMP",
+                    "TMP",
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                ]
+                .contains(&name.as_str());
+            if !allowed {
+                assert!(
+                    !child.contains(&name),
+                    "`{name}` leaked into the command's env"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_whole_tree() {
+        let (d, base) = dirs();
+        // A grandchild that would write a marker after the timeout, if it survived.
+        let marker = d.cwd.join("survived");
+        let command = pick(
+            "(sleep 3; echo x > survived) & sleep 30",
+            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 4 127.0.0.1 >NUL & echo x > survived'; Start-Sleep -Seconds 30",
+        );
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let started = Instant::now();
+        let out = run(launch, limits(1), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.exit, Exit::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(!marker.exists(), "a grandchild outlived the timeout");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn background_processes_are_stopped_when_the_command_ends() {
+        let (d, base) = dirs();
+        let marker = d.cwd.join("survived");
+        let command = pick(
+            "(sleep 3; echo x > survived) & echo started",
+            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 4 127.0.0.1 >NUL & echo x > survived'; Write-Output started",
+        );
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let started = Instant::now();
+        let out = run(launch, limits(20), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.exit, Exit::Code(0));
+        assert!(out.output.contains("started"));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited for the background process: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            !marker.exists(),
+            "a background process outlived the command"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn cancelling_kills_the_tree() {
+        let (d, base) = dirs();
+        let launch = shell_launch(pick("sleep 30", "Start-Sleep -Seconds 30"), &d, |n| {
+            std::env::var_os(n)
+        });
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.cancel();
+        });
+        let started = Instant::now();
+        assert_eq!(
+            run(launch, limits(20), &cancel).await.unwrap_err(),
+            "cancelled"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_head_and_tail() {
+        let out = sh(
+            pick(
+                "echo FIRST; for i in $(seq 1 20000); do echo line$i; done; echo LAST",
+                "Write-Output FIRST; 1..20000 | ForEach-Object { \"line$_\" }; Write-Output LAST",
+            ),
+            Limits {
+                timeout: Duration::from_secs(60),
+                max_output: 2_000,
+            },
+        )
+        .await;
+        assert!(out.output.starts_with("FIRST"), "{}", &out.output[..40]);
+        assert!(out.output.trim_end().ends_with("LAST"));
+        assert!(out.omitted > 100_000, "{}", out.omitted);
+        assert!(out
+            .output
+            .contains(&format!("[… {} bytes of output omitted …]", out.omitted)));
+        assert!(out.output.len() < 2_200);
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_is_an_error() {
+        let (d, base) = dirs();
+        let mut launch = shell_launch("x", &d, |n| std::env::var_os(n));
+        launch.program = d.cwd.join("no-such-shell");
+        let e = run(launch, limits(5), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(e.contains("couldn't be started"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn capture_keeps_head_and_tail_on_char_boundaries() {
+        let mut c = Capture::new(10);
+        c.push(b"abcd");
+        assert_eq!(c.text(), ("abcd".into(), 0));
+        c.push(b"efghij");
+        assert_eq!(c.text(), ("abcdefghij".into(), 0));
+        c.push(b"klmnop");
+        let (text, omitted) = c.text();
+        assert_eq!(omitted, 6);
+        assert!(
+            text.starts_with("abcd\n") && text.ends_with("\nklmnop"),
+            "{text}"
+        );
+        // A big chunk only keeps its end in the tail.
+        let mut c = Capture::new(10);
+        c.push(&[b'x'; 100]);
+        assert_eq!(c.head.len(), 4);
+        assert_eq!(c.tail.len(), 6);
+        // Multi-byte characters cut at the edges are dropped, not mangled.
+        let mut c = Capture::new(10);
+        c.push("ééééé".as_bytes()); // 10 bytes
+        c.push("ü-ü-ü-ü".as_bytes());
+        let (text, _) = c.text();
+        assert!(!text.contains('\u{FFFD}'), "{text}");
+    }
+}

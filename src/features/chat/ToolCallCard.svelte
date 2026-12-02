@@ -1,7 +1,8 @@
 <script lang="ts">
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
-  import { isBuiltinCall, writtenPath } from "$features/native/native";
+  import { isBuiltinCall, unsandboxedCall, writtenPath } from "$features/native/native";
+  import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
@@ -23,6 +24,8 @@
   };
 
   const awaiting = $derived(segment.status === "pending_approval" && runId !== null);
+  // No sandbox on this computer: a command runs (or ran) with the user's full permissions.
+  const unsandboxed = $derived(unsandboxedCall(segment.call, nativeStore.status));
   const isSearch = $derived(segment.call.name === "find_tools");
   const title = $derived(
     isSearch ? "find_tools — search available tools" : `${segment.call.server ?? segment.call.name} · ${segment.call.tool}`,
@@ -149,6 +152,7 @@
     <span class="chev" aria-hidden="true">›</span>
     <span class="wrench" aria-hidden="true">⚒</span>
     <span class="title" title={segment.call.name}>{title}</span>
+    {#if unsandboxed}<UnsandboxedBadge title="This command runs with your account's full permissions: folder limits and network rules don't apply to it." />{/if}
     {#if info}<ToolAccessBadge access={info.access} />{/if}
     <span class="status" data-status={segment.status}>{labels[segment.status]}</span>
   </button>

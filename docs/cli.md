@@ -198,6 +198,14 @@ workspace and the folders granted in the app; folders can't be granted from the 
 line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave native tools as
 the chat has them.
 
+**Commands.** `run_command` follows the app's stored settings too: it is offered only when
+native tools are on and *Run commands without a sandbox* is turned on in the app's
+*Settings → Native tools* (while no sandbox is available), and it asks before each command
+unless its permission is *Allow*. The command line can't turn that switch on — it needs the
+app's confirmation dialog — and has no options for it. Commands run in the chat's
+workspace, and every process a command starts is stopped when it finishes, times out, or
+the run is interrupted (Ctrl-C).
+
 **Charts.** The built-in `create_chart` tool (*Settings → Artifacts*, on by default) follows
 the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
 title and each series' range:
