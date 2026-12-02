@@ -52,6 +52,7 @@ import type { ModelRef } from "$lib/generated/bindings/ModelRef";
 import type { Recurrence } from "$lib/generated/bindings/Recurrence";
 import type { ScheduleInput } from "$lib/generated/bindings/ScheduleInput";
 import type { ScheduleOutcome } from "$lib/generated/bindings/ScheduleOutcome";
+import type { NativeFileLocation } from "$lib/generated/bindings/NativeFileLocation";
 import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
@@ -63,6 +64,7 @@ import type { ChartType } from "$lib/generated/bindings/ChartType";
 import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
+  NativeFileLocation,
   NativeFolder,
   NativeToolsStatus,
   Artifact,
@@ -236,6 +238,11 @@ export const commands = {
   removeNativeFolder: (scope: PermissionScope, name: string) =>
     invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
   openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
+  /** Where a native tool call's relative `path` is now (resolved in Rust); `null` if gone. */
+  nativeFileLocation: (chatId: ChatId, path: string) =>
+    invoke<NativeFileLocation | null>("native_file_location", { chatId, path }),
+  /** Reveals that file in the OS file manager; Rust re-resolves the path. */
+  revealNativeFile: (chatId: ChatId, path: string) => invoke<void>("reveal_native_file", { chatId, path }),
 
   // Artifacts (charts) created by built-in tools, rendered from storage.
   getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),

@@ -13,6 +13,7 @@
 pub(crate) mod files;
 mod folders;
 mod host;
+mod location;
 pub(crate) mod paths;
 pub mod preview;
 mod workspace;
@@ -35,6 +36,7 @@ use crate::Result;
 pub use folders::MAX_FOLDERS;
 pub(crate) use host::BuiltinHost;
 pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief};
+pub use location::NativeFileLocation;
 
 /// Reserved server id of the built-in file tools in permission scopes.
 pub const NATIVE_SERVER_ID: &str = "builtin:native";
@@ -95,6 +97,14 @@ pub fn load_config(
             }
             Ok(chats_repo::get_native_tools(conn, id)?.unwrap_or_default())
         }
+    }
+}
+
+/// The folders a chat's runs use: its agent's for an agent chat, else the chat's own.
+pub fn config_for_chat(conn: &rusqlite::Connection, chat_id: ChatId) -> Result<NativeToolsConfig> {
+    match chats_repo::get_summary(conn, chat_id)?.agent_id {
+        Some(agent) => Ok(agents_repo::get_agent(conn, agent)?.native_tools),
+        None => Ok(chats_repo::get_native_tools(conn, chat_id)?.unwrap_or_default()),
     }
 }
 

@@ -1,14 +1,16 @@
 <script lang="ts">
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
-  import { isBuiltinCall } from "$features/native/native";
+  import { isBuiltinCall, writtenPath } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
-  import type { ToolCallStatus } from "$lib/ipc/commands";
+  import { commands, type NativeFileLocation, type ToolCallStatus } from "$lib/ipc/commands";
+  import { copyText } from "$lib/clipboard";
+  import { isMac } from "$lib/platform";
   import type { ToolSegment } from "$lib/state/run-reducer";
 
-  let { segment, runId }: { segment: ToolSegment; runId: string | null } = $props();
+  let { segment, runId, chatId }: { segment: ToolSegment; runId: string | null; chatId: string } = $props();
 
   const labels: Record<ToolCallStatus, string> = {
     pending_approval: "Waiting for approval",
@@ -90,6 +92,40 @@
           : "Saved for this chat only. Defaults for every chat are set in Connections.",
   );
 
+  // Where a completed write_file / edit_file call's file is now. Rust resolves the relative
+  // path with the tools' own rules; nothing here reaches the model.
+  const written = $derived(
+    writtenPath(segment.call, nativeStore.status, segment.status === "completed" && !segment.isError),
+  );
+  let location = $state<NativeFileLocation | null | undefined>(undefined);
+  let copied = $state<"path" | "cd" | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const path = written;
+    location = undefined;
+    if (!path) return;
+    let live = true;
+    commands
+      .nativeFileLocation(chatId, path)
+      .then((l) => live && (location = l))
+      .catch(() => live && (location = null));
+    return () => {
+      live = false;
+    };
+  });
+  $effect(() => () => clearTimeout(copiedTimer));
+
+  async function copy(kind: "path" | "cd", text: string) {
+    if (!(await copyText(text))) return;
+    copied = kind;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copied = null), 1500);
+  }
+
+  function reveal() {
+    if (written) commands.revealNativeFile(chatId, written).catch(() => (location = null));
+  }
+
   function decide(decision: "allow_once" | "always_allow" | "deny") {
     if (runId) void mcpStore.approve(runId, segment.call.id, decision);
   }
@@ -110,6 +146,29 @@
       <button class="btn-primary btn-sm" onclick={() => decide("allow_once")}>Allow</button>
       <button class="btn-outline btn-sm" onclick={() => decide("always_allow")} title={grantHint}>{grantLabel}</button>
       <button class="btn-ghost btn-sm" onclick={() => decide("deny")}>Deny</button>
+    </div>
+  {/if}
+
+  {#if written && location !== undefined}
+    <div class="location">
+      {#if location}
+        <span class="where selectable" title={location.path}>{location.display}</span>
+        <div class="actions">
+          <button class="btn-ghost btn-sm" onclick={reveal}>{isMac ? "Reveal in Finder" : "Show in Explorer"}</button>
+          <button class="btn-ghost btn-sm" onclick={() => location && copy("path", location.path)}>
+            {copied === "path" ? "Copied" : "Copy path"}
+          </button>
+          <button
+            class="btn-ghost btn-sm"
+            onclick={() => location && copy("cd", location.cd_command)}
+            title={location.cd_command}
+          >
+            {copied === "cd" ? "Copied" : "Copy cd command"}
+          </button>
+        </div>
+      {:else}
+        <span class="gone">No longer available</span>
+      {/if}
     </div>
   {/if}
 
@@ -196,6 +255,28 @@
     font-size: 12.5px;
     color: var(--fg-muted);
     margin-right: auto;
+  }
+  .location {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px var(--space-2);
+    padding: 4px 10px 6px 30px;
+    font-size: 12px;
+  }
+  .where {
+    font-family: var(--font-mono);
+    color: var(--fg-muted);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+  .gone {
+    color: var(--fg-faint);
+  }
+  .actions {
+    display: flex;
+    gap: 2px;
+    flex-wrap: wrap;
   }
   .detail {
     border-top: 1px solid var(--border);

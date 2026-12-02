@@ -143,7 +143,7 @@
           {@const partial = partialAt(i)}
           <div class="markdown" {@attach markdownView(seg.text, { partial, caret: last, deferred: last })}></div>
         {:else if seg.kind === "tool"}
-          <ToolCallCard segment={seg} runId={turn.runId} />
+          <ToolCallCard segment={seg} runId={turn.runId} {chatId} />
           {#if !seg.isError}
             {#each artifactRefs(seg.content) as ref (ref.id)}
               <ArtifactView {chatId} {ref} />

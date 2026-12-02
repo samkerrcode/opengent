@@ -48,3 +48,17 @@ export function displayPath(path: string): string {
   if (path.startsWith("\\\\?\\")) return path.slice(4);
   return path;
 }
+
+/** Tools whose completed calls show where the file they wrote is. */
+const LOCATED_TOOLS = new Set(["write_file", "edit_file"]);
+
+/** The relative `path` of a completed, successful `write_file` / `edit_file` call, else null. */
+export function writtenPath(
+  call: Pick<ToolCallInfo, "name" | "tool" | "server" | "arguments">,
+  status: Pick<NativeToolsStatus, "name"> | null,
+  done: boolean,
+): string | null {
+  if (!done || !isBuiltinCall(call, status) || !LOCATED_TOOLS.has(call.tool)) return null;
+  const path = (call.arguments as { path?: unknown } | null)?.path;
+  return typeof path === "string" && path.trim() ? path : null;
+}

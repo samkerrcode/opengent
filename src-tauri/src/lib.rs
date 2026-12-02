@@ -116,6 +116,8 @@ pub fn run() {
             commands::set_native_folder_writable,
             commands::remove_native_folder,
             commands::open_workspace_folder,
+            commands::native_file_location,
+            commands::reveal_native_file,
             commands::list_agents,
             commands::save_agent,
             commands::delete_agent,

@@ -16,6 +16,9 @@ under *Unreleased*.
 
 ### Added
 
+- **Tools**: A finished `write_file` or `edit_file` card shows where the file is on disk, with
+  **Reveal in Finder** / **Show in Explorer**, **Copy path** and **Copy cd command**, so you
+  can run what the model saved. The path is shown only to you, never sent to the model.
 - **Tools**: Models can show charts in a reply. The built-in `create_chart` tool draws a
   line, bar, area, scatter or pie chart below its tool call, from values the model passes
   or, with native tools on, from a CSV, TSV, JSON or JSON Lines file in the workspace. The

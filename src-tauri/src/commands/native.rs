@@ -4,7 +4,8 @@
 use agent_core::domain::ChatId;
 use agent_core::mcp::PermissionScope;
 use agent_core::native::{
-    load_config as load, store_config as store, NativeFolder, NativeToolsStatus, MAX_FOLDERS,
+    config_for_chat, load_config as load, store_config as store, NativeFileLocation, NativeFolder,
+    NativeToolsConfig, NativeToolsStatus, MAX_FOLDERS,
 };
 use agent_core::storage::chats as chats_repo;
 use agent_core::Error;
@@ -209,4 +210,50 @@ pub async fn open_workspace_folder(
     app.opener()
         .open_path(path.display().to_string(), None::<&str>)
         .map_err(|e| Error::Io(format!("couldn't open the workspace folder: {e}")))
+}
+
+/// The chat's run-scope folders (agent's or chat's), loaded fresh for each lookup.
+async fn scope_config(state: &AppState, chat_id: ChatId) -> Result<NativeToolsConfig, Error> {
+    state
+        .services
+        .db
+        .call(move |c| config_for_chat(c, chat_id))
+        .await
+}
+
+/// Where a native tool call's `path` argument lives now, for its tool card. Resolved exactly
+/// like the tools resolve it (workspace + current grants, canonical containment); `None`
+/// when the file, workspace or grant is gone. Never sent to the model.
+#[tauri::command]
+pub async fn native_file_location(
+    state: State<'_, AppState>,
+    chat_id: ChatId,
+    path: String,
+) -> Result<Option<NativeFileLocation>, Error> {
+    let config = scope_config(&state, chat_id).await?;
+    let native = state.services.native.clone();
+    super::blocking(move || Ok(native.locate(chat_id, &config, &path))).await
+}
+
+/// Shows a native tool call's file in the OS file manager. The path is re-resolved here, so
+/// the webview can't ask to reveal anything a tool couldn't have touched.
+#[tauri::command]
+pub async fn reveal_native_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    chat_id: ChatId,
+    path: String,
+) -> Result<(), Error> {
+    let config = scope_config(&state, chat_id).await?;
+    let native = state.services.native.clone();
+    let file = super::blocking(move || {
+        native
+            .resolve_existing(chat_id, &config, &path)
+            .ok_or_else(|| Error::NotFound("that file is no longer available".into()))
+    })
+    .await?;
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .reveal_item_in_dir(file)
+        .map_err(|e| Error::Io(format!("couldn't show the file: {e}")))
 }

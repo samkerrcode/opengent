@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
-import { activeBuiltins, displayPath, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy } from "./native";
+import { activeBuiltins, displayPath, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy, writtenPath } from "./native";
 import { snapshotAccess } from "$features/mcp/permissions";
 
 const status: NativeToolsStatus = {
@@ -80,5 +80,21 @@ describe("displayPath", () => {
     expect(displayPath("/Users/me/Docs")).toBe("/Users/me/Docs");
     expect(displayPath("C:\\Users\\me")).toBe("C:\\Users\\me");
     expect(displayPath("\\\\server\\share")).toBe("\\\\server\\share");
+  });
+});
+
+describe("writtenPath", () => {
+  const call = (tool: string, args: unknown, server = "Native tools") => ({ name: tool, tool, server, arguments: args });
+  it("returns the path of a completed native write or edit", () => {
+    expect(writtenPath(call("write_file", { path: "a.py" }), status, true)).toBe("a.py");
+    expect(writtenPath(call("edit_file", { path: "@proj/x.rs" }), status, true)).toBe("@proj/x.rs");
+  });
+  it("ignores unfinished calls, other tools, MCP look-alikes and bad arguments", () => {
+    expect(writtenPath(call("write_file", { path: "a.py" }), status, false)).toBeNull();
+    expect(writtenPath(call("read_file", { path: "a.py" }), status, true)).toBeNull();
+    expect(writtenPath({ name: "fs__write_file", tool: "write_file", server: "fs", arguments: { path: "a" } }, status, true)).toBeNull();
+    expect(writtenPath(call("write_file", { path: 3 }), status, true)).toBeNull();
+    expect(writtenPath(call("write_file", null), status, true)).toBeNull();
+    expect(writtenPath(call("write_file", { path: "a.py" }), null, true)).toBeNull();
   });
 });
