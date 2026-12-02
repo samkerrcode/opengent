@@ -412,6 +412,25 @@ mod tests {
         }
     }
 
+    /// For commands that must finish: far beyond any shell start-up (a cold PowerShell on a
+    /// busy CI runner takes many seconds), and free when the command is quick.
+    fn finishes() -> Limits {
+        limits(120)
+    }
+
+    /// What a failed assertion shows: how it ended, how long it took, what it printed.
+    fn report(out: &CommandOutcome) -> String {
+        format!(
+            "exit {:?} after {:?}; output:\n{}",
+            out.exit, out.elapsed, out.output
+        )
+    }
+
+    /// Bytes in `path` (0 while it doesn't exist).
+    fn size(path: &std::path::Path) -> u64 {
+        std::fs::metadata(path).map_or(0, |m| m.len())
+    }
+
     async fn sh(command: &str, limits: Limits) -> CommandOutcome {
         let (d, base) = dirs();
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
@@ -438,10 +457,10 @@ mod tests {
                 "echo out; echo err >&2; exit 3",
                 "Write-Output out; [Console]::Error.WriteLine('err'); exit 3",
             ),
-            limits(20),
+            finishes(),
         )
         .await;
-        assert_eq!(out.exit, Exit::Code(3));
+        assert_eq!(out.exit, Exit::Code(3), "{}", report(&out));
         assert!(
             out.output.contains("out") && out.output.contains("err"),
             "{}",
@@ -450,17 +469,17 @@ mod tests {
         assert_eq!(out.omitted, 0);
         assert!(!out.incomplete);
 
-        let ok = sh(pick("true", "$null = 1"), limits(20)).await;
-        assert_eq!(ok.exit, Exit::Code(0));
+        let ok = sh(pick("true", "$null = 1"), finishes()).await;
+        assert_eq!(ok.exit, Exit::Code(0), "{}", report(&ok));
         assert_eq!(ok.output.trim(), "");
 
         // A failing native program's code comes through, as from `bash -c`.
         let failed = sh(
             pick("/bin/bash -c 'exit 7'", "& $env:ComSpec /c exit 7"),
-            limits(20),
+            finishes(),
         )
         .await;
-        assert_eq!(failed.exit, Exit::Code(7));
+        assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
     }
 
     #[tokio::test]
@@ -471,9 +490,10 @@ mod tests {
             "(Get-Location).Path; $env:HOME; $env:USERPROFILE; $env:TEMP",
         );
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let out = run(launch, limits(20), &CancellationToken::new())
+        let out = run(launch, finishes(), &CancellationToken::new())
             .await
             .unwrap();
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         let lines: Vec<&str> = out.output.lines().map(str::trim).collect();
         let shown = |p: &PathBuf| {
             p.display()
@@ -505,9 +525,12 @@ mod tests {
         assert!(!launch
             .env
             .contains_key(std::ffi::OsStr::new("OPENGENT_TEST_SECRET")));
-        let out = run(launch, limits(20), &CancellationToken::new())
+        let out = run(launch, finishes(), &CancellationToken::new())
             .await
             .unwrap();
+        // It must have run: empty output from a timeout would pass every check below.
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(out.output.contains("PATH="), "{}", report(&out));
         assert!(!out.output.contains("hunter2"));
         // Nothing from this (test) process's real environment leaks either, except the
         // allowlist and what the shell sets itself.
@@ -544,49 +567,76 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_tree() {
         let (d, base) = dirs();
-        // A grandchild that would write a marker after the timeout, if it survived.
-        let marker = d.cwd.join("survived");
-        let command = pick(
-            "(sleep 3; echo x > survived) & sleep 30",
-            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 4 127.0.0.1 >NUL & echo x > survived'; Start-Sleep -Seconds 30",
-        );
+        // A grandchild appends to `beat` about once a second for as long as it lives; the
+        // command prints `ready` once it has started it, then outlasts the timeout.
+        let beat = d.cwd.join("beat");
+        let (command, secs) = if cfg!(windows) {
+            (
+                "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','for /l %i in (0,0,1) do @(echo x>>beat & ping -n 2 127.0.0.1 >NUL)'; Write-Output ready; Start-Sleep -Seconds 600",
+                // Room for a cold PowerShell to reach `ready` before the timeout fires.
+                45,
+            )
+        } else {
+            (
+                "(while true; do echo x >> beat; sleep 1; done) & echo ready; sleep 600",
+                3,
+            )
+        };
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
         let started = Instant::now();
-        let out = run(launch, limits(1), &CancellationToken::new())
+        let out = run(launch, limits(secs), &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(out.exit, Exit::TimedOut);
+        assert_eq!(out.exit, Exit::TimedOut, "{}", report(&out));
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
+            started.elapsed() < Duration::from_secs(secs + 15),
+            "{}",
+            report(&out)
         );
-        std::thread::sleep(Duration::from_secs(5));
-        assert!(!marker.exists(), "a grandchild outlived the timeout");
+        // Without `ready`, the timeout may have fired before the grandchild existed.
+        assert!(out.output.contains("ready"), "{}", report(&out));
+        // Give the beat a moment to show up, then check it has stopped.
+        for _ in 0..30 {
+            if size(&beat) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            size(&beat) > 0,
+            "the grandchild never ran: {}",
+            report(&out)
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let after_kill = size(&beat);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(size(&beat), after_kill, "a grandchild outlived the timeout");
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn background_processes_are_stopped_when_the_command_ends() {
         let (d, base) = dirs();
+        // The background process would write `survived` 10 s after it starts. If the run
+        // waited for it, the file would exist by the time `run` returns; if it outlived the
+        // command, it would appear later. Neither depends on how long the shell took to start.
         let marker = d.cwd.join("survived");
         let command = pick(
-            "(sleep 3; echo x > survived) & echo started",
-            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 4 127.0.0.1 >NUL & echo x > survived'; Write-Output started",
+            "(sleep 10; echo x > survived) & echo started",
+            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 11 127.0.0.1 >NUL & echo x > survived'; Write-Output started",
         );
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let started = Instant::now();
-        let out = run(launch, limits(20), &CancellationToken::new())
+        let out = run(launch, finishes(), &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(out.exit, Exit::Code(0));
-        assert!(out.output.contains("started"));
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(out.output.contains("started"), "{}", report(&out));
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "waited for the background process: {:?}",
-            started.elapsed()
+            !marker.exists(),
+            "the run waited for the background process: {}",
+            report(&out)
         );
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(13));
         assert!(
             !marker.exists(),
             "a background process outlived the command"
@@ -623,11 +673,12 @@ mod tests {
                 "Write-Output FIRST; 1..20000 | ForEach-Object { \"line$_\" }; Write-Output LAST",
             ),
             Limits {
-                timeout: Duration::from_secs(60),
                 max_output: 2_000,
+                ..finishes()
             },
         )
         .await;
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         assert!(out.output.starts_with("FIRST"), "{}", &out.output[..40]);
         assert!(out.output.trim_end().ends_with("LAST"));
         assert!(out.omitted > 100_000, "{}", out.omitted);

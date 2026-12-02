@@ -304,7 +304,8 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            timeout: Duration::from_secs(20),
+            // Far beyond a cold shell start on a busy CI runner; free when it's quick.
+            timeout: Duration::from_secs(120),
             max_output: 10_000,
         }
     }
