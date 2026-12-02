@@ -105,6 +105,12 @@ under *Unreleased*.
   reworded sentences (in the patent and warranty sections) are restored. `LICENSE-MIT`
   credits Sam Kerr and the OpenGent contributors.
 
+### Security
+
+- **Platform**: The bundled `cookie` crate (pulled in by Tauri) is updated to 0.18.3 for
+  RUSTSEC-2026-0594 (repeated private-cookie nonces after `fork`). OpenGent was not
+  affected: it doesn't enable or use private cookies and never forks.
+
 ## 0.2.2 — 2026-11-21
 
 ### Fixed
