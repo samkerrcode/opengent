@@ -618,7 +618,8 @@ and 6 significant digits, so small numbers such as 0.00004 never show as 0; belo
 they're written in scientific notation (`4e-8`). The model gets back only the number of
 points, how many are missing, and each series' minimum and maximum (with the same digits),
 not the values. Charts are saved with the chat and
-deleted with it. In the [command line](#command-line-opengent) a chart is reported as a
+deleted with it, or with the reply that shows them when you retry or edit an earlier
+message. In the [command line](#command-line-opengent) a chart is reported as a
 `[chart]` line with those ranges.
 
 **Limits.**

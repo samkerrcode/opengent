@@ -110,6 +110,11 @@ under *Unreleased*.
 - **Chat**: A reply stopped because nobody was listening any more (for example the window
   went away mid-reply) is now saved as stopped rather than interrupted.
 
+- **Tools**: Retrying or editing a message now deletes the charts from the replies it
+  replaces, and a chart from a reply that was stopped or failed before the chart was saved
+  into it is deleted too. Charts like these that are already stored are removed the next
+  time the app or the command line starts.
+
 - **Platform**: `LICENSE-APACHE` now contains the unmodified Apache License 2.0 text; two
   reworded sentences (in the patent and warranty sections) are restored. `LICENSE-MIT`
   credits Sam Kerr and the OpenGent contributors.

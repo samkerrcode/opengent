@@ -517,6 +517,8 @@ pub fn start_turn(
     }
     if let Some(from) = replace_from {
         truncate_from(&tx, chat_id, from)?;
+        // The replaced turns' charts go with them; no run is streaming here (checked above).
+        super::artifacts::sweep_chat(&tx, chat_id)?;
     }
     let user = insert_message(&tx, chat_id, Role::User, blocks, attachment_ids)?;
     let assistant = insert_placeholder(&tx, chat_id, run_id, provider_id, model)?;
@@ -648,6 +650,32 @@ pub fn finalize_assistant_message(
         params![message_id, json(&blocks)?, status.as_str(), usage.map(|u| json(&u)).transpose()?, error, now_ms()],
     )
     .map_err(sql_err)?;
+    if status != MessageStatus::Complete {
+        // A run that stopped between storing an artifact and recording its tool result
+        // leaves the row unreferenced. Best effort: the message is already final, and
+        // startup sweeps whatever this misses.
+        if let Err(e) = sweep_chat_of(conn, message_id) {
+            tracing::warn!(error = %e, "couldn't remove an ended run's unreferenced artifacts");
+        }
+    }
+    Ok(())
+}
+
+fn sweep_chat_of(conn: &Connection, message_id: &str) -> Result<()> {
+    let chat: Option<String> = conn
+        .query_row(
+            "SELECT chat_id FROM messages WHERE id = ?1",
+            params![message_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some(chat) = chat {
+        let chat_id: ChatId = parse_id(chat, "chat")?;
+        if !has_streaming(conn, chat_id)? {
+            super::artifacts::sweep_chat(conn, chat_id)?;
+        }
+    }
     Ok(())
 }
 

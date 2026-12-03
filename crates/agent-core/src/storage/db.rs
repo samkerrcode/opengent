@@ -118,6 +118,12 @@ impl Db {
         if primary {
             migrations::apply(conn)?;
             super::chats::recover_interrupted(conn)?;
+            // Cleanup only: a failure here mustn't keep the database from opening.
+            match super::artifacts::sweep_all(conn) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "removed unreferenced artifacts"),
+                Err(e) => tracing::warn!(error = %e, "couldn't sweep unreferenced artifacts"),
+            }
         } else {
             migrations::require_current(conn)?;
         }
