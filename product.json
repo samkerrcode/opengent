@@ -1,9 +1,10 @@
 {
-  "$comment": "Single source of product identity. displayName may change freely; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration.",
+  "$comment": "Single source of product identity. displayName may change freely; copyright must match the line in LICENSE-MIT; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration.",
   "displayName": "OpenGent",
   "slug": "opengent",
   "dataDirName": ".opengent",
   "identifier": "dev.opengent.desktop",
   "version": "0.3.0",
-  "description": "Model-agnostic desktop agent workbench"
+  "description": "Model-agnostic desktop agent workbench",
+  "copyright": "Copyright (c) 2026 Sam Kerr and the OpenGent contributors"
 }

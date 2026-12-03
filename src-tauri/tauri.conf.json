@@ -50,6 +50,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "../LICENSE-MIT": "licenses/LICENSE-MIT",
+      "../LICENSE-APACHE": "licenses/LICENSE-APACHE"
+    },
     "macOS": {
       "minimumSystemVersion": "12.0"
     },

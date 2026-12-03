@@ -14,6 +14,7 @@ const rules = {
   identifier: /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/,
   version: /^\d+\.\d+\.\d+$/,
   description: /^.{1,200}$/,
+  copyright: /^Copyright \(c\) [ -~]{1,200}$/,
 };
 for (const [key, rule] of Object.entries(rules)) {
   const value = product[key];
@@ -21,6 +22,14 @@ for (const [key, rule] of Object.entries(rules)) {
     console.error(`product.json: invalid "${key}": ${JSON.stringify(value)}`);
     process.exit(1);
   }
+}
+
+// The copyright shown in app metadata must be the one the license is granted under.
+const licenseMit = readFileSync(resolve(root, "LICENSE-MIT"), "utf8");
+const licenseApache = readFileSync(resolve(root, "LICENSE-APACHE"), "utf8");
+if (!licenseMit.split(/\r?\n/).some((line) => line.trim() === product.copyright)) {
+  console.error(`product.json: "copyright" does not match the copyright line in LICENSE-MIT`);
+  process.exit(1);
 }
 
 const tsOut = resolve(root, "src/lib/generated/product.ts");
@@ -40,6 +49,21 @@ writeFileSync(
     )} as const;\n`,
 );
 
+// Installer license (bundle.licenseFile): the NSIS license page and the MSI license dialog
+// show a single file, so it carries both licenses. ASCII with CRLF line endings, because the
+// installers display it as-is (WiX converts it to RTF).
+const rule = "=".repeat(78);
+const licenseText =
+  `${product.displayName} is dual-licensed under the MIT License or the Apache License,\n` +
+  `Version 2.0, at your option. Both licenses follow; copies are also installed with the\n` +
+  `app in its "licenses" folder.\n\n` +
+  `${rule}\n\n${licenseMit.trim()}\n\n${rule}\n\n${licenseApache.trim()}\n`;
+if (!/^[\r\n -~]*$/.test(licenseText)) {
+  console.error("LICENSE-MIT / LICENSE-APACHE: the installer license must be plain ASCII");
+  process.exit(1);
+}
+writeFileSync(resolve(root, "src-tauri/license.txt"), licenseText.replace(/\r?\n/g, "\r\n"));
+
 // Tauri config overlay (merged over src-tauri/tauri.conf.json via `--config`).
 // The merge is JSON Merge Patch (RFC 7396): arrays are replaced wholesale, so the
 // overlay's windows array must carry every window property, not just the overrides.
@@ -56,7 +80,11 @@ writeFileSync(
       version: product.version,
       identifier: product.identifier,
       app: { windows },
-      bundle: { shortDescription: product.description },
+      bundle: {
+        shortDescription: product.description,
+        copyright: product.copyright,
+        licenseFile: "license.txt",
+      },
     },
     null,
     2,

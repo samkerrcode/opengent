@@ -81,6 +81,11 @@ under *Unreleased*.
   replies and tool calls, and replay each turn's encrypted reasoning items from local
   storage so Grok keeps its earlier thinking across turns and tool calls.
 
+- **Platform**: The macOS and Windows installs now include OpenGent's license files
+  (`LICENSE-MIT`, `LICENSE-APACHE`) in a `licenses` folder, the Windows installers show the
+  license before installing, and the app's macOS info and Windows file properties carry the
+  copyright. Notices for third-party dependencies are still to come.
+
 ### Changed
 
 - **Chat**: Deleting a chat also deletes its native tools workspace (the files tools wrote

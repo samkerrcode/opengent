@@ -10,6 +10,7 @@ node_modules
 # Generated from product.json (run `npm run gen:product`)
 /src/lib/generated/product.ts
 /src-tauri/tauri.product.conf.json
+/src-tauri/license.txt
 
 # OS / editor
 .DS_Store
