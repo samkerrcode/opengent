@@ -51,34 +51,40 @@ https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
 ## Highlights
 
 - **Model-agnostic.** Native adapters for OpenAI, Google Gemini, Anthropic and xAI, plus any
-  OpenAI-compatible endpoint — Ollama, LM Studio, vLLM, llama.cpp, OpenRouter, or a
+  OpenAI-compatible endpoint: Ollama, LM Studio, vLLM, llama.cpp, OpenRouter, or a
   self-hosted gateway. Switch models mid-chat. A built-in simulated provider lets you try
-  the app without an account. Bedrock and Hugging Face are on the
+  the app without an account. Hugging Face and Amazon Bedrock are on the
   [roadmap](#native-providers).
-- **Real tools, real permissions.** Connect [MCP](https://modelcontextprotocol.io) servers over
-  stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
-  Each tool is *Allow*, *Ask*, or *Disable*; permissions are enforced in Rust at dispatch,
-  and an *Always allow* grant reverts to *Ask* if the tool's definition changes.
 - **Built-in file tools & per-chat workspace.** Read, list, write and edit files, and preview
   CSV / JSON data, with no MCP server to install. Every chat gets its own private workspace
-  with copies of its attachments, and you can grant folders from your disk — read-only
-  until you confirm read-write. Paths are confined in Rust, so `..`, absolute paths and
-  symlinks can't escape. See [native tools](docs/features.md#native-tools--workspace).
-- **Charts in replies.** Models can show line, bar, area, scatter and pie charts, drawn by
-  the app from validated values — or straight from a CSV / JSON file in the workspace, so
+  with copies of its attachments. You can also grant folders from your disk, which stay
+  read-only until you confirm read-write. Paths are confined in Rust, so `..`, absolute
+  paths and symlinks can't escape. When the model saves a file, you can reveal it in
+  Finder / Explorer or copy its path. See [native tools](docs/features.md#native-tools--workspace).
+- **Shell commands, opt-in.** With your explicit opt-in, models can run commands in the
+  chat's workspace. Each command asks for approval by default, gets a scrubbed environment,
+  and is stopped together with every process it started. OS sandbox backends are on the
+  [roadmap](#proposed-features). See [commands](docs/features.md#commands).
+- **Charts in replies.** Models can show line, bar, area, scatter and pie charts. The app
+  draws them from validated values, or straight from a CSV / JSON file in the workspace, so
   the data never has to pass through the conversation. See [charts](docs/features.md#charts).
-- **Transparent execution.** Every turn shows its real phases — generating, awaiting approval,
-  calling a tool — with inspectable arguments and results. Nothing is simulated or hidden.
+- **Real tools, real permissions.** Connect [MCP](https://modelcontextprotocol.io) servers over
+  stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
+  Each tool is *Allow*, *Ask*, or *Disable*. Permissions are enforced in Rust at dispatch,
+  and an *Always allow* grant reverts to *Ask* if the tool's definition changes.
+- **Command line.** An `opengent` binary lists your models and connections, runs prompts and
+  agents headlessly (pipe in a `git diff`, get plain text or JSON events, under the app's
+  stored permissions), and manages schedules — alongside the app or with it closed. See the
+  [command-line guide](docs/cli.md).
 - **Agents & schedules.** Package a role, default + fallback model, instructions and a tool
   selection into an agent; run it on demand, once, on an interval, or on chosen weekdays,
   with catch-up handling for runs missed while the app was closed.
-- **Command line.** An `opengent` binary lists your models and connections, runs prompts and
-  agents headlessly (plain text or JSON events, under the app's stored permissions), and
-  manages schedules — alongside the app or with it closed. See the
-  [command-line guide](docs/cli.md).
+- **Transparent execution.** Every turn shows its real phases — generating, awaiting approval,
+  calling a tool — with inspectable arguments and results. Nothing is simulated or hidden.
 - **Polished chat.** Token-by-token streaming, sanitized Markdown with code highlighting and
-  KaTeX math, collapsible reasoning blocks, file, image and PDF attachments, search,
-  light / dark themes, and recovery of interrupted runs.
+  KaTeX math, collapsible reasoning blocks, file, image and PDF attachments, search, a
+  light / dark theme override, and recovery of interrupted runs. Models can know the date,
+  your time zone and OS (on by default; turn it off in Settings).
 - **Small, fast, local.** A native app on the OS webview — the Windows installer is under
   7 MB. Data lives in `~/.opengent`, secrets in the macOS Keychain / Windows Credential
   Manager, and there is no telemetry.
@@ -126,8 +132,7 @@ Checksums are in `SHA256SUMS.txt`; see
    Ctrl+, on Windows, then **Providers**) and pick a tile:
    - **Local and free:** *OpenAI-compatible* → the **Ollama** or **LM Studio** preset (presets
      for vLLM / llama.cpp and OpenRouter are included too).
-   - **Hosted:** *OpenAI*, *Anthropic*, *Google Gemini* or *xAI* (from 0.3.0) → paste an API
-     key. Keys go straight to the OS keychain.
+   - **Hosted:** *OpenAI*, *Anthropic*, *Google Gemini* or *xAI* → paste an API key. Keys go straight to the OS keychain.
 3. **Add tools (optional).** Open **Connections** and add MCP servers. You can paste a standard
    `{"mcpServers": {…}}` JSON config. Each tool is *Allow*, *Ask* or *Disable*.
 4. **Turn on file tools (optional).** Enable them in **Settings → Native tools**, then use a
@@ -160,15 +165,14 @@ troubleshooting.
 
 OpenGent is **pre-1.0** and under active development. Installers for macOS and Windows are on
 the [Releases](https://github.com/samkerrcode/opengent/releases) page, and both platforms are
-verified by hand. Phases 0–4 of the [roadmap](#roadmap) are complete and Phase 5 (native
-providers) is in progress. Installers are unsigned until signing and notarization land in Phase 7.
-Versioning and the release process are described in [docs/releasing.md](docs/releasing.md).
+verified by hand. Phases 0–4 of the [roadmap](#roadmap) are complete, and Phase 5 (native
+providers) is in progress. The installers stay unsigned until signing and notarization land in Phase 7
+([#95](https://github.com/samkerrcode/opengent/issues/95),
+[#96](https://github.com/samkerrcode/opengent/issues/96)). Versioning and the release process
+are described in [docs/releasing.md](docs/releasing.md).
 
-This README describes `main`. A few things here are newer than the latest release and ship
-with **0.3.0**: built-in native file tools with a per-chat workspace, charts in replies, the xAI provider, the
-`opengent` command line, the Settings dialog, the light / dark theme setting, and environment
-context for models. The *Unreleased* section of the [changelog](CHANGELOG.md) has the full
-list.
+This README describes `main`. Anything merged since the latest release is listed under
+*Unreleased* in the [changelog](CHANGELOG.md).
 
 ## Roadmap
 
@@ -183,9 +187,9 @@ detailed in [CHANGELOG.md](CHANGELOG.md); shipped features are documented in
 | **2 – Custom/local providers** | OpenAI-compatible Chat Completions streaming, provider/model settings, capability flags, incremental sanitized Markdown, context limits. *First usable chat.* | ✅ Done |
 | **3 – MCP agent** | stdio + Streamable HTTP servers, tool discovery, Allow / Ask / Disable permissions, approval UI, full loop: model → approval → tool → result → model. *Agent alpha.* | ✅ Done |
 | **4 – OAuth** | Browser sign-in (authorization code + PKCE, U2M) and client credentials (M2M) for MCP servers; token lifecycle in the keychain | ✅ Done |
-| **5 – Native providers** | One adapter per vendor protocol, each shipped independently — see [Native providers](#native-providers) | In progress (Gemini, OpenAI, Anthropic, xAI done; Bedrock, Hugging Face next) |
+| **5 – Native providers** | One adapter per vendor protocol, each shipped independently — see [Native providers](#native-providers) | In progress (Gemini, OpenAI, Anthropic, xAI done; Hugging Face, Bedrock next) |
 | **6 – Provider context & caching** | Provider-aware prompt caching (OpenAI `prompt_cache_key`, Anthropic `cache_control`), cross-provider context projection, summarization checkpoints ([#57](https://github.com/samkerrcode/opengent/issues/57)) | |
-| **7 – Release hardening** | Performance profiling, accessibility, export/import, signing & notarization | |
+| **7 – Release hardening** | Performance profiling, accessibility, export/import, signing & notarization ([#95](https://github.com/samkerrcode/opengent/issues/95), [#96](https://github.com/samkerrcode/opengent/issues/96)), third-party notices ([#108](https://github.com/samkerrcode/opengent/issues/108)) | |
 | **8 – Extensions** | Sub-agents, A2A, skills, hooks, model router — through the existing `ModelProvider` / tool / permission seams | |
 
 ### Native providers
@@ -200,8 +204,16 @@ form from Rust (`list_provider_kinds`) — adding one needs no UI changes.
 | **OpenAI** | Responses API (`store: false`) | API key; encrypted reasoning items replayed; reasoning summaries | ✅ Done |
 | **Anthropic** | Messages API | Adaptive thinking, signed thinking-block replay | ✅ Done |
 | **xAI** | Responses API (`store: false`) | API key; Grok models; encrypted reasoning replayed across tool calls | ✅ Done |
-| **AWS Bedrock** | ConverseStream | Feature-gated AWS SDK; IAM / SSO profiles | |
-| **Hugging Face** | Inference Providers (OpenAI-compatible) | Presets on the OpenAI-compatible type | |
+| **Hugging Face** | Inference Providers (OpenAI-compatible) | A preset on the OpenAI-compatible type | Approved ([#86](https://github.com/samkerrcode/opengent/issues/86)) |
+| **Amazon Bedrock** | ConverseStream, plus the OpenAI-compatible Mantle endpoint | Native adapter with SigV4 and the event-stream decoder; IAM / SSO profiles | Designing ([#91](https://github.com/samkerrcode/opengent/issues/91)–[#93](https://github.com/samkerrcode/opengent/issues/93)) |
+| **Azure AI Foundry** | OpenAI-compatible | Presets; API key and Entra ID auth | Designing ([#94](https://github.com/samkerrcode/opengent/issues/94)) |
+| **Databricks AI Gateway** | OpenAI-compatible | Presets; PAT, U2M and M2M auth | Designing ([#90](https://github.com/samkerrcode/opengent/issues/90)) |
+
+The enterprise presets build on shared provider auth: one auth layer for every adapter
+([#83](https://github.com/samkerrcode/opengent/issues/83)), OAuth sign-in for providers
+([#88](https://github.com/samkerrcode/opengent/issues/88),
+[#89](https://github.com/samkerrcode/opengent/issues/89)) and custom headers with keychain
+secrets ([#84](https://github.com/samkerrcode/opengent/issues/84)).
 
 ### Proposed features
 
@@ -212,18 +224,23 @@ numbered phases:
 |---|---|
 | **Encrypted chats** | A lock toggle in the composer prompts for a password. Every message in that chat is encrypted at rest with a strong, ideally quantum-resistant algorithm, and you have to unlock the chat again after navigating away or relaunching. |
 | **Security policies** | A policies menu with configurable data masking. Sensitive values are detected and replaced with placeholder tokens before a prompt leaves the app, the model is told to keep the tokens, and the original values are restored in the response. Each classification (phone numbers, SSN/TIN, email addresses) can be toggled separately. |
-| **Sandboxed runtime & web search** | Building on the native file tools and per-chat workspace: a basic POSIX command set (curl, grep, glob, cat, …) running in an isolated per-chat filesystem (a headless container or an embedded runtime, whichever balances security and performance best), with a domain-allowlist network proxy; and web search over free, configurable sources and APIs. The command runner itself (`run_command`, unsandboxed behind an opt-in) has shipped; the sandbox backends and network proxy remain: [#50](https://github.com/samkerrcode/opengent/issues/50)–[#52](https://github.com/samkerrcode/opengent/issues/52). |
+| **Interactive HTML canvas** | Models write self-contained interactive HTML, such as calculators, simulations and small widgets. It runs in an isolated, network-blocked frame inside the chat, and only when you click **Run preview**; Stop unloads it and Source shows the code. Charts were the first artifact; the canvas is next: [#54](https://github.com/samkerrcode/opengent/issues/54), built in [#114](https://github.com/samkerrcode/opengent/issues/114)–[#117](https://github.com/samkerrcode/opengent/issues/117). |
+| **Sandboxed commands & web search** | `run_command` has shipped behind an opt-in. Next come OS sandbox backends (Seatbelt on macOS [#50](https://github.com/samkerrcode/opengent/issues/50), MXC on Windows [#51](https://github.com/samkerrcode/opengent/issues/51)) and a domain-allowlist network proxy ([#52](https://github.com/samkerrcode/opengent/issues/52)), so commands can run confined by default. After that: web search over free, configurable sources and APIs. |
 | **Image generation** | Text-to-image, with automatic detection of provider models that support it. |
 
-Also being designed in open issues, not yet approved: shipping the command line in the
-release downloads ([#65](https://github.com/samkerrcode/opengent/issues/65)), adding MCP
-servers from the command line ([#62](https://github.com/samkerrcode/opengent/issues/62)),
-publishing `agent-core` as a Rust agent SDK
-([#60](https://github.com/samkerrcode/opengent/issues/60)), and HTML artifacts
-([#54](https://github.com/samkerrcode/opengent/issues/54)).
+Also in open issues, at different stages of design:
+
+- **Install & distribution.** The CLI in the release downloads ([#65](https://github.com/samkerrcode/opengent/issues/65)) and inside the
+  installers ([#97](https://github.com/samkerrcode/opengent/issues/97)); Homebrew ([#101](https://github.com/samkerrcode/opengent/issues/101), [#102](https://github.com/samkerrcode/opengent/issues/102)) and winget ([#103](https://github.com/samkerrcode/opengent/issues/103)); a Linux CLI
+  ([#98](https://github.com/samkerrcode/opengent/issues/98)).
+- **Rust SDK.** Publish the runtime as a public agent SDK ([#60](https://github.com/samkerrcode/opengent/issues/60)) under the names
+  `opengent-core` and `opengent` ([#99](https://github.com/samkerrcode/opengent/issues/99)), released to crates.io from CI ([#100](https://github.com/samkerrcode/opengent/issues/100)).
+- **Command line.** Add MCP servers from the terminal ([#62](https://github.com/samkerrcode/opengent/issues/62)).
 
 Have an idea? Open a [feature or enhancement request](https://github.com/samkerrcode/opengent/issues/new/choose).
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved. Looking for a place to
+start? Try an issue labeled
+[good first issue](https://github.com/samkerrcode/opengent/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 ### Known limitations
 
@@ -235,22 +252,24 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how proposals are approved.
   - *Anthropic* — no Bedrock or Vertex, and no prompt caching until
     [Phase 6](#roadmap).
   - *xAI* — no file search or `previous_response_id` chaining.
-  - Bedrock and Hugging Face adapters arrive during [Phase 5](#native-providers).
+  - Hugging Face and Bedrock arrive during [Phase 5](#native-providers).
 - **Schedules** only fire while the app is open; the command line manages schedules but
   doesn't run them.
-- **Command line.** Not in the release downloads yet (build it from source), and it can't
-  attach files or change providers, connections or permissions.
+- **Command line.** Not in the release downloads yet, so build it from source ([#65](https://github.com/samkerrcode/opengent/issues/65)). It
+  can't attach files or change providers, connections or permissions.
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
   `run_command` has no sandbox yet: commands run only after you opt in, with your account's
-  full permissions (see [Sandboxed runtime](#proposed-features)). Per-tool limits are in the
+  full permissions (see [Sandboxed commands](#proposed-features)). Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.
 - **PDFs** are rendered inside the app's process by the OS renderer, not in a sandboxed
   helper, and the time budget is only checked between pages (see [SECURITY.md](SECURITY.md)).
 - **Attachments** are never deleted from disk, even when their chat is.
+- **Windows PDFs.** Some PDF attachments render blank or incomplete page images on Windows
+  ([#69](https://github.com/samkerrcode/opengent/issues/69)).
 - **Installers** are unsigned, so macOS and Windows warn on first launch (see
-  [Install](#install)).
+  [Install](#install), [#95](https://github.com/samkerrcode/opengent/issues/95), [#96](https://github.com/samkerrcode/opengent/issues/96)).
 - **Testing.** There's no packaged end-to-end UI test; the webview path is verified manually
   with `tauri:dev`.
 
@@ -272,7 +291,8 @@ regularly. In short:
 - Shell commands (`run_command`) have no sandbox yet. They are off until you turn on *Run
   commands without a sandbox* and confirm in a native dialog; then they run with your
   account's privileges, ask for approval by default, get a scrubbed environment, and are
-  stopped with every process they started when they finish or time out.
+  stopped with every process they started when they finish or time out. OS sandbox
+  backends are planned ([#50](https://github.com/samkerrcode/opengent/issues/50), [#51](https://github.com/samkerrcode/opengent/issues/51)).
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk
   encryption). Per-chat encryption is on the [roadmap](#proposed-features).
 
@@ -347,7 +367,9 @@ Svelte UI  ──typed commands / ordered Channel──▶  Tauri host (src-taur
                                              ├── secrets     SecretStore (Keychain / Cred. Manager)
                                              ├── http        shared rustls client
                                              ├── mcp         rmcp client (stdio, Streamable HTTP)
-                                             └── native      built-in file tools, per-chat workspace
+                                             ├── native      built-in file tools, per-chat workspace
+                                             ├── sandbox     run_command launch path, sandbox abstraction
+                                             └── artifacts   create_chart: chart specs, snapshots
 ```
 
 Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):
@@ -380,7 +402,7 @@ Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):
 | `crates/agent-core/` | Runtime library; fully testable without a window |
 | `crates/cli/` | The `opengent` command line (headless runs on the same runtime and data) |
 | `src-tauri/` | Tauri host: `AppState`, IPC commands, scheduler, capabilities, CSP, icons |
-| `src/` | Svelte app: `features/{chat,history,providers,mcp,native,agents,settings}`, `lib/ipc`, `lib/state` |
+| `src/` | Svelte app: `features/{chat,history,providers,mcp,native,artifacts,agents,settings}`, `lib/ipc`, `lib/state` |
 | `src/lib/generated/bindings/` | TypeScript types generated from Rust DTOs by ts-rs (committed; CI checks drift) |
 | `scripts/dev/` | Mock OpenAI (Chat Completions + Responses), Gemini, Anthropic and MCP servers for local testing |
 | `docs/` | Feature guide, command-line guide, release & versioning policy, and branding assets |
