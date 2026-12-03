@@ -52,6 +52,12 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
+- `src-tauri/src/isolation` – webview hardening for isolated (model-authored) frames. Every webview window must be
+  built through `isolation::build` (`window::create_main` builds `main` in code; it isn't in `tauri.conf.json`):
+  navigation guard (`navigation_allowed`, the one allow list — add anything newly embedded there), macOS WebKit SPIs
+  (WebRTC, DNS prefetch, server preconnect off on a persistent data store), WebView2 dead-end proxy +
+  `RTC*` removal + raw subframe/external-scheme hooks. `IsolationStatus` (`get_isolation_status`) is confirmed
+  once at startup; anything unconfirmed is `Unavailable` and model-authored HTML must not run.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
   First-party arg parsing, no new deps. It shares the data root with a running app: every host opens the database with
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need

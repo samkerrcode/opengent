@@ -1,11 +1,22 @@
-//! Sizes the main window to the monitor it opens on. The window starts hidden
-//! (`"visible": false` in `tauri.conf.json`) so it can be resized and centred before the first
-//! paint, then is always shown — even if sizing fails.
+//! Builds the main window and sizes it to the monitor it opens on. The window starts hidden
+//! so it can be resized and centred before the first paint, then is always shown — even if
+//! sizing fails.
 
+use agent_core::config::product;
 use agent_core::settings::Theme;
-use tauri::{App, LogicalSize, Manager, PhysicalPosition, Runtime, WebviewWindow};
+use tauri::{
+    App, LogicalSize, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
-/// Minimum outer size in logical pixels; mirrors `minWidth`/`minHeight` in `tauri.conf.json`.
+use crate::isolation::{self, Isolation};
+
+/// The main window's label; capabilities (`capabilities/main.json`) are granted to it.
+pub const MAIN_LABEL: &str = "main";
+/// Size before [`fit_and_show`] fits the window to its monitor, in logical pixels.
+const INITIAL_WIDTH: f64 = 1280.0;
+const INITIAL_HEIGHT: f64 = 820.0;
+/// Minimum outer size in logical pixels.
 const MIN_WIDTH: f64 = 900.0;
 const MIN_HEIGHT: f64 = 600.0;
 /// Share of the monitor's work area the window opens at, per dimension.
@@ -33,11 +44,27 @@ fn fit(work_width: f64, work_height: f64) -> Fit {
     }
 }
 
+/// Builds the main window, hidden, through the hardened webview builder. Built in code rather
+/// than in `tauri.conf.json` because the webview needs settings the config file can't express
+/// (see `isolation`).
+pub fn create_main(app: &App, isolation: &Isolation) -> tauri::Result<WebviewWindow> {
+    let builder = WebviewWindowBuilder::new(app.handle(), MAIN_LABEL, WebviewUrl::default())
+        .title(product().display_name)
+        .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
+        .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+        .resizable(true)
+        .center()
+        .visible(false);
+    #[cfg(windows)]
+    let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+    isolation::build(app.handle(), builder, isolation)
+}
+
 /// Applies the Settings → Appearance theme to the main window. `System` clears the override
 /// so the window follows the OS again. The window's theme is what the webview reports as
 /// `prefers-color-scheme`, so every scheme-dependent style and image follows it.
 pub fn apply_theme<R: Runtime, M: Manager<R>>(manager: &M, theme: Theme) {
-    let Some(window) = manager.get_webview_window("main") else {
+    let Some(window) = manager.get_webview_window(MAIN_LABEL) else {
         return;
     };
     let theme = match theme {
@@ -51,7 +78,7 @@ pub fn apply_theme<R: Runtime, M: Manager<R>>(manager: &M, theme: Theme) {
 }
 
 pub fn fit_and_show<R: Runtime>(app: &App<R>) {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = app.get_webview_window(MAIN_LABEL) else {
         return;
     };
     if let Err(err) = fit_to_monitor(&window) {
