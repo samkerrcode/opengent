@@ -104,6 +104,9 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
+  limit on high-DPI displays.
+
 - **Tools**: Clicking a button in the ⚒ Tools menu, such as a connection's expand arrow, no
   longer sends the message you were typing.
 

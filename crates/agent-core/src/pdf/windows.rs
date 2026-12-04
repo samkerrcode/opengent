@@ -4,7 +4,7 @@
 
 use windows::core::{Error as WinError, Result as WinResult, HRESULT};
 use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
-use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder};
+use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder, BitmapInterpolationMode};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::UI::Color;
@@ -99,14 +99,16 @@ fn render_page(
 ) -> Result<PageImage> {
     let page = doc.GetPage(index).map_err(|_| corrupt())?;
     let result = (|| {
-        // `Size` is the page as displayed. Both destination edges are set so the bitmap
-        // can never exceed the target on either axis.
+        // `Size` is the page as displayed. Request the target dimensions from
+        // Windows.Data.Pdf, then inspect and enforce the encoded dimensions in
+        // `constrain_png()` because high-DPI systems may return a larger bitmap.
         let size = page.Size().map_err(|_| corrupt())?;
         let (width, height, _) = target
             .fit(size.Width.into(), size.Height.into())
             .ok_or_else(corrupt)?;
         let win = |e: WinError| failed(e.code());
         let png = render_png(&page, width, height).map_err(win)?;
+        let png = constrain_png(png, width, height).map_err(win)?;
         let bytes = read_all(&png).map_err(win)?;
         if bytes.len() <= opts.jpeg_over_bytes {
             return Ok(PageImage {
@@ -122,6 +124,38 @@ fn render_page(
     })();
     let _ = page.Close();
     result
+}
+
+/// WinRT can return a bitmap larger than its requested destination on high-DPI systems.
+/// Inspect the encoded result and use the OS imaging pipeline to downsample only when
+/// needed, before storing it or re-encoding it as JPEG.
+fn constrain_png(
+    png: InMemoryRandomAccessStream,
+    width: u32,
+    height: u32,
+) -> WinResult<InMemoryRandomAccessStream> {
+    png.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&png)?.join()?;
+    let (pixel_width, pixel_height) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
+    if (width, height) == (pixel_width, pixel_height) {
+        return Ok(png);
+    }
+
+    // Transcoding applies BitmapTransform inside Windows Imaging Component, avoiding a
+    // full decoded pixel buffer in application memory. Keep PNG as the intermediate;
+    // the existing size threshold can still select JPEG afterward.
+    let out = InMemoryRandomAccessStream::new()?;
+    let encoder = BitmapEncoder::CreateForTranscodingAsync(&out, &decoder)?.join()?;
+    let transform = encoder.BitmapTransform()?;
+    transform.SetScaledWidth(width)?;
+    transform.SetScaledHeight(height)?;
+    transform.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
+    encoder.FlushAsync()?.join()?;
+    drop(transform);
+    drop(encoder);
+    drop(decoder);
+    out.Seek(0)?;
+    Ok(out)
 }
 
 fn render_png(page: &PdfPage, width: u32, height: u32) -> WinResult<InMemoryRandomAccessStream> {
