@@ -36,7 +36,9 @@ It's built to be equally at home on a personal machine and in a business setting
   tool with *Allow / Ask / Disable* permissions enforced below the UI, and build reusable
   **agents** that run on schedules. The source is open, auditable, and permissively licensed.
 
-https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
+https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
+
+
 
 <p align="center">
   <a href="#install">Install</a> ·
