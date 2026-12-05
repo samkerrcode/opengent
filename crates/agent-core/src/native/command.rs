@@ -16,9 +16,10 @@ use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, She
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-/// How a sandbox refusal reads in a command's output (`EPERM`).
-const SANDBOX_DENIAL: &str = "Operation not permitted";
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
+/// How a sandbox refusal reads in a command's output (`EPERM`). Matched anywhere in the
+/// output, so a command that merely prints it gets the note too; the note is worded for that.
+const SANDBOX_DENIAL: &str = "Operation not permitted";
 
 #[cfg(windows)]
 const DESCRIPTION: &str = "Run a PowerShell command (Windows PowerShell 5.1, no profile, \

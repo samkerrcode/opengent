@@ -295,8 +295,8 @@ regularly. In short:
   contents a tool reads are sent to your model provider, like the rest of the chat.
 - Shell commands (`run_command`) ask for approval by default, get a scrubbed environment,
   and are stopped with every process they started when they finish or time out. On macOS
-  they run in a deny-by-default Seatbelt sandbox: they read only system locations, the
-  workspace and granted folders, write only to the workspace and read-write folders, and
+  they run in a deny-by-default Seatbelt sandbox: they read only system locations (not the
+  machine's data folders among them), the workspace and granted folders, write only to the workspace and read-write folders, and
   have no network. Where no sandbox is available (Windows, for now: [#51](https://github.com/samkerrcode/opengent/issues/51)) they are off
   until you turn on *Run commands without a sandbox* and confirm in a native dialog; then
   they run with your account's privileges.

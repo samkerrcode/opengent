@@ -60,8 +60,11 @@ matter:
   per-chat encryption is a planned feature.
 - Attacks that need an already-compromised user account or a malicious local administrator.
 - What the macOS sandbox allows by design: reading system locations (`/System`, `/Library`,
-  `/Applications`, `/usr`, `/opt`, `/etc` and the like), hardware and OS facts, and the
-  command lines of your other processes (macOS doesn't let Seatbelt hide them). Seatbelt is
+  `/Applications`, `/usr`, `/opt`, `/etc` and the like, except the data folders
+  [listed in docs/features.md](docs/features.md#the-macos-sandbox)), hardware and OS facts,
+  the command lines of your other processes (macOS doesn't let Seatbelt hide them), whether
+  a path outside the sandbox exists (`stat` fails differently for a missing and a refused
+  path), and the list of services running in your session (`launchctl print gui/<uid>`). Seatbelt is
   undocumented and `sandbox-exec` is deprecated by Apple; a macOS release that changes them
   is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)), and a kernel
   bug that breaks Seatbelt itself is Apple's to fix (report it to us too).

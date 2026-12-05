@@ -39,7 +39,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
   `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
-  the profile text; probe runs a test command and checks a deny-all profile stops one). Other platforms get
+  the profile text; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
+  would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Other platforms get
   `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
 - `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the

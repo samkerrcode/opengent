@@ -134,12 +134,8 @@ impl AppState {
         install_grant_hook(&mcp, &db, app);
         prune_orphaned_scopes(&mcp, &db);
         let native = Arc::new(NativeTools::new(&data_root));
-        // The sandbox probe starts test processes; run it now, off the main thread, rather
-        // than in the first (synchronous) status request.
-        let warm = native.clone();
-        std::thread::spawn(move || {
-            warm.sandbox().probe();
-        });
+        // Rather than in the first (synchronous) status request.
+        native.warm_sandbox();
         // Only when alone: a CLI started alongside could be creating a chat right now.
         if process_lock.was_alone() {
             prune_orphaned_workspaces(&native, &db);

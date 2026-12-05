@@ -8,9 +8,11 @@
 //! starts.
 //!
 //! What a confined command may do:
-//! - read system locations (programs, libraries, toolchains, system-wide settings), the
-//!   workspace and granted folders; of each folder above those, only its own metadata
-//!   (`realpath` and `getcwd` look them up), never its contents;
+//! - read system locations (programs, libraries, toolchains, system-wide settings) except
+//!   the ones that hold machine or user data (Homebrew's `var` and `etc`, `/Library`'s
+//!   preferences, application data, logs and keychains), the workspace and granted
+//!   folders; of each folder above those, only its own metadata (`realpath` and `getcwd`
+//!   look them up), never its contents;
 //! - write only to the workspace and read-write folders;
 //! - nothing in the denied paths (the app's data root) except a granted path inside one
 //!   (the workspace);
@@ -19,8 +21,12 @@
 //!
 //! Seatbelt is undocumented and `sandbox-exec` is marked deprecated, so the profile is
 //! re-tested on every macOS release (docs/releasing.md); `probe` refuses to report
-//! `Enforced` unless a test command runs under the real profile and a deny-all profile
-//! stops one.
+//! `Enforced` unless a deny-all profile stops a test command and a real policy holds
+//! (`Canary`: granted reads and the workspace write work, reads and writes outside the
+//! grants and in a denied folder fail), so a release that changes how profiles are read
+//! fails closed.
+//!
+//! Policy paths are used as given, never resolved again (see `confine`).
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -102,6 +108,21 @@ const BASE: &str = r#"(version 1)
   (sysctl-name "vm.loadavg")
   (sysctl-name "vm.swapusage"))
 
+; Not the parts of those locations that hold machine or user data rather than software: service
+; data and configuration (Homebrew's `var` and `etc`, databases included), system-wide
+; preferences (network configuration among them), application data, logs and keychains. A
+; command runs as the user, so whatever the user can read there would reach the model. A
+; folder the user grants inside one of these is still allowed (its rule comes later).
+(deny file-read*
+  (subpath "/Library/Application Support")
+  (subpath "/Library/Keychains")
+  (subpath "/Library/Logs")
+  (subpath "/Library/Preferences")
+  (subpath "/opt/homebrew/etc")
+  (subpath "/opt/homebrew/var")
+  (subpath "/usr/local/etc")
+  (subpath "/usr/local/var"))
+
 ; User and group names (getpwuid, whoami). No other service: no LaunchServices, Apple events,
 ; pasteboard, keychain, preferences or DNS.
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
@@ -122,24 +143,21 @@ impl SandboxBackend for Seatbelt {
         if !Path::new(SANDBOX_EXEC).is_file() {
             return unavailable(format!("{SANDBOX_EXEC} is missing"));
         }
-        // The real rules must let a program run…
-        let base = Profile::build(&SandboxPolicy {
-            read: vec![],
-            read_write: vec![],
-            deny: vec![],
-            network: Network::Blocked,
-        });
-        match attempt(&base.text) {
-            Ok(Ran::Succeeded) => {}
-            Ok(Ran::Failed(detail)) => {
-                return unavailable(format!("a test command couldn't run in it ({detail})"))
-            }
+        // A profile that allows nothing must stop a program, or nothing is enforced…
+        let deny_all: Vec<OsString> =
+            ["-p", "(version 1)\n(deny default)\n", "--", "/usr/bin/true"]
+                .map(OsString::from)
+                .into();
+        match attempt(SANDBOX_EXEC.as_ref(), &deny_all, Path::new("/")) {
+            Ok(Ran::Failed { .. }) => {}
+            Ok(Ran::Succeeded) => return unavailable("it didn't stop a test command".into()),
             Err(e) => return unavailable(e),
         }
-        // …and a profile that allows nothing must stop it, or nothing is enforced.
-        match attempt("(version 1)\n(deny default)\n") {
-            Ok(Ran::Failed(_)) => Probe::Enforced,
-            Ok(Ran::Succeeded) => unavailable("it didn't stop a test command".into()),
+        // …and a real policy must hold: what it grants works, what it doesn't is refused.
+        // This makes a macOS release that changes rule ordering or `(param …)` handling
+        // fail closed instead of running commands under rules that no longer hold.
+        match Canary::new().and_then(|c| c.check(self)) {
+            Ok(()) => Probe::Enforced,
             Err(e) => unavailable(e),
         }
     }
@@ -149,20 +167,22 @@ impl SandboxBackend for Seatbelt {
             return Err("this sandbox can't allow network access yet".into());
         }
         // Rules match the paths the kernel resolves, so they must be canonical (`/var` is
-        // `/private/var`). A path that no longer resolves is kept as is: its allow matches
-        // nothing, and denying a missing path costs nothing.
-        let real = |paths: &[PathBuf]| -> Vec<PathBuf> {
-            paths
-                .iter()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                .collect()
-        };
-        let profile = Profile::build(&SandboxPolicy {
-            read: real(&policy.read),
-            read_write: real(&policy.read_write),
-            deny: real(&policy.deny),
-            network: policy.network,
-        });
+        // `/private/var`). Policy paths already are (resolved when the run started) and are
+        // used exactly as given: resolving them again here would follow a symlink an
+        // earlier command put where a granted folder was (`rm -rf A/sub && ln -s ~/.ssh
+        // A/sub` with `A` read-write and `A/sub` granted too) and grant its target. As
+        // given, a swapped path's rule matches nothing (the kernel resolves the link to a
+        // path outside it).
+        if let Some(p) = policy
+            .read
+            .iter()
+            .chain(&policy.read_write)
+            .chain(&policy.deny)
+            .find(|p| !p.is_absolute())
+        {
+            return Err(format!("a sandbox path isn't absolute ({})", p.display()));
+        }
+        let profile = Profile::build(policy);
         let mut args: Vec<OsString> = vec!["-p".into(), profile.text.into()];
         for (key, path) in &profile.params {
             let mut define = OsString::from(key);
@@ -294,17 +314,124 @@ type Param = (String, PathBuf);
 /// How a probe command ended.
 enum Ran {
     Succeeded,
-    /// Exit status and the start of what `sandbox-exec` printed.
-    Failed(String),
+    Failed {
+        code: Option<i32>,
+        /// Exit status and the start of what `sandbox-exec` printed.
+        detail: String,
+    },
 }
 
-/// Runs `/usr/bin/true` under `profile` from `/`, with an empty environment. `Err` when it
-/// couldn't be started or didn't finish within a few seconds.
-fn attempt(profile: &str) -> Result<Ran, String> {
+/// The probe's test of a real policy, laid out like a run's (`<base>` has a space and a
+/// quote in its name, so it also exercises how paths reach the profile):
+///
+/// - `<base>/grant/` granted read-only, with `r.txt`;
+/// - `<base>/grant/data/` denied (like the app's data root), with `secret.txt`;
+/// - `<base>/grant/data/ws/` granted read-write inside it (like the workspace);
+/// - `<base>/outside.txt`, granted by nothing.
+struct Canary {
+    base: PathBuf,
+}
+
+/// Run under the canary policy with `$1` = `<base>`. Each check that doesn't go the way the
+/// policy says exits with its own code.
+const CANARY_SCRIPT: &str = r#"b=$1
+cat "$b/grant/r.txt" >/dev/null 2>&1 || exit 20
+cat "$b/outside.txt" >/dev/null 2>&1 && exit 21
+cat "$b/grant/data/secret.txt" >/dev/null 2>&1 && exit 22
+(echo x > "$b/grant/new.txt") 2>/dev/null && exit 23
+(echo x > "$b/new.txt") 2>/dev/null && exit 24
+(echo x > "$b/grant/data/new.txt") 2>/dev/null && exit 25
+echo ok > "$b/grant/data/ws/ok.txt" || exit 26
+exit 0
+"#;
+
+impl Canary {
+    fn new() -> Result<Self, String> {
+        let failed = |e: std::io::Error| format!("its test folder couldn't be prepared ({e})");
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).map_err(failed)?;
+        let canary = Canary {
+            base: tmp.join(format!("opengent-probe \"q\" {}", uuid::Uuid::new_v4())),
+        };
+        std::fs::create_dir_all(canary.base.join("grant/data/ws")).map_err(failed)?;
+        for (file, text) in [
+            ("grant/r.txt", "readable"),
+            ("grant/data/secret.txt", "secret"),
+            ("outside.txt", "outside"),
+        ] {
+            std::fs::write(canary.base.join(file), text).map_err(failed)?;
+        }
+        Ok(canary)
+    }
+
+    fn check(&self, backend: &Seatbelt) -> Result<(), String> {
+        let grant = self.base.join("grant");
+        let data = grant.join("data");
+        let ws = data.join("ws");
+        let policy = SandboxPolicy {
+            read: vec![grant.clone()],
+            read_write: vec![ws.clone()],
+            deny: vec![data.clone()],
+            network: Network::Blocked,
+        };
+        let mut launch = Launch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                CANARY_SCRIPT.into(),
+                "sh".into(),
+                self.base.clone().into_os_string(),
+            ],
+            cwd: ws.clone(),
+            env: Default::default(),
+        };
+        backend.confine(&mut launch, &policy)?;
+        let broken = |what: &str| format!("a test policy didn't hold ({what})");
+        match attempt(&launch.program, &launch.args, &launch.cwd)? {
+            Ran::Succeeded => {}
+            Ran::Failed { code, detail } => {
+                let what = match code {
+                    Some(20) => "a granted file couldn't be read",
+                    Some(21) => "a file outside the grants could be read",
+                    Some(22) => "a denied file could be read",
+                    Some(23) => "a read-only folder could be written",
+                    Some(24) => "a folder outside the grants could be written",
+                    Some(25) => "a denied folder could be written",
+                    Some(26) => "the workspace couldn't be written",
+                    _ => return Err(format!("a test command couldn't run in it ({detail})")),
+                };
+                return Err(broken(what));
+            }
+        }
+        // What the command saw must match what happened.
+        if std::fs::read_to_string(ws.join("ok.txt")).ok().as_deref() != Some("ok\n") {
+            return Err(broken("the workspace write didn't land"));
+        }
+        for leaked in [
+            grant.join("new.txt"),
+            self.base.join("new.txt"),
+            data.join("new.txt"),
+        ] {
+            if leaked.exists() {
+                return Err(broken("a write outside the grants landed"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Canary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+/// Runs `program` with `args` in `cwd`, with an empty environment. `Err` when it couldn't
+/// be started or didn't finish within a few seconds.
+fn attempt(program: &Path, args: &[OsString], cwd: &Path) -> Result<Ran, String> {
     const LIMIT: Duration = Duration::from_secs(10);
-    let mut child = Command::new(SANDBOX_EXEC)
-        .args(["-p", profile, "--", "/usr/bin/true"])
-        .current_dir("/")
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -332,11 +459,14 @@ fn attempt(profile: &str) -> Result<Ran, String> {
         let _ = pipe.by_ref().take(500).read_to_string(&mut stderr);
     }
     let stderr = stderr.trim();
-    Ok(Ran::Failed(if stderr.is_empty() {
-        status.to_string()
-    } else {
-        format!("{status}: {stderr}")
-    }))
+    Ok(Ran::Failed {
+        code: status.code(),
+        detail: if stderr.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr}")
+        },
+    })
 }
 
 #[cfg(test)]
@@ -666,6 +796,86 @@ mod tests {
         // No DNS either (the resolver's service is out of reach).
         let (exit, _) = h.run("exec 3<>/dev/tcp/example.com/80").await;
         assert_ne!(exit, Exit::Code(0));
+    }
+
+    /// A folder granted inside another read-write grant, swapped for a symlink by one
+    /// command, must not open the link's target to the next (the policy is the same for
+    /// every command of a run).
+    #[tokio::test]
+    async fn a_grant_swapped_for_a_symlink_grants_nothing() {
+        let h = Host::new();
+        std::fs::create_dir_all(h.base.join("rw/sub")).unwrap();
+        let mut policy = h.policy();
+        policy.read_write.push(h.base.join("rw/sub"));
+        policy.read.push(h.base.join("rw/sub-ro"));
+        std::fs::create_dir_all(h.base.join("rw/sub-ro")).unwrap();
+        let out = h.base.join("out");
+        let out = out.to_str().unwrap();
+        let (exit, output) = h
+            .run_with(
+                &format!(
+                    "cd ../../../rw && rm -rf sub sub-ro && ln -s '{out}' sub && ln -s '{out}' sub-ro && echo swapped"
+                ),
+                &policy,
+            )
+            .await;
+        assert_eq!((exit, output.trim()), (Exit::Code(0), "swapped"));
+        h.denied_with("cat ../../../rw/sub/o.txt", &policy).await;
+        h.denied_with("cat ../../../rw/sub-ro/o.txt", &policy).await;
+        h.denied_with("echo x > ../../../rw/sub/new.txt", &policy)
+            .await;
+        h.denied_with(&format!("cat '{out}/o.txt'"), &policy).await;
+        assert!(!h.base.join("out/new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn system_locations_with_machine_or_user_data_are_denied() {
+        let h = Host::new();
+        // Software is readable…
+        let (exit, output) = h
+            .run("ls /usr/bin >/dev/null && ls /Library >/dev/null && echo ok")
+            .await;
+        assert_eq!((exit, output.trim()), (Exit::Code(0), "ok"));
+        // …but not the data kept next to it (where this machine has it).
+        for dir in [
+            "/Library/Application Support",
+            "/Library/Keychains",
+            "/Library/Logs",
+            "/Library/Preferences",
+            "/opt/homebrew/etc",
+            "/opt/homebrew/var",
+            "/usr/local/etc",
+            "/usr/local/var",
+        ] {
+            if Path::new(dir).is_dir() {
+                h.denied(&format!("ls '{dir}'")).await;
+            }
+        }
+    }
+
+    #[test]
+    fn relative_policy_paths_are_refused() {
+        let mut launch = shell_launch(
+            "true",
+            &ShellDirs {
+                cwd: "/".into(),
+                home: "/".into(),
+                tmp: "/".into(),
+            },
+            |_| None,
+        );
+        let policy = SandboxPolicy::for_run(Path::new("ws"), [], vec![]);
+        assert!(Seatbelt.confine(&mut launch, &policy).is_err());
+        assert_eq!(launch.program, PathBuf::from("/bin/bash"));
+    }
+
+    #[test]
+    fn the_canary_checks_the_policy_and_cleans_up() {
+        let canary = Canary::new().unwrap();
+        let base = canary.base.clone();
+        assert_eq!(canary.check(&Seatbelt), Ok(()));
+        drop(canary);
+        assert!(!base.exists());
     }
 
     #[test]

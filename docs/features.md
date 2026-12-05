@@ -588,7 +588,7 @@ and allow only:
 
 | | Allowed |
 |---|---|
-| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data; the workspace; the folders you granted |
+| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
 | Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
 | Network | None: no internet, no local servers, no DNS |
@@ -597,7 +597,12 @@ and allow only:
 Everything else is refused with *Operation not permitted*: your home folder and other
 users' folders, `/Volumes`, shared temporary folders, other apps' services (no Finder,
 clipboard, keychain, Apple events or `open`), and programs that run as another user
-(`sudo`, `ps`, `top`). Every process a command starts stays inside the same sandbox, also
+(`sudo`, `ps`, `top`). Within the system locations, the folders that hold this Mac's data
+rather than software are refused as well: `/Library/Application Support`,
+`/Library/Preferences` (network configuration among it), `/Library/Logs`,
+`/Library/Keychains`, and Homebrew's `etc` and `var` (`/opt/homebrew/…` and `/usr/local/…`:
+service configuration and data, such as a local database's files). A folder you grant inside
+one of them is still allowed. Every process a command starts stays inside the same sandbox, also
 after it exits. Of the folders above the workspace and granted folders, a command can see
 only the folders themselves (as `pwd` and `realpath` need), not what's in them.
 
@@ -606,8 +611,10 @@ workspace's private `.home`, not your home folder. When the sandbox refuses some
 result says so. Asked about files elsewhere (say, a folder on your Desktop), a model should
 ask you to grant that folder in the ⚒ Tools menu rather than try command after command.
 
-Before the first command, the app checks once that the sandbox starts a program and blocks
-one. If that fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
+Before the first command, the app checks once that the sandbox works: that it blocks a
+program outright, and that a test layout like a real chat's holds (a granted file can be
+read, the workspace written; a file outside the grants, a file in a denied folder and a
+read-only folder can't be read or written). If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
 *Unavailable* with the reason, and commands fall back to the opt-in above. A command is
 never run unsandboxed while the sandbox is on.
 
@@ -630,7 +637,10 @@ A process that detaches itself from its process group (for example with `setsid`
 escapes the stop at the end; its later output is reported missing (on macOS it stays
 sandboxed). A sandboxed command can still read system-wide files under the locations listed
 above and the command lines (not the environment) of your other running programs, which
-macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. `PATH` is the app's own:
+macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. It can
+also tell whether a path outside the sandbox exists (a missing one reads *No such file*, an
+existing one *Operation not permitted*), though not what it contains, and `launchctl print
+gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
 
