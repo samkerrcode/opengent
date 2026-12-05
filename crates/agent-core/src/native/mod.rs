@@ -42,7 +42,7 @@ pub use location::NativeFileLocation;
 
 /// Reserved server id of the built-in file tools in permission scopes.
 pub const NATIVE_SERVER_ID: &str = "builtin:native";
-/// Reserved server id of the built-in artifact tools (`create_chart`) in permission scopes.
+/// Reserved server id of the built-in artifact tools (`show_chart`) in permission scopes.
 pub const ARTIFACTS_SERVER_ID: &str = "builtin:artifacts";
 /// How the built-in tools are labeled to the user and the model.
 pub const NATIVE_DISPLAY_NAME: &str = "Native tools";
@@ -55,7 +55,8 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "list_files",
     "preview_data",
     "run_command",
-    "create_chart",
+    "show_chart",
+    "show_canvas",
 ];
 
 /// Every native tool, in the order Settings and the Tools menu list them: the file tools,

@@ -41,7 +41,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   Ships only `NullBackend`; platform backends plug in at `Sandbox::platform`. No `crate::` deps, so it builds
   without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
-- `crates/agent-core/src/artifacts` – `create_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
+- `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a
   text summary plus an `{"type":"artifact",id,kind,version,title}` part that providers never see, `cap_result_with`
@@ -105,8 +105,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `node scripts/dev/mock-openai-server.mjs` – fake OpenAI server for manual UI testing (`/v1`, models `mock-fast`, `mock-slow`,
   `mock-vision`, `mock-reasoning`; API key `bad` triggers a 401). Serves Chat Completions (OpenAI-compatible type) and the
   Responses API (OpenAI type); the latter rejects requests with `store` ≠ false, item ids, strict-incompatible tools or
-  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool create_chart" sends a valid inline
-  chart and "use tool create_chart from <file> [x] [y]" charts a workspace file. Responses round trip:
+  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool show_chart" sends a valid inline
+  chart and "use tool show_chart from <file> [x] [y]" charts a workspace file. Responses round trip:
   `OPENGENT_TEST_OPENAI_API_KEY=x OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL=http://localhost:8787/v1
   OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_lists`
   (drop the base URL/model for real OpenAI). xAI speaks the same protocol, so its live test

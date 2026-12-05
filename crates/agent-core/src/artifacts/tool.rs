@@ -1,21 +1,52 @@
-//! `create_chart`: validates a chart from inline series or a table file and returns the spec
+//! `show_chart`: validates a chart from inline series or a table file and returns the spec
 //! to store. The tool plumbing (policies, storage, the result parts) is in `native::host`.
+
+use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
 use super::chart::{
     self, ChartPoint, ChartSeries, ChartSource, ChartSpec, ChartX, MAX_FILE_ROWS, MAX_SERIES,
 };
-use crate::domain::ToolAccess;
+use crate::domain::{ToolAccess, ToolPolicy};
 use crate::native::files::{read_text, ToolDef, MAX_PREVIEW_BYTES};
 use crate::native::paths::{Access, Roots};
 use crate::native::preview::{self, ColumnsError, Format, XCell};
 
-pub const CREATE_CHART: &str = "create_chart";
+pub const SHOW_CHART: &str = "show_chart";
+
+/// Names artifact tools shipped under before, with their current names. Policies stored by
+/// tool name (Settings, a chat's overrides, an agent's permissions) are read under the
+/// current name, so a tool the user set to Ask or Block keeps that policy across a rename.
+/// Stored chat history keeps the old names; replaying it needs no mapping.
+const RENAMED: &[(&str, &str)] = &[("create_chart", SHOW_CHART)];
+
+/// Moves policies stored under an old artifact tool name to its current name. An entry
+/// already stored under the current name wins.
+pub(crate) fn migrate_renamed_policies(policies: &mut BTreeMap<String, ToolPolicy>) {
+    for (old, new) in RENAMED {
+        if let Some(policy) = policies.remove(*old) {
+            policies.entry((*new).to_owned()).or_insert(policy);
+        }
+    }
+}
+
+/// Renames old artifact tool names in a list of tool names, keeping it free of duplicates.
+pub(crate) fn migrate_renamed_names(names: &mut Vec<String>) {
+    for (old, new) in RENAMED {
+        if let Some(i) = names.iter().position(|n| n == old) {
+            if names.iter().any(|n| n == new) {
+                names.remove(i);
+            } else {
+                names[i] = (*new).to_owned();
+            }
+        }
+    }
+}
 
 pub(crate) const TOOLS: [ToolDef; 1] = [ToolDef {
-    name: CREATE_CHART,
-    title: "Create chart",
+    name: SHOW_CHART,
+    title: "Show chart",
     description: "Show the user a chart (line, bar, area, scatter or pie) below this call. \
         Pass the values inline as `series`, or, when offered, name a CSV/TSV/JSON/JSON Lines \
         file with `data_file`, `x_column` and `y_columns` so the data never has to pass \

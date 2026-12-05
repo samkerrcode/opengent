@@ -629,9 +629,9 @@ fn mcp_offered(names: &[String]) -> Vec<String> {
     names.iter().filter(|n| n.contains("__")).cloned().collect()
 }
 
-/// Arguments the mock model sends: a valid chart for `create_chart`, `{"text":"hi"}` otherwise.
+/// Arguments the mock model sends: a valid chart for `show_chart`, `{"text":"hi"}` otherwise.
 fn mock_arguments(tool: &str) -> String {
-    if tool == "create_chart" {
+    if tool == "show_chart" {
         serde_json::json!({ "type": "bar", "title": "Sales", "series": [
             { "name": "EU", "points": [{ "x": "Q1", "y": 3 }, { "x": "Q2", "y": 5 }] }
         ] })
@@ -1162,7 +1162,7 @@ async fn native_tools_run_under_the_stored_settings() {
     assert!(tool_statuses(&events(&o)).is_empty());
     assert_eq!(
         app.offered.lock().unwrap()[0],
-        vec!["create_chart".to_string()]
+        vec!["show_chart".to_string()]
     );
 
     SettingsStore::load(&app.r.root)
@@ -1185,7 +1185,7 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
     let app = App::new().await;
     let model = app.model();
     let o = app
-        .cli(&["run", "--model", &model, "call create_chart"])
+        .cli(&["run", "--model", &model, "call show_chart"])
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let err = stderr(&o);
@@ -1201,7 +1201,7 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
 
     // `--json` carries the parts verbatim; the artifact is stored in the chat.
     let o = app
-        .cli(&["run", "--json", "--model", &model, "call create_chart"])
+        .cli(&["run", "--json", "--model", &model, "call show_chart"])
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let part = events(&o)

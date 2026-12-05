@@ -611,13 +611,13 @@ when it asks turns file charts on for that chat's later turns.
 2. Point at a chart to see its values. With the keyboard, Tab to it and use the arrow
    keys (Home and End jump to the ends). **View data** opens a table of every value.
    A value that's missing from the file shows as *no value*.
-3. *Settings → Artifacts* turns charts off app-wide and sets the `create_chart`
+3. *Settings → Artifacts* turns charts off app-wide and sets the `show_chart`
    permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
    *Artifacts* below *Native tools*: turn it off for the chat or change the permission
    there. Agents can make charts once you tick **Artifacts** in the agent editor's *Tools*
    card.
 
-**How it works.** The model calls the built-in `create_chart` tool. Its input is checked
+**How it works.** The model calls the built-in `show_chart` tool. Its input is checked
 against a small fixed format (chart type, title, labels, unit and numeric values) and the
 app draws the chart itself. Nothing the model writes is shown as markup, and charts use no
 external charting library. For a data file, the model normally calls `preview_data` first
@@ -652,7 +652,9 @@ are shown as categories in the order they first appear, not on a time axis. A ba
 chart takes one value per category in each series: a file that repeats a category (for
 example one row per sale) is refused, and the model is asked to aggregate it first. Bars are
 grouped side by side, not stacked, and areas overlap. Charts can't be exported as images
-yet. Models that don't support tool calls can't make charts.
+yet. Models that don't support tool calls can't make charts. Chats from 0.3 show the tool
+under its old name, `create_chart`; their charts still show, and a permission you set for
+it then applies to `show_chart`.
 
 ### Connections
 
@@ -1026,7 +1028,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
-| **Artifacts** | **Let models show charts**, the *Default permission* and `create_chart`'s permission for every chat and agent (see [Charts](#charts)) |
+| **Artifacts** | **Let models show charts**, the *Default permission* and `show_chart`'s permission for every chat and agent (see [Charts](#charts)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 

@@ -111,6 +111,11 @@ impl Default for ArtifactSettings {
 }
 
 impl ArtifactSettings {
+    /// Reads policies saved under a tool's old name as its current name's.
+    fn migrate_renamed_tools(&mut self) {
+        crate::artifacts::migrate_renamed_policies(&mut self.tool_policies);
+    }
+
     /// The global policy of one artifact tool, before any chat or agent applies its own.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tool_policies
@@ -282,7 +287,7 @@ impl SettingsStore {
 
     fn load_with(data_root: &DataRoot, read_only: bool) -> Result<Self> {
         let path = data_root.path().join(FILE_NAME);
-        let (settings, raw) = match std::fs::read(&path) {
+        let (mut settings, raw): (Settings, _) = match std::fs::read(&path) {
             Ok(bytes) => decode(&bytes).unwrap_or_else(|e| {
                 let aside = (!read_only).then(|| set_aside(&path)).flatten();
                 tracing::warn!(error = %e, kept = ?aside, "settings file is corrupt; using defaults");
@@ -291,6 +296,8 @@ impl SettingsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e.into()),
         };
+        // Written back under the new name with the next change to Settings.
+        settings.artifacts.migrate_renamed_tools();
         Ok(Self {
             path,
             state: Mutex::new(State { settings, raw }),
@@ -813,17 +820,66 @@ mod tests {
         assert_eq!(old.artifacts, ArtifactSettings::default());
         let next = apply_patch(
             &base,
-            &json!({ "artifacts": { "enabled": false, "tool_policies": { "create_chart": "ask" } } }),
+            &json!({ "artifacts": { "enabled": false, "tool_policies": { "show_chart": "ask" } } }),
         )
         .unwrap()
         .artifacts;
         assert!(!next.enabled);
-        assert_eq!(next.policy("create_chart"), ToolPolicy::Ask);
+        assert_eq!(next.policy("show_chart"), ToolPolicy::Ask);
         assert!(apply_patch(
             &base,
             &json!({ "artifacts": { "default_policy": "block" } })
         )
         .is_err());
+    }
+
+    #[test]
+    fn artifact_policies_saved_under_an_old_tool_name_carry_over() {
+        for (stored, policy) in [
+            ("block", ToolPolicy::Block),
+            ("ask", ToolPolicy::Ask),
+            ("always_allow", ToolPolicy::AlwaysAllow),
+        ] {
+            let (root, tmp) = root();
+            let file = json!({ "version": 1, "artifacts": {
+                "default_policy": if stored == "always_allow" { "ask" } else { "always_allow" },
+                "tool_policies": { "create_chart": stored, "future_tool": "ask" },
+            } });
+            std::fs::write(tmp.join(FILE_NAME), file.to_string()).unwrap();
+            for store in [
+                SettingsStore::load(&root).unwrap(),
+                SettingsStore::load_read_only(&root).unwrap(),
+            ] {
+                let a = store.get().artifacts;
+                assert_eq!(a.policy("show_chart"), policy, "{stored}");
+                assert!(!a.tool_policies.contains_key("create_chart"));
+                assert_eq!(a.policy("future_tool"), ToolPolicy::Ask, "others kept");
+            }
+
+            // The next write stores it under the new name only.
+            let store = SettingsStore::load(&root).unwrap();
+            store
+                .update(&json!({ "general": { "share_environment": false } }))
+                .unwrap();
+            let on_disk: Value =
+                serde_json::from_slice(&std::fs::read(tmp.join(FILE_NAME)).unwrap()).unwrap();
+            assert_eq!(
+                on_disk["artifacts"]["tool_policies"],
+                json!({ "show_chart": stored, "future_tool": "ask" })
+            );
+            std::fs::remove_dir_all(tmp).unwrap();
+        }
+
+        // A policy already saved under the new name wins.
+        let mut a = ArtifactSettings::default();
+        a.tool_policies
+            .insert("create_chart".into(), ToolPolicy::Block);
+        a.tool_policies.insert("show_chart".into(), ToolPolicy::Ask);
+        a.migrate_renamed_tools();
+        assert_eq!(
+            a.tool_policies,
+            BTreeMap::from([("show_chart".into(), ToolPolicy::Ask)])
+        );
     }
 
     #[test]

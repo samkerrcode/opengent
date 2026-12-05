@@ -261,7 +261,7 @@ fn artifacts_section(a: &ArtifactsBrief) -> String {
     let mut s = String::new();
     if a.chart {
         s.push_str(
-            "\n\nCharts: `create_chart` shows the user a chart below its call. Create one when \
+            "\n\nCharts: `show_chart` shows the user a chart below its call. Show one when \
              the user asks for a chart, or when a trend, distribution or comparison is \
              materially clearer as a picture than as text; otherwise answer in text. Plot only \
              values you were given or got from a tool: never invent, estimate or pad data to \
@@ -1318,7 +1318,7 @@ mod tests {
         assert!(both.contains("No other folders are granted."));
         assert!(both.contains("Connected servers:\n- gh (2 tools)"));
         assert!(!both.contains("disabled"));
-        assert!(!both.contains("create_chart"));
+        assert!(!both.contains("show_chart"));
 
         let commands = |sandboxed| BuiltinBrief {
             native: Some(NativeBrief {
@@ -1345,17 +1345,13 @@ mod tests {
         };
         let inline = tools_prompt(&[], Some(&charts(false, vec![])), false);
         assert!(inline.contains("You can call built-in tools."));
-        assert!(inline.contains("`create_chart`") && inline.contains("never invent"));
+        assert!(inline.contains("`show_chart`") && inline.contains("never invent"));
         assert!(inline.contains("state the takeaway"));
         assert!(!inline.contains("Native tools") && !inline.contains("data_file"));
         let file = tools_prompt(&[], Some(&charts(true, vec![])), false);
         assert!(file.contains("call `preview_data` first") && file.contains("`data_file`"));
-        let off = tools_prompt(
-            &[],
-            Some(&charts(false, vec!["create_chart".into()])),
-            false,
-        );
-        assert!(off.contains("Disabled artifact tools: create_chart."));
+        let off = tools_prompt(&[], Some(&charts(false, vec!["show_chart".into()])), false);
+        assert!(off.contains("Disabled artifact tools: show_chart."));
         assert!(!off.contains("Charts:"));
     }
 

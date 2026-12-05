@@ -3,11 +3,12 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::db::{now_ms, sql_err};
+use crate::artifacts;
 use crate::domain::{
     AgentId, ChatId, ContentBlock, Message, Role, RunId, ScheduleId, StopReason, Usage,
 };
 use crate::mcp::permissions::ChatToolOverrides;
-use crate::native::NativeToolsConfig;
+use crate::native::{NativeToolsConfig, ARTIFACTS_SERVER_ID};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -390,11 +391,15 @@ pub fn get_tool_overrides(conn: &Connection, id: ChatId) -> Result<ChatToolOverr
         .optional()
         .map_err(sql_err)?
         .ok_or_else(|| Error::NotFound(format!("chat {id}")))?;
-    match raw {
-        Some(s) => serde_json::from_str(&s)
-            .map_err(|e| Error::Internal(format!("corrupt chat tool overrides: {e}"))),
-        None => Ok(ChatToolOverrides::default()),
+    let Some(s) = raw else {
+        return Ok(ChatToolOverrides::default());
+    };
+    let mut o: ChatToolOverrides = serde_json::from_str(&s)
+        .map_err(|e| Error::Internal(format!("corrupt chat tool overrides: {e}")))?;
+    if let Some(artifacts) = o.servers.get_mut(ARTIFACTS_SERVER_ID) {
+        artifacts::migrate_renamed_policies(&mut artifacts.policies);
     }
+    Ok(o)
 }
 
 pub fn set_tool_overrides(conn: &Connection, id: ChatId, o: &ChatToolOverrides) -> Result<()> {
@@ -832,6 +837,32 @@ mod tests {
         assert!(get_tool_overrides(&c, chat.id).unwrap().servers.is_empty());
         assert_eq!(list_chat_ids(&c, None).unwrap(), vec![chat.id]);
         assert!(get_tool_overrides(&c, ChatId::new()).is_err());
+    }
+
+    #[test]
+    fn artifact_overrides_saved_under_an_old_tool_name_carry_over() {
+        use crate::domain::ToolPolicy;
+        let c = conn();
+        let chat = create_chat(&c, "x").unwrap();
+        // As 0.3 stored it; an MCP server's tool of the same name is not an artifact tool.
+        let stored = serde_json::json!({ "servers": {
+            "builtin:artifacts": { "off": false, "policies": { "create_chart": "block" } },
+            "charts": { "off": false, "policies": { "create_chart": "ask" } },
+        } });
+        c.execute(
+            "UPDATE chats SET tool_overrides = ?2 WHERE id = ?1",
+            params![chat.id.to_string(), stored.to_string()],
+        )
+        .unwrap();
+        let o = get_tool_overrides(&c, chat.id).unwrap();
+        let artifacts = &o.servers[ARTIFACTS_SERVER_ID].policies;
+        assert_eq!(artifacts.get("show_chart"), Some(&ToolPolicy::Block));
+        assert!(!artifacts.contains_key("create_chart"));
+        assert_eq!(
+            o.servers["charts"].policies.get("create_chart"),
+            Some(&ToolPolicy::Ask)
+        );
+        assert!(!o.servers["charts"].policies.contains_key("show_chart"));
     }
 
     #[test]

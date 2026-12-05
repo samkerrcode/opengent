@@ -1,4 +1,4 @@
-//! `chart.v1`: the validated chart spec `create_chart` stores and the app renders as SVG.
+//! `chart.v1`: the validated chart spec `show_chart` stores and the app renders as SVG.
 //! Everything the model sends is checked against this small schema; nothing it authors is
 //! rendered as markup.
 
@@ -118,7 +118,7 @@ impl ChartSeries {
     }
 }
 
-/// Fields of a `create_chart` call other than its data.
+/// Fields of a `show_chart` call other than its data.
 pub(crate) struct ChartHead {
     pub chart_type: ChartType,
     pub title: String,
