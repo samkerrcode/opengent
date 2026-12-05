@@ -3,6 +3,7 @@
 //! `agent-core`, never in the frontend.
 
 mod commands;
+mod isolation;
 mod scheduler;
 mod state;
 mod window;
@@ -42,12 +43,20 @@ fn install_menu(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     init_tracing();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // On Windows the same recovery is hooked on the live webview (`isolation`).
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.on_web_content_process_terminate(isolation::on_content_process_terminated);
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             install_menu(app)?;
+            let isolation = isolation::Isolation::default();
+            app.manage(isolation.clone());
+            window::create_main(app, &isolation)?;
             let state = AppState::initialize(app.handle())?;
             // Before the window is first shown, so it never paints in the wrong theme.
             window::apply_theme(app.handle(), state.services.settings.get().appearance.theme);
@@ -67,6 +76,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
+            commands::get_isolation_status,
             commands::get_settings,
             commands::update_settings,
             commands::start_run,
@@ -138,7 +148,7 @@ pub fn run() {
         // paths never come from the webview; the result is emitted for the chat store.
         .on_window_event(|window, event| {
             if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
-                if window.label() == "main" {
+                if window.label() == window::MAIN_LABEL {
                     commands::handle_dropped_paths(window.app_handle(), paths);
                 }
             }

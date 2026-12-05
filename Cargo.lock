@@ -2824,6 +2824,8 @@ version = "0.3.0"
 dependencies = [
  "agent-core",
  "chrono",
+ "objc2",
+ "objc2-web-kit",
  "serde",
  "serde_json",
  "tauri",
@@ -2834,6 +2836,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]
