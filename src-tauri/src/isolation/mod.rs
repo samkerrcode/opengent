@@ -216,7 +216,12 @@ mod platform {
         isolation: &Isolation,
     ) -> tauri::Result<WebviewWindow> {
         let args = webview2_args::browser_args(dev_url.as_ref());
-        let window = builder.additional_browser_args(&args).build()?;
+        // Added before the first navigation, so the app's own first document gets it too;
+        // wry waits for WebView2 to confirm it and fails the build if it can't be added.
+        let window = builder
+            .additional_browser_args(&args)
+            .initialization_script_for_all_frames(webview2::REMOVE_WEBRTC)
+            .build()?;
         let isolation = isolation.clone();
         window.with_webview(move |webview| {
             webview2::install(&webview.controller(), dev_url, &args, isolation);

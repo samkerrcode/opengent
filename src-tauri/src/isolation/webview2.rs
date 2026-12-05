@@ -12,23 +12,23 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::{
-    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
+    take_pwstr, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
     FrameNavigationStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
     ProcessFailedEventHandler,
 };
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{Interface, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, UNICODE_STRING};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use super::{log_blocked, navigation_allowed, webview2_args, Isolation};
 
-/// Deletes every WebRTC global. WebView2 runs document-created scripts in every frame,
-/// including sandboxed and `srcdoc` children, and a sandboxed frame can't borrow a clean
-/// constructor from another frame (they are cross-origin to each other). Applied to the app's
-/// own frame too, matching macOS, where the preference covers the whole webview.
-const REMOVE_WEBRTC: &str = r"(() => {
+/// Deletes every WebRTC global. Added as a builder initialization script for all frames, so
+/// WebView2 runs it in every document, including sandboxed and `srcdoc` children and the
+/// app's first document, and a sandboxed frame can't borrow a clean constructor from another
+/// frame (they are cross-origin to each other). Applied to the app's own frame too, matching
+/// macOS, where the preference covers the whole webview.
+pub const REMOVE_WEBRTC: &str = r"(() => {
   for (const key of Object.getOwnPropertyNames(window)) {
     if (/^(webkit)?RTC/.test(key)) {
       try { delete window[key]; } catch (_) {}
@@ -36,8 +36,9 @@ const REMOVE_WEBRTC: &str = r"(() => {
   }
 })();";
 
-/// Installs everything on the live webview and publishes the startup status. Runs on the
-/// main thread, from `with_webview`.
+/// Installs the hooks on the live webview and publishes the startup status. Runs on the
+/// main thread, from `with_webview`. [`REMOVE_WEBRTC`] is already in place: the window
+/// build fails if it can't be added.
 pub fn install(
     controller: &ICoreWebView2Controller,
     dev_url: Option<Url>,
@@ -45,10 +46,8 @@ pub fn install(
     isolation: Isolation,
 ) {
     // SAFETY: COM calls on the webview's own (main) thread.
-    match unsafe { install_hooks(controller, dev_url, expected_args, &isolation) } {
-        Ok(webview) => unsafe { remove_webrtc(&webview, isolation) },
-        Err(reason) => isolation.publish(Err(reason)),
-    }
+    let result = unsafe { install_hooks(controller, dev_url, expected_args, &isolation) };
+    isolation.publish(result);
 }
 
 unsafe fn install_hooks(
@@ -56,7 +55,7 @@ unsafe fn install_hooks(
     dev_url: Option<Url>,
     expected_args: &str,
     isolation: &Isolation,
-) -> Result<ICoreWebView2, String> {
+) -> Result<(), String> {
     let webview = controller
         .CoreWebView2()
         .map_err(|e| format!("could not reach the WebView2 webview: {e}"))?;
@@ -117,9 +116,7 @@ unsafe fn install_hooks(
         .map_err(|e| format!("could not find the WebView2 browser process: {e}"))?;
     let command_line = process_command_line(pid)
         .map_err(|e| format!("could not read the WebView2 browser process arguments: {e}"))?;
-    webview2_args::verify_command_line(&command_line, expected_args)?;
-
-    Ok(webview)
+    webview2_args::verify_command_line(&command_line, expected_args)
 }
 
 /// Hooks one frame's navigations, and the frames it creates. A frame that can't be hooked
@@ -189,25 +186,6 @@ unsafe fn on_process_failed(webview: &ICoreWebView2, kind: COREWEBVIEW2_PROCESS_
             tracing::error!("the WebView2 browser process ended; restart the app");
         }
         other => tracing::warn!(kind = other.0, "a WebView2 process failed"),
-    }
-}
-
-/// Adds [`REMOVE_WEBRTC`] and publishes the startup status once WebView2 confirms it.
-unsafe fn remove_webrtc(webview: &ICoreWebView2, isolation: Isolation) {
-    let on_added = isolation.clone();
-    let handler =
-        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, _| {
-            on_added.publish(
-                result.map_err(|e| format!("could not install the WebRTC removal script: {e}")),
-            );
-            Ok(())
-        }));
-    if let Err(err) =
-        webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(REMOVE_WEBRTC), &handler)
-    {
-        isolation.publish(Err(format!(
-            "could not install the WebRTC removal script: {err}"
-        )));
     }
 }
 
