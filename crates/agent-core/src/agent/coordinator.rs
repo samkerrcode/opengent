@@ -214,6 +214,20 @@ struct Step {
 }
 
 impl Step {
+    /// A step cut off by a token limit never runs its tool calls: the last one's arguments
+    /// may be truncated JSON (some adapters already drop it, others can't tell). The calls
+    /// leave the step's blocks too, so stored and replayed history has no call without a
+    /// result, and the reply ends as `TruncatedToolCall` so the user learns what was lost.
+    fn drop_cut_off_calls(&mut self) {
+        if !self.stop_reason.is_cut_off() || self.calls.is_empty() {
+            return;
+        }
+        self.calls.clear();
+        self.blocks
+            .retain(|b| !matches!(b, ContentBlock::ToolCall { .. }));
+        self.stop_reason = StopReason::TruncatedToolCall;
+    }
+
     fn push_text(&mut self, t: &str) {
         match self.blocks.last_mut() {
             Some(ContentBlock::Text { text }) => text.push_str(t),
@@ -319,6 +333,7 @@ async fn stream_step<S: RunSink>(
                 }
                 Some(ProviderEvent::Done(stop_reason)) => {
                     step.stop_reason = stop_reason;
+                    step.drop_cut_off_calls();
                     return StepEnd::Done(step);
                 }
                 Some(ProviderEvent::Error(message)) => return StepEnd::Failed { message, produced },
@@ -1228,6 +1243,55 @@ mod tests {
             }
         );
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_step_cut_off_by_a_token_limit_never_runs_its_calls() {
+        // Adapters like Anthropic's close a tool_use block cut off mid-arguments as a call.
+        let cut = vec![
+            ProviderEvent::ReasoningDelta("I will call the tool".into()),
+            ProviderEvent::ToolCall {
+                id: "c1".into(),
+                name: "fs__read".into(),
+                arguments: "{\"path\": \"a.t".into(),
+            },
+            ProviderEvent::Done(StopReason::MaxTokens),
+        ];
+        let (req, requests) = scripted_tool_run(vec![cut], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::TruncatedToolCall
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(!events.iter().any(|e| matches!(
+            e.payload,
+            RunEventPayload::ToolCall { .. } | RunEventPayload::ToolResult { .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_step_without_calls_keeps_max_tokens() {
+        let cut = vec![
+            ProviderEvent::TextDelta("partial".into()),
+            ProviderEvent::Done(StopReason::MaxTokens),
+        ];
+        let (req, _) = scripted_tool_run(vec![cut], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::MaxTokens
+            }
+        );
     }
 
     /// A host whose policy can be tightened while an approval prompt is open. Calling it

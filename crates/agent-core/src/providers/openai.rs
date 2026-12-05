@@ -492,6 +492,8 @@ struct StreamState {
     dialect: &'static Dialect,
     open: std::collections::BTreeMap<u64, OpenItem>,
     call_ids: CallIds,
+    /// A function call was cut off by the output limit and dropped.
+    cut_call: bool,
     /// A terminal event was handled (`Done` or an error was produced).
     finished: bool,
 }
@@ -502,6 +504,7 @@ impl StreamState {
             dialect,
             open: Default::default(),
             call_ids: CallIds::default(),
+            cut_call: false,
             finished: false,
         }
     }
@@ -585,6 +588,14 @@ impl StreamState {
                                 self.dialect.vendor
                             )));
                         }
+                        _ if self.cut_call
+                            || self
+                                .open
+                                .values()
+                                .any(|o| matches!(o, OpenItem::Call { .. })) =>
+                        {
+                            StopReason::TruncatedToolCall
+                        }
                         _ => StopReason::MaxTokens,
                     }
                 };
@@ -618,7 +629,11 @@ impl StreamState {
             "function_call" => {
                 let name = str_at(item, "name");
                 // A call cut off by the output limit has truncated arguments: never run it.
-                if name.is_empty() || str_at(item, "status") == "incomplete" {
+                if name.is_empty() {
+                    return;
+                }
+                if str_at(item, "status") == "incomplete" {
+                    self.cut_call = true;
                     return;
                 }
                 let mut arguments = String::new();
@@ -1074,6 +1089,27 @@ mod tests {
             out.last(),
             Some(&ProviderEvent::Done(StopReason::MaxTokens))
         );
+
+        // A call cut off by the limit is dropped, and the stop reason says so — whether its
+        // item was closed as incomplete or never closed at all.
+        let incomplete = json!({ "type": "response.incomplete", "response": {
+            "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" } } });
+        for cut in [
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                    "item": { "type": "function_call", "call_id": "z", "name": "x", "arguments": "{\"tru", "status": "incomplete" } }),
+            json!({ "type": "response.output_item.added", "output_index": 0,
+                    "item": { "type": "function_call", "call_id": "z", "name": "x", "arguments": "" } }),
+        ] {
+            let (out, res, _) = run(vec![cut, incomplete.clone()]);
+            res.unwrap();
+            assert!(!out
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::ToolCall { .. })));
+            assert_eq!(
+                out.last(),
+                Some(&ProviderEvent::Done(StopReason::TruncatedToolCall))
+            );
+        }
 
         let (_, res, _) = run(vec![json!({ "type": "response.incomplete", "response": {
             "incomplete_details": { "reason": "content_filter" } } })]);

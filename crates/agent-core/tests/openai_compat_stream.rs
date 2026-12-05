@@ -211,6 +211,25 @@ data: [DONE]
 }
 
 #[tokio::test]
+async fn a_tool_call_cut_off_by_length_is_dropped_and_reported() {
+    let body: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"I will call x"}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"x","arguments":"{\"pa"}}]},"finish_reason":"length"}]}
+
+data: [DONE]
+
+"#;
+    let base = serve_once("200 OK", body, 4096, Duration::ZERO).await;
+    let provider = OpenAiCompatProvider::new(
+        OpenAiCompatConfig::new("t", base),
+        agent_core::http::client().unwrap(),
+    );
+    let c = collect(&provider).await;
+    assert_eq!(c.done, Some(StopReason::TruncatedToolCall));
+    assert!(c.calls.is_empty());
+}
+
+#[tokio::test]
 async fn reasoning_content_is_streamed_separately() {
     let body: &[u8] = br#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"let me think"},"finish_reason":null}]}
 

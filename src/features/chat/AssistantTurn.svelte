@@ -7,6 +7,7 @@
   import ToolCallCard from "./ToolCallCard.svelte";
   import ArtifactView from "$features/artifacts/ArtifactView.svelte";
   import { artifactRefs } from "$features/artifacts/artifacts";
+  import { cutOffDetail, isCutOff } from "./cut-off";
 
   // `oncontinue` is set only where continuing makes sense (the chat's last reply, no run active).
   let {
@@ -62,7 +63,8 @@
     };
   }
   const followThinking = () => thinkingPin?.follow();
-  const truncated = $derived(turn.stopReason === "max_tokens");
+  const truncated = $derived(isCutOff(turn));
+  const truncatedDetail = $derived(truncated ? cutOffDetail(turn) : null);
   const stepLimited = $derived(turn.phase === "completed" && turn.stopReason === "step_limit");
   // The last segment may end mid-formula while streaming, or when the run was stopped,
   // failed or hit the token limit; render unclosed math there as pending source. Read it
@@ -128,7 +130,18 @@
     {#each turn.notices as notice (notice)}
       <p class="notice">{notice}</p>
     {/each}
-    {#if truncated}<p class="notice">Response was cut off at the output token limit.</p>{/if}
+    {#if truncated}
+      <div class="notice" role="status">
+        <p>
+          Response was cut off: the model reached its output limit or the server's context window.
+          {#if truncatedDetail}<strong>{truncatedDetail}</strong>{/if}
+        </p>
+        <p class="hint">
+          If the server serves a smaller context than this provider's <em>Context window</em> setting
+          (provider settings → Advanced settings), lower the setting to match.
+        </p>
+      </div>
+    {/if}
 
     <div class="body selectable">
       {#each turn.segments as seg, i (i)}
@@ -271,6 +284,17 @@
     border-left: 2px solid var(--warning);
     background: var(--bg-sunken);
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  }
+  .notice p {
+    margin: 0;
+  }
+  .notice strong {
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .notice .hint {
+    margin-top: 2px;
+    font-size: 12px;
   }
   .body {
     font-size: 15px;

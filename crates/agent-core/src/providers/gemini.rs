@@ -827,10 +827,12 @@ impl StreamState {
             }
             _ => {}
         }
-        let reason = if self.call_ids.count() > 0 {
-            StopReason::ToolUse
-        } else if status == "incomplete" {
+        // An incomplete interaction keeps `MaxTokens` even with calls: the agent loop never
+        // runs calls from a cut-off step (the last one's arguments may be truncated).
+        let reason = if status == "incomplete" {
             StopReason::MaxTokens
+        } else if self.call_ids.count() > 0 {
+            StopReason::ToolUse
         } else {
             StopReason::EndTurn
         };

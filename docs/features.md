@@ -18,7 +18,7 @@ Each feature is described the same way:
 
 | Area | Feature | In short |
 |---|---|---|
-| [Chat](#chat) | [Conversations](#conversations) | Streaming replies with Stop, Regenerate, copy and live token usage |
+| [Chat](#chat) | [Conversations](#conversations) | Streaming replies with Stop, Regenerate, copy and live token usage; a reply cut off by a token limit says so and what was lost |
 | | [Rich rendering](#rich-rendering) | Sanitized Markdown, code highlighting, KaTeX math, reasoning blocks |
 | | [Attachments](#attachments) | Text files, images (PNG, JPEG, GIF, WebP) and PDFs in a prompt — picker or drag-and-drop |
 | | [History & search](#history--search) | Chats saved locally, searchable, recovered after a crash |
@@ -73,6 +73,15 @@ When the history no longer fits the model's context window, the oldest turns are
 the reply shows an "older messages trimmed" notice. Token usage is shown when the provider
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
+
+A reply cut off by a token limit ends with *Response was cut off: the model reached its
+output limit or the server's context window*. Local servers report both the same way, so a
+cut-off reply on a local model often means the server serves a smaller context than the
+provider's *Context window* setting — lower the setting to match the server. The notice also
+says what was lost: *A tool call was cut off and not run* (the call's arguments were
+incomplete, so it was dropped instead of run), or *The model was still thinking when it was
+cut off* (the reply has reasoning but no answer). The notice is saved with the reply and is
+still there after a reload or restart.
 
 **Limits.** One reply at a time per chat. Trimming is by whole turns; there is no
 summarization of older history yet.
@@ -322,6 +331,9 @@ when the server streams it (`reasoning_content` or `reasoning`).
 
 **Limits.** Capabilities vary by server: tool calling and image input depend on the model and
 on what the server implements. Servers that report no context window use your setting, or 8K.
+The app can't yet read the context a server actually serves (for llama.cpp, `--ctx-size`
+per slot); if your setting is larger, long replies are cut off — see
+[Conversations](#conversations).
 
 #### Simulated
 
