@@ -85,7 +85,7 @@
     <SettingRow
       label="Sandbox"
       description={sandbox.enforced
-        ? "Commands run in a sandbox limited to the workspace and the folders you grant."
+        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and can't use the network."
         : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}
     >
       <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : "Unavailable"}</span>

@@ -38,8 +38,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `SandboxBackend` (`probe` → `Enforced`/`Unavailable`, `confine` rewrites a `Launch` for a `SandboxPolicy`),
   `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
   `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
-  Ships only `NullBackend`; platform backends plug in at `Sandbox::platform`. No `crate::` deps, so it builds
-  without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
+  macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
+  the profile text; probe runs a test command and checks a deny-all profile stops one). Other platforms get
+  `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
 - `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and

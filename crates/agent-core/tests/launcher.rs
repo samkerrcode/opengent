@@ -19,6 +19,7 @@ use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
 };
+use agent_core::sandbox::{NullBackend, Sandbox};
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::agents as agents_repo;
@@ -44,6 +45,11 @@ impl Drop for Harness {
 }
 
 fn harness() -> Harness {
+    harness_with(Sandbox::platform())
+}
+
+/// A harness whose `run_command` goes through `sandbox`.
+fn harness_with(sandbox: Sandbox) -> Harness {
     let root = std::env::temp_dir().join(format!(
         "{}-launcher-{}",
         product().slug,
@@ -76,7 +82,7 @@ fn harness() -> Harness {
         ),
         coordinator: RunCoordinator::new(4, runtime),
         settings: Arc::new(settings),
-        native: Arc::new(NativeTools::new(&data_root)),
+        native: Arc::new(NativeTools::with_sandbox(&data_root, sandbox)),
     };
     Harness { services, root }
 }
@@ -374,6 +380,14 @@ const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+/// Writes in the workspace, then tries to read the app's settings in the data root.
+#[cfg(target_os = "macos")]
+const CONFINED_RUN_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo hi > made.txt; cat ../../settings.json\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 const DONE_TEXT: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#,
     "\n\n",
@@ -571,7 +585,7 @@ async fn native_tools_are_offered_only_where_allowed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
-    let h = harness();
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
     enable_native(&h);
     let db = h.services.db.clone();
     // No sandbox backend and no opt-in: hidden, and not reported as disabled either.
@@ -628,6 +642,66 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
     let ws = h.services.native.workspace_path(chat.id);
     assert!(ws.join("made.txt").is_file(), "ran in the workspace");
     assert!(ws.join(".home").is_dir() && ws.join(".tmp").is_dir());
+}
+
+/// macOS: Seatbelt confines commands, so `run_command` is offered without the opt-in and
+/// can't reach the app's data around the workspace.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
+    let h = harness();
+    enable_native(&h);
+    assert!(h.services.native.sandbox().enforced());
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    assert!(
+        !h.services
+            .settings
+            .get()
+            .native_tools
+            .allow_unsandboxed_commands
+    );
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![CONFINED_RUN_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "run"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let requests = requests.await.unwrap();
+    assert!(offered_tools(&requests[0])
+        .iter()
+        .any(|t| t == "run_command"));
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("in a sandbox")
+            && system.contains("no network access")
+            && !system.contains("not sandboxed"),
+        "{system}"
+    );
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content.to_string();
+    assert!(
+        text.contains("Exit code: 1") && text.contains("Operation not permitted"),
+        "{text}"
+    );
+    assert!(h
+        .services
+        .native
+        .workspace_path(chat.id)
+        .join("made.txt")
+        .is_file());
 }
 
 #[tokio::test(flavor = "multi_thread")]

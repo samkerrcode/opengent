@@ -235,9 +235,11 @@ fn builtin_section(b: &NativeBrief) -> String {
     }
     match b.commands {
         Some(true) => s.push_str(
-            "\n`run_command` runs shell commands in the workspace (or `workdir`), sandboxed to \
-             the workspace and granted folders. Prefer the file tools for reading and editing \
-             files.",
+            "\n`run_command` runs shell commands in the workspace (or `workdir`) in a sandbox: \
+             they can read system programs and libraries, the workspace and granted folders, \
+             write only to the workspace and read-write folders, and have no network access \
+             (downloads and package installs fail). Prefer the file tools for reading and \
+             editing files.",
         ),
         Some(false) => s.push_str(
             "\n`run_command` runs shell commands in the workspace (or `workdir`) with the \

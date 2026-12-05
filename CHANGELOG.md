@@ -27,6 +27,11 @@ under *Unreleased*.
 - **Chat**: A reply cut off by a token limit now says what was lost: a tool call that was cut
   off and not run, or reasoning with no answer. The notice is saved with the reply, so it's
   still there after a reload.
+- **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
+  commands read only system locations, the workspace and granted folders, write only to the
+  workspace and read-write folders, and have no network. The *Run commands without a
+  sandbox* switch and the **Not sandboxed** badge now appear only where no sandbox is
+  available (Windows, for now).
 
 ### Changed
 
