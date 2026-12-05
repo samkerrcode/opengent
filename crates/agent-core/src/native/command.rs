@@ -16,6 +16,8 @@ use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, She
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// How a sandbox refusal reads in a command's output (`EPERM`).
+const SANDBOX_DENIAL: &str = "Operation not permitted";
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
 
 #[cfg(windows)]
@@ -164,6 +166,16 @@ pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
              held its output open; anything it printed afterwards is missing.]",
         );
     }
+    // A model that takes a denial for a wrong path keeps probing; say what it is.
+    if ran.enforced && o.output.contains(SANDBOX_DENIAL) {
+        notes.push_str(
+            "\n[\"Operation not permitted\" here most likely means the sandbox blocked it: \
+             commands reach only the workspace, granted folders and system locations, and no \
+             network. Trying another command or path won't get around it. If the user wants \
+             a folder outside these, ask them to grant it (⚒ Tools menu → Native tools → \
+             Folders → Add folder…).]",
+        );
+    }
     match o.exit {
         Exit::TimedOut => Err(format!(
             "Timed out after {}; {}. Output so far:\n{output}{notes}",
@@ -258,6 +270,28 @@ mod tests {
             },
             enforced: false,
         }
+    }
+
+    #[test]
+    fn sandbox_denials_are_explained_once() {
+        let t = Duration::from_secs(30);
+        let denied = "ls: /Users/x: Operation not permitted\nls: /Users: Operation not permitted";
+        let mut confined = ran(Exit::Code(1), denied);
+        confined.enforced = true;
+        let text = format(&confined, t).unwrap();
+        assert!(
+            text.starts_with("Exit code: 1") && text.contains(denied),
+            "{text}"
+        );
+        assert_eq!(text.matches("the sandbox blocked it").count(), 1, "{text}");
+        assert!(text.contains("Add folder…"), "{text}");
+        // Not for unsandboxed commands, nor for sandboxed ones that weren't refused.
+        assert!(!format(&ran(Exit::Code(1), denied), t)
+            .unwrap()
+            .contains("sandbox"));
+        let mut fine = ran(Exit::Code(0), "ok");
+        fine.enforced = true;
+        assert!(!format(&fine, t).unwrap().contains("sandbox"));
     }
 
     #[test]

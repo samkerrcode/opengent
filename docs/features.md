@@ -601,6 +601,11 @@ clipboard, keychain, Apple events or `open`), and programs that run as another u
 after it exits. Of the folders above the workspace and granted folders, a command can see
 only the folders themselves (as `pwd` and `realpath` need), not what's in them.
 
+Models are told up front what they can't reach, and that `~` in a command is the
+workspace's private `.home`, not your home folder. When the sandbox refuses something, the
+result says so. Asked about files elsewhere (say, a folder on your Desktop), a model should
+ask you to grant that folder in the ⚒ Tools menu rather than try command after command.
+
 Before the first command, the app checks once that the sandbox starts a program and blocks
 one. If that fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
 *Unavailable* with the reason, and commands fall back to the opt-in above. A command is

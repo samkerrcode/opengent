@@ -31,7 +31,8 @@ under *Unreleased*.
   commands read only system locations, the workspace and granted folders, write only to the
   workspace and read-write folders, and have no network. The *Run commands without a
   sandbox* switch and the **Not sandboxed** badge now appear only where no sandbox is
-  available (Windows, for now).
+  available (Windows, for now). Models are told what they can't reach and ask you to grant a
+  folder instead of probing for it.
 
 ### Changed
 

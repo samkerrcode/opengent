@@ -696,6 +696,7 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
         text.contains("Exit code: 1") && text.contains("Operation not permitted"),
         "{text}"
     );
+    assert!(text.contains("the sandbox blocked it"), "explained: {text}");
     assert!(h
         .services
         .native

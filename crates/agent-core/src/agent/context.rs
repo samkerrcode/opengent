@@ -233,12 +233,26 @@ fn builtin_section(b: &NativeBrief) -> String {
             ));
         }
     }
+    // Without this, a model asked about "my Desktop" probes for it call after call.
+    s.push_str(if b.commands == Some(false) {
+        "\nThe file tools can't reach anything else on the user's computer."
+    } else {
+        "\nNothing else on the user's computer is reachable: not their home folder, Desktop, \
+         Documents or other drives."
+    });
+    s.push_str(
+        " If the user asks about files elsewhere, don't search for them: ask the user to grant \
+         the folder (⚒ Tools menu → Native tools → Folders → Add folder…) or to attach the \
+         files.",
+    );
     match b.commands {
         Some(true) => s.push_str(
             "\n`run_command` runs shell commands in the workspace (or `workdir`) in a sandbox: \
              they can read system programs and libraries, the workspace and granted folders, \
              write only to the workspace and read-write folders, and have no network access \
-             (downloads and package installs fail). Prefer the file tools for reading and \
+             (downloads and package installs fail). `~` and `$HOME` are a private folder in \
+             the workspace, not the user's home. Anything else fails with \"Operation not \
+             permitted\"; don't retry it another way. Prefer the file tools for reading and \
              editing files.",
         ),
         Some(false) => s.push_str(
@@ -1331,8 +1345,32 @@ mod tests {
         };
         let open = tools_prompt(&[], Some(&commands(false)), false);
         assert!(open.contains("`run_command`") && open.contains("not sandboxed"));
+        // Unsandboxed commands can reach other folders, so only the file tools are said not to.
+        assert!(open.contains("The file tools can't reach anything else"));
+        assert!(!open.contains("Nothing else on the user's computer is reachable"));
         let confined = tools_prompt(&[], Some(&commands(true)), false);
         assert!(confined.contains("`run_command`") && !confined.contains("not sandboxed"));
+        assert!(confined.contains("Nothing else on the user's computer is reachable"));
+        assert!(
+            confined.contains("not the user's home")
+                && confined.contains("Operation not permitted")
+        );
+        // Every variant says how to get access to another folder.
+        let files_only = tools_prompt(
+            &[],
+            Some(&BuiltinBrief {
+                native: Some(NativeBrief::default()),
+                artifacts: None,
+            }),
+            false,
+        );
+        for prompt in [&open, &confined, &files_only] {
+            assert!(
+                prompt.contains("Add folder…") && prompt.contains("don't search"),
+                "{prompt}"
+            );
+        }
+        assert!(files_only.contains("Nothing else on the user's computer is reachable"));
     }
 
     #[test]
