@@ -21,7 +21,7 @@ use crate::domain::{ChatId, ContentBlock, RunId};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
 use crate::native::{BuiltinHost, NativeTools};
 use crate::providers::registry::ProviderStore;
-use crate::settings::SettingsStore;
+use crate::settings::{resolve_tool_steps, SettingsStore};
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as repo;
 use crate::storage::{AttachmentKind, AttachmentStore, ChatSummary, Db, StoredMessage};
@@ -30,6 +30,9 @@ use crate::{Error, Result};
 /// Hard cap on a single user prompt; larger inputs go through attachments.
 pub const MAX_PROMPT_CHARS: usize = 64 * 1024;
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 20;
+/// The user turn that continues a reply stopped at the tool step limit (the app's Continue
+/// button sends the same text: `CONTINUE_PROMPT` in `src/features/chat/chat-store.svelte.ts`).
+pub const CONTINUE_PROMPT: &str = "Continue the task.";
 
 /// Already-created handles a run needs, assembled once per process by the host. Cheap to
 /// clone; every field is a shared handle.
@@ -124,6 +127,7 @@ pub async fn launch<S: RunSink>(
     // Read once: a change applies to runs started after it.
     let settings = services.settings.get();
     let share_environment = settings.general.share_environment;
+    let global_tool_steps = settings.general.max_tool_steps;
 
     // Rust owns agent configuration: an agent chat's models, tools and prompt are read from
     // the database, never taken from the caller.
@@ -457,6 +461,11 @@ pub async fn launch<S: RunSink>(
         ));
     }
 
+    let max_tool_steps = resolve_tool_steps(
+        global_tool_steps,
+        agent.as_ref().and_then(|a| a.max_tool_steps),
+        unattended,
+    );
     let started = RunStarted {
         run_id,
         chat,
@@ -474,6 +483,7 @@ pub async fn launch<S: RunSink>(
             tools: run_tools,
             notices,
             fallback,
+            max_tool_steps,
         },
         sink,
     );
@@ -493,6 +503,7 @@ fn fail_placeholder(db: &Db, message_id: &str, e: &Error) {
             &id,
             &[],
             crate::storage::MessageStatus::Failed,
+            None,
             None,
             Some(&msg),
         )

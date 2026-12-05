@@ -289,7 +289,8 @@ mod tests {
             chats::start_turn(c, chat, replace, &prompt, &[], RunId::new(), "p", "m").unwrap();
         let id = insert(c, chat, &chart(2)).unwrap();
         let blocks = if recorded { result_with(id) } else { vec![] };
-        chats::finalize_assistant_message(c, &assistant, &blocks, status, None, None).unwrap();
+        chats::finalize_assistant_message(c, &assistant, &blocks, status, None, None, None)
+            .unwrap();
         (user, id)
     }
 

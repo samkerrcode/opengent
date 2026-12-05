@@ -120,6 +120,38 @@ impl ArtifactSettings {
     }
 }
 
+/// Tool steps a reply may take when nothing else is set.
+pub const DEFAULT_TOOL_STEPS: u32 = 25;
+/// Hard ceiling for every tool-step limit (global or per agent): bounds runaway loops and
+/// cost, especially in unattended runs.
+pub const MAX_TOOL_STEPS: u32 = 100;
+/// Unattended runs (schedules, a piped CLI agent run) of an agent without its own limit use
+/// at most this many, whatever the global setting: nobody is watching what they cost.
+pub const UNATTENDED_TOOL_STEPS: u32 = 8;
+
+/// The tool-step budget of one run: the agent's own limit if it has one; otherwise the
+/// global setting, capped at `UNATTENDED_TOOL_STEPS` when nobody is watching. Always within
+/// 1..=`MAX_TOOL_STEPS`.
+pub fn resolve_tool_steps(global: u32, agent: Option<u32>, unattended: bool) -> usize {
+    let steps = match agent {
+        Some(n) => n,
+        None if unattended => global.min(UNATTENDED_TOOL_STEPS),
+        None => global,
+    };
+    steps.clamp(1, MAX_TOOL_STEPS) as usize
+}
+
+/// A tool-step limit is within 1..=`MAX_TOOL_STEPS`.
+pub fn validate_tool_steps(steps: u32) -> Result<()> {
+    if (1..=MAX_TOOL_STEPS).contains(&steps) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "the tool step limit must be 1–{MAX_TOOL_STEPS}"
+        )))
+    }
+}
+
 /// Settings → General. Its About group is read-only (`get_app_info`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -128,12 +160,16 @@ pub struct GeneralSettings {
     /// Send the OS, time zone and each user message's local send time to models
     /// (`agent::environment`). Read when a run starts.
     pub share_environment: bool,
+    /// Tool steps (model turns whose tool calls are run) one reply may take before it stops
+    /// and offers Continue. Agents may set their own. Read when a run starts.
+    pub max_tool_steps: u32,
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             share_environment: true,
+            max_tool_steps: DEFAULT_TOOL_STEPS,
         }
     }
 }
@@ -209,7 +245,7 @@ impl Validate for ArtifactSettings {
 
 impl Validate for GeneralSettings {
     fn validate(&self) -> Result<()> {
-        Ok(())
+        validate_tool_steps(self.max_tool_steps)
     }
 }
 
@@ -517,6 +553,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(tmp.join(FILE_NAME)).unwrap()).unwrap();
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
+        expected["general"]["max_tool_steps"] = json!(DEFAULT_TOOL_STEPS);
         expected["appearance"] = json!({ "theme": "system" });
         expected["native_tools"] = json!({
             "enabled": false,
@@ -787,6 +824,50 @@ mod tests {
             &json!({ "artifacts": { "default_policy": "block" } })
         )
         .is_err());
+    }
+
+    #[test]
+    fn tool_step_limit_defaults_and_is_bounded() {
+        let base = Settings::default();
+        assert_eq!(base.general.max_tool_steps, DEFAULT_TOOL_STEPS);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.general.max_tool_steps, DEFAULT_TOOL_STEPS);
+        for ok in [1, 40, MAX_TOOL_STEPS] {
+            let next = apply_patch(&base, &json!({ "general": { "max_tool_steps": ok } })).unwrap();
+            assert_eq!(next.general.max_tool_steps, ok);
+        }
+        for bad in [
+            json!(0),
+            json!(MAX_TOOL_STEPS + 1),
+            json!(-3),
+            json!(2.5),
+            json!("10"),
+        ] {
+            assert!(
+                apply_patch(&base, &json!({ "general": { "max_tool_steps": bad } })).is_err(),
+                "accepted {bad}"
+            );
+        }
+        assert!(decode::<Settings>(br#"{"general":{"max_tool_steps":0}}"#).is_err());
+    }
+
+    #[test]
+    fn tool_steps_resolve_from_agent_then_global_with_an_unattended_cap() {
+        assert_eq!(resolve_tool_steps(25, None, false), 25);
+        assert_eq!(resolve_tool_steps(25, Some(40), false), 40);
+        assert_eq!(resolve_tool_steps(25, None, true), 8, "unattended cap");
+        assert_eq!(resolve_tool_steps(5, None, true), 5, "a lower global wins");
+        assert_eq!(
+            resolve_tool_steps(25, Some(30), true),
+            30,
+            "the agent decides"
+        );
+        assert_eq!(resolve_tool_steps(0, None, false), 1);
+        assert_eq!(
+            resolve_tool_steps(25, Some(1000), false),
+            100,
+            "hard ceiling"
+        );
     }
 
     #[test]

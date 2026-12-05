@@ -300,6 +300,7 @@ fn schedules_are_added_listed_and_removed_where_the_app_fires_them() {
                 fallback_model: None,
                 system_prompt: String::new(),
                 servers: Vec::new(),
+                max_tool_steps: None,
             },
         )
     })
@@ -926,6 +927,7 @@ async fn allowed_tools_run_without_a_prompt_at_every_level() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: vec![access],
+                    max_tool_steps: None,
                 },
             )
         })
@@ -1211,4 +1213,48 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
         .await
         .unwrap();
     assert_eq!(stored.title, "Sales");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stopped_at_the_step_limit_exits_4_and_can_be_continued() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({
+            "native_tools": { "enabled": true },
+            "general": { "max_tool_steps": 1 }
+        }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    let chat = chat_of(&o);
+    let err = stderr(&o);
+    assert!(err.contains("tool step limit"), "{err}");
+    assert!(
+        err.contains(&format!("--chat {chat} \"Continue the task.\"")),
+        "{err}"
+    );
+    // Only the budgeted step ran: the model wasn't asked again after the tool result.
+    assert_eq!(app.offered.lock().unwrap().len(), 1);
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::chats::get_chat(c, chat))
+        .await
+        .unwrap();
+    let reply = stored.messages.last().unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(
+        reply.end_reason,
+        Some(agent_core::domain::StopReason::StepLimit)
+    );
+
+    let chat_arg = chat.to_string();
+    let o = app
+        .cli(&["run", "--chat", &chat_arg, "Continue the task."])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(reply_status(&app.db, chat), MessageStatus::Complete);
 }

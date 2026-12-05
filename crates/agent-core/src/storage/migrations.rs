@@ -120,6 +120,10 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE INDEX artifacts_by_chat ON artifacts(chat_id);",
+    // v8: why a completed assistant reply ended (`domain::StopReason` as snake_case:
+    // `end_turn`, `step_limit`, `max_tokens`, …). NULL for older rows and for replies that
+    // didn't complete (their `status` says why). Unknown values read as NULL.
+    "ALTER TABLE messages ADD COLUMN end_reason TEXT;",
 ];
 
 /// The schema version this build creates and understands.
@@ -299,7 +303,7 @@ mod tests {
         )
         .unwrap();
         apply(&mut conn).unwrap();
-        assert_eq!(version(&conn).unwrap(), 7);
+        assert_eq!(version(&conn).unwrap(), latest());
         conn.execute(
             "INSERT INTO artifacts (id, chat_id, kind, version, title, payload, created_at)
              VALUES ('a', 'c', 'chart', 1, 't', '{}', 0)",
@@ -312,5 +316,30 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0, "artifacts cascade with their chat");
+    }
+
+    /// A v7 database gains the messages' end reason; existing replies read as unset.
+    #[test]
+    fn v8_upgrades_a_database_stopped_at_v7() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(7).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c', 't', 0, 0);
+             INSERT INTO messages (id, chat_id, seq, role, blocks, status, created_at, updated_at)
+             VALUES ('m', 'c', 0, 'assistant', '[]', 'complete', 0, 0);",
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), latest());
+        let reason: Option<String> = conn
+            .query_row("SELECT end_reason FROM messages WHERE id = 'm'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(reason, None);
     }
 }

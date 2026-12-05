@@ -120,6 +120,7 @@ pub fn set_agent_servers(
             fallback_model: a.fallback_model,
             system_prompt: a.system_prompt,
             servers,
+            max_tool_steps: a.max_tool_steps,
         },
     )
 }
@@ -138,6 +139,7 @@ pub fn set_agent_native_tools(
         system_prompt: a.system_prompt,
         servers: a.servers,
         native_tools,
+        max_tool_steps: a.max_tool_steps,
     };
     write_agent(conn, Some(id), &a.name, &config)
 }
@@ -452,6 +454,7 @@ mod tests {
                 default_policy: None,
                 policies: Default::default(),
             }],
+            max_tool_steps: None,
         }
     }
 
@@ -487,6 +490,26 @@ mod tests {
         let mut ghost = agent_input("Ghost");
         ghost.id = Some(a.id);
         assert!(matches!(save_agent(&c, ghost), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn an_agent_step_limit_round_trips_and_survives_partial_edits() {
+        let c = conn();
+        let a = save_agent(&c, agent_input("Plain")).unwrap();
+        assert_eq!(a.max_tool_steps, None, "unset = the global setting");
+        let mut input = agent_input("Tight");
+        input.max_tool_steps = Some(5);
+        let a = save_agent(&c, input).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5));
+        let a = set_agent_servers(&c, a.id, Vec::new()).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5), "a permission edit keeps it");
+        let a = set_agent_native_tools(&c, a.id, NativeToolsConfig::default()).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5), "a folder edit keeps it");
+        for bad in [0, crate::settings::MAX_TOOL_STEPS + 1] {
+            let mut input = agent_input("Bad");
+            input.max_tool_steps = Some(bad);
+            assert!(matches!(save_agent(&c, input), Err(Error::InvalidInput(_))));
+        }
     }
 
     #[test]

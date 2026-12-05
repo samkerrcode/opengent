@@ -13,12 +13,15 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_core::agent::launcher::{self, RunParams, RunServices, MAX_PROMPT_CHARS};
+use agent_core::agent::launcher::{
+    self, RunParams, RunServices, CONTINUE_PROMPT, MAX_PROMPT_CHARS,
+};
 use agent_core::agent::{RunCoordinator, RunSink};
 use agent_core::agents::{Agent, ModelRef};
 use agent_core::config::{product, resolve_data_root, DataRoot};
 use agent_core::domain::{
-    ApprovalDecision, ChatId, RunEvent, RunEventPayload, ToolCallInfo, ToolCallStatus, ToolPolicy,
+    ApprovalDecision, ChatId, RunEvent, RunEventPayload, StopReason, ToolCallInfo, ToolCallStatus,
+    ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerConfig, McpServerStatus, McpStore, PermissionScope,
@@ -36,7 +39,8 @@ use crate::args::{self, Arg, Args};
 use crate::schedule::find_agent;
 use crate::term::{self, note};
 use crate::{
-    http_client, secret_store, CliError, Result, EXIT_CANCELLED, EXIT_FAILED, EXIT_INTERRUPTED,
+    http_client, secret_store, CliError, Result, EXIT_CANCELLED, EXIT_FAILED, EXIT_INCOMPLETE,
+    EXIT_INTERRUPTED,
 };
 
 /// How long the selected MCP servers get to connect before the run starts without them.
@@ -430,8 +434,18 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             .await?;
     writer.finish(Duration::from_secs(2));
     match status {
-        Some(MessageStatus::Complete) => Ok(()),
-        Some(MessageStatus::Cancelled) => Err(CliError::Exit(EXIT_CANCELLED)),
+        Some((MessageStatus::Complete, Some(StopReason::StepLimit))) => {
+            if !opts.json {
+                note(&format!(
+                    "note: stopped at the tool step limit before the model finished — continue \
+                     with `{bin} run --chat {chat_id} \"{CONTINUE_PROMPT}\"`",
+                    bin = product().slug
+                ));
+            }
+            Err(CliError::Exit(EXIT_INCOMPLETE))
+        }
+        Some((MessageStatus::Complete, _)) => Ok(()),
+        Some((MessageStatus::Cancelled, _)) => Err(CliError::Exit(EXIT_CANCELLED)),
         _ => Err(CliError::Exit(EXIT_FAILED)),
     }
 }

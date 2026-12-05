@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::domain::{ContentBlock, RunEvent, RunEventPayload, Usage};
+use crate::domain::{ContentBlock, RunEvent, RunEventPayload, StopReason, Usage};
 use crate::storage::chats::{
     checkpoint_assistant_blocks, finalize_assistant_message, set_message_model,
 };
@@ -120,10 +120,14 @@ impl<S: RunSink> RunRecorder<S> {
                 self.db
                     .spawn_job(move |conn| set_message_model(conn, &id, &model));
             }
-            RunEventPayload::Completed { .. } => self.finish(&mut p, MessageStatus::Complete, None),
-            RunEventPayload::Cancelled => self.finish(&mut p, MessageStatus::Cancelled, None),
+            // The stop reason is stored with the reply so the UI and CLI can explain an
+            // early end (e.g. the step limit) after a reload.
+            RunEventPayload::Completed { stop_reason } => {
+                self.finish(&mut p, MessageStatus::Complete, Some(*stop_reason), None)
+            }
+            RunEventPayload::Cancelled => self.finish(&mut p, MessageStatus::Cancelled, None, None),
             RunEventPayload::Failed { message } => {
-                self.finish(&mut p, MessageStatus::Failed, Some(message.clone()))
+                self.finish(&mut p, MessageStatus::Failed, None, Some(message.clone()))
             }
             RunEventPayload::Phase { .. }
             | RunEventPayload::Notice { .. }
@@ -143,11 +147,25 @@ impl<S: RunSink> RunRecorder<S> {
             .spawn_job(move |conn| checkpoint_assistant_blocks(conn, &id, &blocks));
     }
 
-    fn finish(&self, p: &mut Progress, status: MessageStatus, error: Option<String>) {
+    fn finish(
+        &self,
+        p: &mut Progress,
+        status: MessageStatus,
+        end_reason: Option<StopReason>,
+        error: Option<String>,
+    ) {
         p.finished = true;
         let (id, blocks, usage) = (self.message_id.clone(), p.blocks.clone(), p.usage);
         self.db.spawn_job(move |conn| {
-            finalize_assistant_message(conn, &id, &blocks, status, usage, error.as_deref())
+            finalize_assistant_message(
+                conn,
+                &id,
+                &blocks,
+                status,
+                end_reason,
+                usage,
+                error.as_deref(),
+            )
         });
     }
 }
@@ -184,6 +202,7 @@ impl<S: RunSink> Drop for RunRecorder<S> {
                     &id,
                     &blocks,
                     MessageStatus::Interrupted,
+                    None,
                     usage,
                     None,
                 )
@@ -254,6 +273,34 @@ mod tests {
         );
         assert_eq!(m.usage.unwrap().output_tokens, Some(2));
         assert_eq!(m.role, Role::Assistant);
+        assert_eq!(m.end_reason, Some(StopReason::EndTurn));
+    }
+
+    #[tokio::test]
+    async fn a_step_limited_reply_stores_why_it_ended() {
+        let db = Db::in_memory().unwrap();
+        let chat = db.call(|c| create_chat(c, "t")).await.unwrap();
+        let mid = db
+            .call(move |c| begin_assistant_message(c, chat.id, RunId::new(), "p", "m"))
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rec = RunRecorder::new(tx, db.clone(), mid);
+        rec.send(ev(
+            RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit,
+            },
+            0,
+        ));
+        drop(rec);
+        let m = db
+            .call(move |c| get_chat(c, chat.id))
+            .await
+            .unwrap()
+            .messages
+            .remove(0);
+        assert_eq!(m.status, MessageStatus::Complete);
+        assert_eq!(m.end_reason, Some(StopReason::StepLimit));
     }
 
     #[tokio::test]

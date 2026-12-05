@@ -202,7 +202,13 @@
           {#if item.text}<p>{item.text}</p>{/if}
         </article>
       {:else}
-        <AssistantTurnView turn={item.turn} chatId={chat.summary.id} model={item.turn.switchedModel ?? item.model} onretry={() => chatStore.retry(chat)} />
+        <AssistantTurnView
+          turn={item.turn}
+          chatId={chat.summary.id}
+          model={item.turn.switchedModel ?? item.model}
+          onretry={() => chatStore.retry(chat)}
+          oncontinue={item.id === chat.items.at(-1)?.id && !chat.activeRunId ? () => chatStore.continueTurn(chat) : undefined}
+        />
       {/if}
     {/each}
   </div>

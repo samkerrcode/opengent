@@ -17,8 +17,6 @@ use crate::{Error, Result};
 use super::tools::{cap_result_with, search, RunTools, ToolOutput, FIND_TOOLS};
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
-/// Maximum model↔tool round trips in one run; beyond that the run stops with a notice.
-const MAX_TOOL_STEPS: usize = 8;
 /// Maximum tool calls executed from a single model turn; extra calls get an error result.
 const MAX_CALLS_PER_STEP: usize = 16;
 /// How long a tool call may wait for the user's approval before it is auto-denied. Bounds
@@ -57,6 +55,10 @@ pub struct RunRequest {
     pub notices: Vec<String>,
     /// Model to switch to when `provider` fails before producing any output in a step.
     pub fallback: Option<FallbackModel>,
+    /// Tool steps (model turns whose tool calls are run) allowed in this run. Once they are
+    /// used up the run completes with `StopReason::StepLimit` instead of asking the model
+    /// again. The host resolves it (`settings::resolve_tool_steps`); at least 1.
+    pub max_tool_steps: usize,
 }
 
 /// A second model a run may switch to once (user-configured agents).
@@ -377,6 +379,7 @@ async fn run_loop<S: RunSink>(
     let mut tools = request.tools;
     let mut completion = request.completion;
     let mut tool_steps = 0usize;
+    let max_tool_steps = request.max_tool_steps.max(1);
 
     loop {
         // Re-derive the offered definitions each step: on-demand loading adds tools as
@@ -417,20 +420,6 @@ async fn run_loop<S: RunSink>(
             return;
         }
         tool_steps += 1;
-        if tool_steps > MAX_TOOL_STEPS {
-            emitter.emit(RunEventPayload::Notice {
-                message: format!(
-                    "Stopped after {MAX_TOOL_STEPS} tool steps; run the prompt again to continue."
-                ),
-            });
-            emitter.emit(RunEventPayload::Phase {
-                phase: RunPhase::Completed,
-            });
-            emitter.emit(RunEventPayload::Completed {
-                stop_reason: StopReason::EndTurn,
-            });
-            return;
-        }
 
         // Persist the assistant step in the working transcript, in stream order.
         let blocks = step
@@ -518,6 +507,18 @@ async fn run_loop<S: RunSink>(
             role: Role::Tool,
             blocks: results,
         });
+        // Budget used up: stop before asking the model again, so no tool call it requests
+        // is dropped and the stored reply ends on complete tool results — a new user turn
+        // ("Continue") then replays cleanly on every provider.
+        if tool_steps >= max_tool_steps {
+            emitter.emit(RunEventPayload::Phase {
+                phase: RunPhase::Completed,
+            });
+            emitter.emit(RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit,
+            });
+            return;
+        }
     }
 }
 
@@ -794,6 +795,7 @@ mod tests {
             tools: None,
             notices: Vec::new(),
             fallback: None,
+            max_tool_steps: 25,
         }
     }
 
@@ -1120,6 +1122,112 @@ mod tests {
         );
         let wire = serde_json::to_string(&events).unwrap();
         assert!(!wire.contains("sig-") && !wire.contains("test_family"));
+    }
+
+    fn tool_step(id: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(format!("step {id}")),
+            ProviderEvent::ToolCall {
+                id: id.into(),
+                name: "fs__read".into(),
+                arguments: "{}".into(),
+            },
+            ProviderEvent::Done(StopReason::ToolUse),
+        ]
+    }
+
+    fn scripted_tool_run(
+        steps: Vec<Vec<ProviderEvent>>,
+        max_tool_steps: usize,
+    ) -> (RunRequest, Arc<Mutex<Vec<CompletionRequest>>>) {
+        use crate::agent::tools::tests as tool_tests;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let catalog = vec![tool_tests::entry("fs", "read", "Read", &mut namer)];
+        let mut req = request(ChatId::new(), Duration::ZERO);
+        req.provider = Arc::new(ScriptedProvider {
+            steps: Mutex::new(steps),
+            requests: requests.clone(),
+        });
+        req.tools = Some(RunTools::new(
+            Arc::new(tool_tests::NoopHost),
+            catalog,
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        req.max_tool_steps = max_tool_steps;
+        (req, requests)
+    }
+
+    #[tokio::test]
+    async fn a_used_up_step_budget_stops_after_the_last_results() {
+        let (req, requests) =
+            scripted_tool_run(vec![tool_step("c1"), tool_step("c2"), tool_step("c3")], 2);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit
+            }
+        );
+        // Both budgeted steps ran their calls; the model was not asked a third time, so no
+        // requested call was dropped unrun.
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                RunEventPayload::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["c1", "c2"]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.payload, RunEventPayload::Notice { .. })),
+            "the stop reason explains itself; no notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_finishes_within_the_budget_ends_normally() {
+        let done = vec![
+            ProviderEvent::TextDelta("all done".into()),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (req, requests) = scripted_tool_run(vec![tool_step("c1"), done], 2);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::EndTurn
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_zero_step_budget_still_allows_one_step() {
+        let (req, requests) = scripted_tool_run(vec![tool_step("c1"), tool_step("c2")], 0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     /// A host whose policy can be tightened while an approval prompt is open. Calling it

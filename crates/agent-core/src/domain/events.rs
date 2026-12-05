@@ -28,6 +28,34 @@ pub enum StopReason {
     ToolUse,
     MaxTokens,
     Cancelled,
+    /// The run used its tool-step budget and stopped before the model finished; the user
+    /// can continue it with a new turn. Set by the agent loop, never by a provider.
+    StepLimit,
+}
+
+impl StopReason {
+    /// The stored form (`messages.end_reason`); the same strings as the wire format.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::ToolUse => "tool_use",
+            Self::MaxTokens => "max_tokens",
+            Self::Cancelled => "cancelled",
+            Self::StepLimit => "step_limit",
+        }
+    }
+
+    /// `None` for values this build doesn't know (a newer build wrote them).
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "end_turn" => Self::EndTurn,
+            "tool_use" => Self::ToolUse,
+            "max_tokens" => Self::MaxTokens,
+            "cancelled" => Self::Cancelled,
+            "step_limit" => Self::StepLimit,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
