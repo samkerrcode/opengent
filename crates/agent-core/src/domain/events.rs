@@ -31,6 +31,10 @@ pub enum StopReason {
     /// The run used its tool-step budget and stopped before the model finished; the user
     /// can continue it with a new turn. Set by the agent loop, never by a provider.
     StepLimit,
+    /// Like `MaxTokens`, but the reply was cut off inside a tool call: the partial call was
+    /// dropped and not run. Set by an adapter that dropped the call itself, or by the agent
+    /// loop when a cut-off step still carried calls.
+    TruncatedToolCall,
 }
 
 impl StopReason {
@@ -42,6 +46,7 @@ impl StopReason {
             Self::MaxTokens => "max_tokens",
             Self::Cancelled => "cancelled",
             Self::StepLimit => "step_limit",
+            Self::TruncatedToolCall => "truncated_tool_call",
         }
     }
 
@@ -53,8 +58,15 @@ impl StopReason {
             "max_tokens" => Self::MaxTokens,
             "cancelled" => Self::Cancelled,
             "step_limit" => Self::StepLimit,
+            "truncated_tool_call" => Self::TruncatedToolCall,
             _ => return None,
         })
+    }
+
+    /// The model was cut off by a token limit: its output limit or, for many local
+    /// servers, the context window (both are reported the same way).
+    pub fn is_cut_off(self) -> bool {
+        matches!(self, Self::MaxTokens | Self::TruncatedToolCall)
     }
 }
 

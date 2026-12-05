@@ -100,7 +100,7 @@ connect to anything or touch the keychain, and they never print secret values.
 | `1` | The run or command failed (the reason is on stderr) |
 | `2` | Usage error: bad arguments, or something named that doesn't exist |
 | `3` | Cancelled: Ctrl-C, a termination signal, or the output was closed |
-| `4` | Incomplete: the reply was stored but stopped at the tool step limit before the model finished; continue it with `--chat` (see below) |
+| `4` | Incomplete: the reply was stored but stopped before the model finished — at the tool step limit (continue it with `--chat`, see below) or cut off by a token limit (see [Troubleshooting](#troubleshooting)) |
 | `130` | A second Ctrl-C quit without waiting for the cancellation to be saved |
 
 ## Running prompts
@@ -354,4 +354,5 @@ The command line and the app can run at the same time, and so can several comman
 | `warning: the OS credential store is unavailable` | The keychain can't be reached (for example in a session without a login keychain), so stored API keys can't be read |
 | A keychain prompt on macOS | Expected for a newly built binary; see [Install](#install) |
 | `stopped at the tool step limit before the model finished` (exit `4`) | The reply used all its tool steps. Run the printed command to continue in the same chat, or raise *Tool steps per reply* in the app (or the agent's limit) |
+| `the reply was cut off by a token limit` (exit `4`) | The model reached its output limit, or the server's context window filled up (local servers report both the same way). If it adds `a tool call was cut off and not run`, the model never got to use the tool. Check that the provider's context window in the app is no larger than what the server actually serves (for llama.cpp, its `--ctx-size` per slot), then send the prompt again or start a new chat |
 | Nothing useful on stderr | Run again with `OPENGENT_LOG=debug` |

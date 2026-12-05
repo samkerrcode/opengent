@@ -642,7 +642,8 @@ fn mock_arguments(tool: &str) -> String {
 }
 
 /// OpenAI-compatible model: after a tool result it answers "done"; otherwise it calls the
-/// tool named by `call <name>` in the prompt when that tool is offered.
+/// tool named by `call <name>` in the prompt when that tool is offered. A prompt containing
+/// `cut off` ends with `finish_reason: "length"` partway through a `list_files` call.
 async fn model_mock() -> (String, Offered) {
     let offered: Offered = Arc::default();
     let o = Arc::clone(&offered);
@@ -666,6 +667,12 @@ async fn model_mock() -> (String, Offered) {
         };
         let sse = if last["role"] == "tool" {
             text("done")
+        } else if last["content"].to_string().contains("cut off") {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"I will list the files."},"finish_reason":null}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_files","arguments":"{\"pa"}}]},"finish_reason":"length"}]}),
+            )
         } else {
             let prompt = last["content"].to_string();
             match tools.iter().find(|t| prompt.contains(&format!("call {t}"))) {
@@ -1257,4 +1264,38 @@ async fn a_reply_stopped_at_the_step_limit_exits_4_and_can_be_continued() {
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!(reply_status(&app.db, chat), MessageStatus::Complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_cut_off_by_a_token_limit_exits_4_and_says_what_was_lost() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": { "enabled": true } }))
+        .unwrap();
+    let o = app.cli(&["run", "--model", &model, "cut off"]).await;
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("cut off by a token limit"), "{err}");
+    assert!(err.contains("a tool call was cut off and not run"), "{err}");
+    let chat = chat_of(&o);
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::chats::get_chat(c, chat))
+        .await
+        .unwrap();
+    let reply = stored.messages.last().unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(
+        reply.end_reason,
+        Some(agent_core::domain::StopReason::TruncatedToolCall)
+    );
+    assert!(
+        !reply
+            .blocks
+            .iter()
+            .any(|b| matches!(b, agent_core::domain::ContentBlock::ToolCall { .. })),
+        "the cut-off call is not stored"
+    );
 }

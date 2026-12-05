@@ -25,8 +25,8 @@ use args::{Arg, Args};
 pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_CANCELLED: u8 = 3;
-/// The reply was stored but stopped before the model finished (the tool step limit); the
-/// chat can be continued.
+/// The reply was stored but stopped before the model finished: the tool step limit (the
+/// chat can be continued) or a token limit cut it off.
 pub const EXIT_INCOMPLETE: u8 = 4;
 /// A second Ctrl-C quit without waiting for the cancellation to be stored.
 pub const EXIT_INTERRUPTED: u8 = 130;
@@ -105,7 +105,7 @@ Usage:
 
 Schedules run while the desktop app is open.
 Exit codes: 0 completed, {EXIT_FAILED} failed, {EXIT_USAGE} usage error, {EXIT_CANCELLED} cancelled,
-{EXIT_INCOMPLETE} stopped at the tool step limit (continue with --chat).
+{EXIT_INCOMPLETE} incomplete (tool step limit: continue with --chat; or cut off by a token limit).
 Environment: {data_dir} (data folder), {log} (log filter for stderr, e.g. debug).
 ",
         version = product().version,

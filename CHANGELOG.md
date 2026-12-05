@@ -24,11 +24,24 @@ under *Unreleased*.
   limit use at most 8.
 - **Platform**: `opengent run` exits with code `4` when the reply stopped at the tool step
   limit, and prints the command that continues it on stderr.
+- **Chat**: A reply cut off by a token limit now says what was lost: a tool call that was cut
+  off and not run, or reasoning with no answer. The notice is saved with the reply, so it's
+  still there after a reload.
 
 ### Changed
 
+- **Chat**: The cut-off notice now names both causes — the model's output limit or the
+  server's context window — and points to the provider's *Context window* setting.
+- **Platform**: `opengent run` also exits with code `4` when the reply was cut off by a token
+  limit, with a note on stderr.
 - **Tools**: The default tool step limit rose from 8 to 25. At the limit, the reply now ends
   after that step's results instead of dropping the calls the model asked for next.
+
+### Fixed
+
+- **Providers**: A tool call cut off by a token limit is never run. Gemini could previously
+  run such a call; Anthropic replies sent it to the tool loop, where it failed, and the run
+  kept going.
 
 ### Security
 

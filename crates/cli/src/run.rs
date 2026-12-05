@@ -444,6 +444,21 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             }
             Err(CliError::Exit(EXIT_INCOMPLETE))
         }
+        Some((MessageStatus::Complete, Some(reason))) if reason.is_cut_off() => {
+            if !opts.json {
+                let lost = if reason == StopReason::TruncatedToolCall {
+                    "; a tool call was cut off and not run"
+                } else {
+                    ""
+                };
+                note(&format!(
+                    "note: the reply was cut off by a token limit — the model's output limit or \
+                     the server's context window{lost}. If the server's context is smaller than \
+                     the provider's context window setting in the app, lower the setting"
+                ));
+            }
+            Err(CliError::Exit(EXIT_INCOMPLETE))
+        }
         Some((MessageStatus::Complete, _)) => Ok(()),
         Some((MessageStatus::Cancelled, _)) => Err(CliError::Exit(EXIT_CANCELLED)),
         _ => Err(CliError::Exit(EXIT_FAILED)),
