@@ -171,6 +171,11 @@ In every case:
   stored locally
   with the message it came with, never crosses IPC or appears in search, and is only sent
   back to the provider family that issued it.
+- The webview makes no network requests of its own and can't leave the app: every frame's
+  navigations are limited to the app origin, the artifact scheme and empty documents.
+  WebRTC is off; engine preconnects and DNS prefetching are off on macOS, and on Windows
+  all WebView2 traffic goes to a dead-end loopback proxy. These are checked at startup;
+  if any can't be confirmed, model-authored HTML won't run on that machine.
 - Provider traffic originates in Rust, never the webview. API keys live in the OS keychain.
   HTTPS is required for non-loopback endpoints unless the user explicitly opts out, and
   redirects are never followed.

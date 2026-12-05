@@ -65,12 +65,8 @@ if (!/^[\r\n -~]*$/.test(licenseText)) {
 writeFileSync(resolve(root, "src-tauri/license.txt"), licenseText.replace(/\r?\n/g, "\r\n"));
 
 // Tauri config overlay (merged over src-tauri/tauri.conf.json via `--config`).
-// The merge is JSON Merge Patch (RFC 7396): arrays are replaced wholesale, so the
-// overlay's windows array must carry every window property, not just the overrides.
-const baseConfig = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
-const baseWindows = baseConfig.app?.windows ?? [{ label: "main" }];
-const windows = baseWindows.map((w) => ({ ...w, title: product.displayName }));
-
+// No windows here: the main window is built in code (src-tauri/src/window.rs), which takes
+// its title from the same product.json fields through agent-core.
 const tauriOut = resolve(root, "src-tauri/tauri.product.conf.json");
 writeFileSync(
   tauriOut,
@@ -79,7 +75,6 @@ writeFileSync(
       productName: product.displayName,
       version: product.version,
       identifier: product.identifier,
-      app: { windows },
       bundle: {
         shortDescription: product.description,
         copyright: product.copyright,

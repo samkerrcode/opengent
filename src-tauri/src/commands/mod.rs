@@ -28,6 +28,7 @@ use tauri::ipc::Channel;
 use tauri::State;
 use ts_rs::TS;
 
+use crate::isolation::{Isolation, IsolationStatus};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -49,6 +50,15 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         platform: std::env::consts::OS,
         debug_build: cfg!(debug_assertions),
     }
+}
+
+/// Whether isolated frames (model-authored HTML) can run on this machine. Waits for the
+/// startup check if it hasn't finished.
+#[tauri::command]
+pub async fn get_isolation_status(
+    isolation: State<'_, Isolation>,
+) -> Result<IsolationStatus, Error> {
+    Ok(isolation.status().await)
 }
 
 #[tauri::command]

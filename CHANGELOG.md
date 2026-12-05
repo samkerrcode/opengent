@@ -30,6 +30,15 @@ under *Unreleased*.
 - **Tools**: The default tool step limit rose from 8 to 25. At the limit, the reply now ends
   after that step's results instead of dropping the calls the model asked for next.
 
+### Security
+
+- **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
+  longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
+  DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content
+  process crashes, the app page reloads instead of staying blank (up to three times a
+  minute, so a page that crashes on load doesn't reload forever). Nothing changes in normal
+  use: the window makes no network requests of its own.
+
 ## 0.3.0 — 2026-12-03
 
 ### Added
