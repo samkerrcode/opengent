@@ -15,9 +15,10 @@
 //   xAI output_modalities filter drops.
 // - "use tool <name>" against a request with tools returns a function_call item; the
 //   follow-up must answer every call with a function_call_output.
-// - Both protocols: "use tool create_chart" sends a valid inline bar chart; "use tool
-//   create_chart from <file> [x_column] [y_column]" charts a workspace file (columns
-//   default to `x` and `y`). Other tools get `{ "text": "hello from the mock …" }`.
+// - Both protocols: "use tool show_chart" sends a valid inline bar chart; "use tool
+//   show_chart from <file> [x_column] [y_column]" charts a workspace file (columns
+//   default to `x` and `y`). `create_chart`, its name in 0.3.x, is an alias.
+//   Other tools get `{ "text": "hello from the mock …" }`.
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
 //   unless their schema is strict-compatible — otherwise the request fails with 400.
@@ -28,10 +29,14 @@ const port = Number(process.argv[2] ?? 8787);
 const models = ["mock-fast", "mock-slow", "mock-vision", "mock-reasoning"];
 const SECRET = "mock-openai";
 
-// Arguments the mock sends for a tool call; `create_chart` gets a chart it will accept.
+// Old tool names a prompt may still use ("use tool create_chart").
+const TOOL_ALIASES = { create_chart: "show_chart" };
+const toolName = (wanted) => TOOL_ALIASES[wanted] ?? wanted;
+
+// Arguments the mock sends for a tool call; `show_chart` gets a chart it will accept.
 function toolArguments(name, prompt, fallback) {
-  if (name !== "create_chart") return JSON.stringify({ text: fallback });
-  const file = /use tool create_chart from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);
+  if (name !== "show_chart") return JSON.stringify({ text: fallback });
+  const file = /use tool (?:show_chart|create_chart) from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);
   if (file) {
     return JSON.stringify({ type: "line", title: `Chart of ${file[1]}`, data_file: file[1], x_column: file[2] ?? "x", y_columns: [file[3] ?? "y"] });
   }
@@ -141,7 +146,7 @@ async function handleResponses(req, res, body) {
 
   const toolCall = !lastIsResult && body.tools?.length && /use tool (\S+)/.exec(userText);
   if (toolCall) {
-    const wanted = toolCall[1];
+    const wanted = toolName(toolCall[1]);
     const name = body.tools.some((t) => t.name === wanted) ? wanted : body.tools[0].name;
     await streamText(`Calling the \`${name}\` tool now.`, "commentary");
     const i = index++;
@@ -237,7 +242,7 @@ createServer(async (req, res) => {
     const answeringTool = parsed.messages.at(-1)?.role === "tool";
     const toolCall = !answeringTool && parsed.tools?.length && /use tool (\S+)/.exec(last);
     if (toolCall) {
-      const wanted = toolCall[1];
+      const wanted = toolName(toolCall[1]);
       const spec = parsed.tools.find((t) => t.function?.name === wanted);
       const name = spec ? wanted : parsed.tools[0].function.name;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });

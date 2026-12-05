@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use ts_rs::TS;
 
 pub use chart::{ChartPoint, ChartSeries, ChartSource, ChartSpec, ChartType, ChartX};
-pub use tool::CREATE_CHART;
+pub use tool::SHOW_CHART;
+pub(crate) use tool::{migrate_renamed_names, migrate_renamed_policies};
 
 use crate::domain::ArtifactId;
 use crate::mcp::ToolInfo;

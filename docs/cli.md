@@ -218,12 +218,12 @@ app's confirmation dialog — and has no options for it. Commands run in the cha
 workspace, and every process a command starts is stopped when it finishes, times out, or
 the run is interrupted (Ctrl-C).
 
-**Charts.** The built-in `create_chart` tool (*Settings → Artifacts*, on by default) follows
+**Charts.** The built-in `show_chart` tool (*Settings → Artifacts*, on by default) follows
 the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
 title and each series' range:
 
 ```text
-[tool] Artifacts/create_chart
+[tool] Artifacts/show_chart
 [chart] Quarterly sales (open the chat in the app to see it)
   - 2026: 4 point(s), min 140 USD, max 190 USD
 ```

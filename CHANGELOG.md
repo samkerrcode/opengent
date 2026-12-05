@@ -36,6 +36,9 @@ under *Unreleased*.
   limit, with a note on stderr.
 - **Tools**: The default tool step limit rose from 8 to 25. At the limit, the reply now ends
   after that step's results instead of dropping the calls the model asked for next.
+- **Tools**: The chart tool is renamed from `create_chart` to `show_chart` (*Show chart*),
+  since it only shows the user a chart and changes nothing. Permissions you set for it in
+  Settings, a chat or an agent carry over, and older chats keep showing their charts.
 
 ### Fixed
 

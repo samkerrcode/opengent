@@ -41,7 +41,7 @@ pub struct NativeBrief {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ArtifactsBrief {
-    /// `create_chart` is offered.
+    /// `show_chart` is offered.
     pub chart: bool,
     /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
     pub data_file: bool,
@@ -263,7 +263,7 @@ impl BuiltinHost {
         (!entries.is_empty() || !disabled.is_empty()).then_some((entries, disabled))
     }
 
-    /// Why `create_chart` can't read a `data_file` in this run, or `None` when it can: the
+    /// Why `show_chart` can't read a `data_file` in this run, or `None` when it can: the
     /// native tools are on for the run and `preview_data` (the read the file input stands in
     /// for) runs without asking. Approval is per tool, so a chart call can't ask on
     /// `preview_data`'s behalf: under `Ask` the file input is refused, not read unasked.
@@ -325,7 +325,7 @@ impl BuiltinHost {
             chart_tool::parameters(data_file)
         }) {
             brief.artifacts = Some(ArtifactsBrief {
-                chart: e.iter().any(|e| e.tool == artifacts::CREATE_CHART),
+                chart: e.iter().any(|e| e.tool == artifacts::SHOW_CHART),
                 data_file,
                 disabled: off.clone(),
             });
@@ -399,7 +399,7 @@ impl BuiltinHost {
                     }
                     Group::Artifacts => {
                         let commands = host.commands_offered();
-                        create_chart(&inner, &arguments, roots.as_deref(), commands)
+                        show_chart(&inner, &arguments, roots.as_deref(), commands)
                     }
                 }
             })
@@ -445,7 +445,7 @@ fn run_command(
 
 /// Validates and stores a chart; the result is the summary for the model plus the part
 /// the UI renders it from. `commands` says whether `run_command` is offered to the run.
-fn create_chart(
+fn show_chart(
     inner: &Inner,
     arguments: &Value,
     roots: Option<&Roots>,

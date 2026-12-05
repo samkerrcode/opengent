@@ -371,7 +371,7 @@ Svelte UI  ──typed commands / ordered Channel──▶  Tauri host (src-taur
                                              ├── mcp         rmcp client (stdio, Streamable HTTP)
                                              ├── native      built-in file tools, per-chat workspace
                                              ├── sandbox     run_command launch path, sandbox abstraction
-                                             └── artifacts   create_chart: chart specs, snapshots
+                                             └── artifacts   show_chart: chart specs, snapshots
 ```
 
 Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):

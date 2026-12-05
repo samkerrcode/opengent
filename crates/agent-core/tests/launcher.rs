@@ -356,13 +356,13 @@ const WRITE_CALL: &str = concat!(
     "\n\ndata: [DONE]\n\n"
 );
 const CHART_INLINE_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"bar\",\"title\":\"Sales\",\"series\":[{\"name\":\"EU\",\"points\":[{\"x\":\"Q1\",\"y\":3},{\"x\":\"Q2\",\"y\":5}]}]}"}}]},"finish_reason":null}]}"#,
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"show_chart","arguments":"{\"type\":\"bar\",\"title\":\"Sales\",\"series\":[{\"name\":\"EU\",\"points\":[{\"x\":\"Q1\",\"y\":3},{\"x\":\"Q2\",\"y\":5}]}]}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
 const CHART_FILE_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"line\",\"title\":\"Daily\",\"data_file\":\"d.csv\",\"x_column\":\"day\",\"y_columns\":[\"visits\"]}"}}]},"finish_reason":null}]}"#,
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"show_chart","arguments":"{\"type\":\"line\",\"title\":\"Daily\",\"data_file\":\"d.csv\",\"x_column\":\"day\",\"y_columns\":[\"visits\"]}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -525,7 +525,7 @@ async fn native_tools_are_offered_only_where_allowed() {
     let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
+    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["show_chart"]);
 
     // On in Settings, but turned off in this chat.
     enable_native(&h);
@@ -540,7 +540,7 @@ async fn native_tools_are_offered_only_where_allowed() {
     .unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
+    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["show_chart"]);
 
     // An agent without a `builtin:native` entry.
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
@@ -760,7 +760,7 @@ async fn inline_charts_work_without_native_tools() {
     let requests = requests.await.unwrap();
     let first = common::request_json(&requests[0]);
     let tool = &first["tools"][0]["function"];
-    assert_eq!(tool["name"], "create_chart");
+    assert_eq!(tool["name"], "show_chart");
     assert!(tool["parameters"]["properties"].get("data_file").is_none());
     let system = first["messages"][0]["content"].to_string();
     assert!(
@@ -816,8 +816,8 @@ async fn charts_from_a_file_are_snapshots() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["function"]["name"] == "create_chart")
-        .expect("create_chart offered");
+        .find(|t| t["function"]["name"] == "show_chart")
+        .expect("show_chart offered");
     assert!(chart["function"]["parameters"]["properties"]["data_file"].is_object());
     let system = first["messages"][0]["content"].to_string();
     assert!(system.contains("call `preview_data` first"), "{system}");
@@ -844,7 +844,7 @@ async fn charts_from_a_file_are_snapshots() {
 
 /// `data_file` stands in for `preview_data`, so it is offered and accepted only when that
 /// tool runs without asking: under Ask or Block a file call is refused at dispatch, even
-/// though `create_chart` itself is allowed, and the file is never read.
+/// though `show_chart` itself is allowed, and the file is never read.
 #[tokio::test(flavor = "multi_thread")]
 async fn file_charts_follow_the_preview_data_policy() {
     for (policy, needle) in [("ask", "asks before reading"), ("block", "disabled")] {
@@ -880,8 +880,8 @@ async fn file_charts_follow_the_preview_data_policy() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|t| t["function"]["name"] == "create_chart")
-            .expect("create_chart offered");
+            .find(|t| t["function"]["name"] == "show_chart")
+            .expect("show_chart offered");
         assert!(
             chart["function"]["parameters"]["properties"]
                 .get("data_file")
@@ -900,6 +900,87 @@ async fn file_charts_follow_the_preview_data_policy() {
             .unwrap();
         assert_eq!(none, 0, "{policy}: nothing stored");
     }
+}
+
+/// `show_chart` was `create_chart` in 0.3: a chat that called it still replays to the
+/// provider as stored, and its chart is still found from the stored result.
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_with_calls_under_the_old_chart_name_replay_and_keep_their_chart() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _) = scripted(&h, vec![CHART_INLINE_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "chart it"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    // Store the call the way 0.3 did.
+    let id = chat.id;
+    let renamed = db
+        .call(move |c| {
+            c.execute(
+                "UPDATE messages SET blocks = replace(blocks, '\"show_chart\"', '\"create_chart\"')
+                 WHERE chat_id = ?1",
+                [id.to_string()],
+            )
+            .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert!(renamed > 0);
+    let old_call = |m: &StoredMessage| {
+        m.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolCall { name, .. } if name == "create_chart"))
+    };
+    assert!(messages(&db, chat.id).await.iter().any(old_call));
+
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "thanks"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let raw = requests.await.unwrap().remove(0);
+    assert_eq!(offered_tools(&raw), ["show_chart"]);
+    let request = common::request_json(&raw);
+    let history = request["messages"].as_array().unwrap();
+    let call = history
+        .iter()
+        .find_map(|m| m["tool_calls"].as_array())
+        .expect("the old call is replayed");
+    assert_eq!(call[0]["function"]["name"], "create_chart");
+    let result = history
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("its result is replayed");
+    assert_eq!(result["tool_call_id"], call[0]["id"]);
+    assert!(result["content"].to_string().contains("min 3, max 5"));
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Complete);
+    assert!(stored.iter().any(old_call), "history is not rewritten");
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let artifact = artifact_id(&content);
+    let chart = db
+        .call(move |c| artifacts_repo::get(c, id, artifact))
+        .await
+        .unwrap();
+    let ArtifactPayload::Chart(spec) = chart.payload;
+    assert_eq!(spec.title, "Sales");
 }
 
 #[tokio::test(flavor = "multi_thread")]
