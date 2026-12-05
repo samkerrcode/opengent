@@ -53,48 +53,50 @@
   </SettingRow>
 </SettingsGroup>
 
-<SettingsGroup
-  title="Tool permissions"
-  description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here."
->
-  <SettingRow
-    label="Default permission"
-    description="Used for each tool without its own permission below."
-    error={policyError}
-    controlId="artifacts-default-policy"
+{#if artifacts?.enabled}
+  <SettingsGroup
+    title="Tool permissions"
+    description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here."
   >
-    {#if artifacts}
-      <select
-        id="artifacts-default-policy"
-        value={artifacts.default_policy}
-        onchange={(e) =>
-          update({ artifacts: { default_policy: e.currentTarget.value as ToolPolicy } }, (err) => (policyError = err))}
-      >
-        <option value="always_allow">Allow</option>
-        <option value="ask">Ask</option>
-      </select>
-      {#if overrides}
-        <button class="btn-ghost btn-sm" onclick={() => setPolicies({})} title="Clear per-tool choices so every tool follows the default">Reset all</button>
+    <SettingRow
+      label="Default permission"
+      description="Used for each tool without its own permission below."
+      error={policyError}
+      controlId="artifacts-default-policy"
+    >
+      {#if artifacts}
+        <select
+          id="artifacts-default-policy"
+          value={artifacts.default_policy}
+          onchange={(e) =>
+            update({ artifacts: { default_policy: e.currentTarget.value as ToolPolicy } }, (err) => (policyError = err))}
+        >
+          <option value="always_allow">Allow</option>
+          <option value="ask">Ask</option>
+        </select>
+        {#if overrides}
+          <button class="btn-ghost btn-sm" onclick={() => setPolicies({})} title="Clear per-tool choices so every tool follows the default">Reset all</button>
+        {/if}
       {/if}
+    </SettingRow>
+    {#if artifacts && artifactStore.status}
+      <ul class="tools" aria-label="Permission for each artifact tool">
+        {#each artifactStore.status.tools as t (t.name)}
+          {@const own = artifacts.tool_policies[t.name]}
+          {@const policy = own ?? artifacts.default_policy}
+          <li class="tool" class:off={policy === "block"}>
+            <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
+            <ToolAccessBadge access={t.access} />
+            {#if own}
+              <button class="ovr" title="Set for this tool — click to use the default permission" onclick={() => setTool(t.name, null)}>●</button>
+            {/if}
+            <ToolPolicySelect value={policy} label="Permission for {t.name}" onchange={(p) => setTool(t.name, p)} />
+          </li>
+        {/each}
+      </ul>
     {/if}
-  </SettingRow>
-  {#if artifacts && artifactStore.status}
-    <ul class="tools" aria-label="Permission for each artifact tool">
-      {#each artifactStore.status.tools as t (t.name)}
-        {@const own = artifacts.tool_policies[t.name]}
-        {@const policy = own ?? artifacts.default_policy}
-        <li class="tool" class:off={policy === "block"}>
-          <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
-          <ToolAccessBadge access={t.access} />
-          {#if own}
-            <button class="ovr" title="Set for this tool — click to use the default permission" onclick={() => setTool(t.name, null)}>●</button>
-          {/if}
-          <ToolPolicySelect value={policy} label="Permission for {t.name}" onchange={(p) => setTool(t.name, p)} />
-        </li>
-      {/each}
-    </ul>
-  {/if}
-</SettingsGroup>
+  </SettingsGroup>
+{/if}
 
 <style>
   select {

@@ -614,7 +614,8 @@ when it asks turns file charts on for that chat's later turns.
    keys (Home and End jump to the ends). **View data** opens a table of every value.
    A value that's missing from the file shows as *no value*.
 3. *Settings → Artifacts* turns charts off app-wide and sets the `show_chart`
-   permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
+   permission (*Allow* by default, or *Ask*, or *Disable*); the permissions are shown
+   only while artifacts are on. In a chat, ⚒ **Tools** lists
    *Artifacts* below *Native tools*: turn it off for the chat or change the permission
    there. Agents can make charts once you tick **Artifacts** in the agent editor's *Tools*
    card.

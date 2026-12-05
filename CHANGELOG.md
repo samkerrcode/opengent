@@ -44,6 +44,8 @@ under *Unreleased*.
 - **Tools**: The chart tool is renamed from `create_chart` to `show_chart` (*Show chart*),
   since it only shows the user a chart and changes nothing. Permissions you set for it in
   Settings, a chat or an agent carry over, and older chats keep showing their charts.
+- **Tools**: *Settings → Artifacts* hides the tool permissions while artifacts are off,
+  since they have no effect then.
 
 ### Fixed
 
