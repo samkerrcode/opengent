@@ -39,8 +39,9 @@ under *Unreleased*.
 
 ### Fixed
 
-- **Providers**: A tool call cut off by a token limit is never run. Anthropic and Gemini
-  replies could previously run a call whose arguments had been cut short.
+- **Providers**: A tool call cut off by a token limit is never run. Gemini could previously
+  run such a call; Anthropic replies sent it to the tool loop, where it failed, and the run
+  kept going.
 
 ### Security
 

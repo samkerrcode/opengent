@@ -215,16 +215,15 @@ struct Step {
 
 impl Step {
     /// A step cut off by a token limit never runs its tool calls: the last one's arguments
-    /// may be truncated JSON (some adapters already drop it, others can't tell). The calls
-    /// leave the step's blocks too, so stored and replayed history has no call without a
-    /// result, and the reply ends as `TruncatedToolCall` so the user learns what was lost.
+    /// may be truncated JSON (some adapters already drop it, others can't tell). With no
+    /// calls left the run completes here; a call is stored only through the `ToolCall` event
+    /// sent when it runs, so none reaches the history. The reply ends as `TruncatedToolCall`
+    /// so the user learns what was lost.
     fn drop_cut_off_calls(&mut self) {
         if !self.stop_reason.is_cut_off() || self.calls.is_empty() {
             return;
         }
         self.calls.clear();
-        self.blocks
-            .retain(|b| !matches!(b, ContentBlock::ToolCall { .. }));
         self.stop_reason = StopReason::TruncatedToolCall;
     }
 
