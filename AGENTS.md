@@ -35,13 +35,17 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
   first-party CSV/JSON table reader.
 - `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
-  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`, `confine` rewrites a `Launch` for a `SandboxPolicy`),
-  `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
-  `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
+  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`; `confine`, on a blocking thread, returns `Confined::Launch`
+  (a rewritten `Launch`) or `Confined::Started` (a tree the backend spawned itself)), `Sandbox::run` (enforce, or run
+  unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and `exec` (process group / job object
+  via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
   the profile text; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
-  would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Other platforms get
-  `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
+  would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Windows
+  (`native-sandbox` feature, default): `mxc` (BaseContainer through `mxc-sdk`; every request is checked with
+  `v1::probe` and refused unless it runs in a BaseContainer with no host ACL changes; folders beside the way to a
+  grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d).
+  Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
 - `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and

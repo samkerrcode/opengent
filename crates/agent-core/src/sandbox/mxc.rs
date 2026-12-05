@@ -1,0 +1,1038 @@
+//! The Windows backend: each command starts in a BaseContainer, the kernel-enforced process
+//! sandbox of Windows 11 24H2 and later (`CreateProcessSecurityEnvironment`), through
+//! Microsoft's MXC SDK (`mxc-sdk`), which starts the process itself.
+//!
+//! A BaseContainer refuses every file access its request doesn't grant. What a confined
+//! command may do:
+//! - read and write the workspace and read-write folders; read the read-only folders and the
+//!   system's program folders (`Program Files`, `Program Files (x86)`, `ProgramData`, and
+//!   Windows itself, which every container reads); nothing else on disk;
+//! - list names but not read contents on the drives those folders are on: the drive roots
+//!   are "enumerable" (Node's `realpath` and PowerShell look them up), which the SDK applies
+//!   to everything below them. So that the names in the user's home folder and the app's
+//!   data root stay private too, each folder beside the way to a granted folder (the home
+//!   folder's other children, other chats' workspaces) is denied outright, up to
+//!   [`MAX_HIDDEN`];
+//! - no network, in or out, the host's loopback included;
+//! - no clipboard and no input into other windows.
+//!
+//! Every process the command starts stays in the container and its job object, which is
+//! killed when the command ends.
+//!
+//! On hosts without a usable BaseContainer the SDK falls back to AppContainer tiers, the
+//! last of which adds entries to host folders' ACLs for the run. This backend never runs
+//! those: `probe` and every run check the exact request with the SDK (`v1::probe`, which
+//! shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer without
+//! ACL changes. A host that can't is `Unavailable`, which leaves the user's unsandboxed
+//! opt-in.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use mxc_sdk::v1;
+
+use super::exec::plain;
+use super::{
+    shell_launch, Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy, ShellDirs,
+    Started,
+};
+
+/// Most folders denied in one request. Each adds about a millisecond to a command's start
+/// (measured: 290 → +0.2 s, 1,800 → +2 s); past this, the remaining names stay listable.
+const MAX_HIDDEN: usize = 512;
+
+/// Environment variables naming the system's program folders, which commands may read.
+const SYSTEM_READ: &[&str] = &["ProgramFiles", "ProgramFiles(x86)", "ProgramData"];
+
+/// The tier `v1::probe` reports for a BaseContainer.
+const BASE_CONTAINER: &str = "base-container";
+
+/// Windows' BaseContainer through the MXC SDK.
+pub struct Mxc;
+
+impl SandboxBackend for Mxc {
+    fn name(&self) -> &'static str {
+        "mxc"
+    }
+
+    fn probe(&self) -> Probe {
+        match host() {
+            Ok(_) => Probe::Enforced,
+            Err(reason) => Probe::Unavailable {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
+        let support = *host().as_ref().map_err(Clone::clone)?;
+        Ok(Confined::Started(Box::new(start(launch, policy, support)?)))
+    }
+}
+
+/// What this host's BaseContainer can enforce itself, beyond grants.
+#[derive(Debug, Clone, Copy)]
+struct Support {
+    /// Denied paths (else a request with any falls back to an ACL-changing tier).
+    deny: bool,
+    /// Enumerable paths (PSEC 1.1).
+    enumerate: bool,
+}
+
+/// The host check, once per process: the SDK's facts, then a test command under a real
+/// request that must be confined.
+fn host() -> &'static Result<Support, String> {
+    static HOST: OnceLock<Result<Support, String>> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let out = v1::probe(None)
+            .map_err(|e| format!("Windows' process sandbox couldn't be checked ({e})"))?;
+        if !out.probes.base_container_api_present {
+            return Err(
+                "Windows' process sandbox (BaseContainer) needs Windows 11 version 24H2 or later"
+                    .into(),
+            );
+        }
+        let support = Support {
+            deny: out.probes.base_container_supports_deny_paths,
+            enumerate: out.probes.base_container_supports_enumerate_paths,
+        };
+        test_run(support).map_err(|e| format!("Windows' process sandbox isn't working: {e}"))?;
+        Ok(support)
+    })
+}
+
+/// Runs a PowerShell command, as every run does, in a folder inside a denied one (as a
+/// workspace is inside the data root): it must be able to write there, and must not read a
+/// file beside it.
+fn test_run(support: Support) -> Result<(), String> {
+    let base =
+        std::env::temp_dir().join(format!("opengent-sandbox-probe-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<(), String> {
+        let secret = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(base.join("ws"))
+            .and_then(|()| std::fs::create_dir_all(base.join("beside")))
+            .and_then(|()| std::fs::write(base.join(r"beside\secret.txt"), &secret))
+            .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
+        let root = std::fs::canonicalize(&base)
+            .map_err(|e| format!("its test folder couldn't be found ({e})"))?;
+        let ws = root.join("ws");
+        let launch = shell_launch(
+            r"Set-Content -LiteralPath made.txt -Value ok; Get-Content -LiteralPath ..\beside\secret.txt",
+            &ShellDirs {
+                cwd: ws.clone(),
+                home: ws.clone(),
+                tmp: ws.clone(),
+            },
+            |name| std::env::var_os(name),
+        );
+        let policy = SandboxPolicy::for_run(&ws, [], vec![root]);
+        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
+            .map_err(|e| format!("a test command {e}"))?;
+        let made = std::fs::read_to_string(ws.join("made.txt")).unwrap_or_default();
+        if output.contains(&secret) || code == 0 {
+            return Err("it didn't stop a test command reading a file outside its folder".into());
+        }
+        if made.trim() != "ok" {
+            tracing::warn!(code, %output, "the sandbox's test command failed");
+            return Err(format!(
+                "a test command couldn't write to its own folder (exit code {code})"
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&base);
+    result
+}
+
+/// Waits up to `timeout` for a started command; its exit code and merged output.
+fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String), String> {
+    let readers: Vec<_> = process
+        .take_output()
+        .into_iter()
+        .map(|mut r| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = r.read_to_end(&mut out);
+                out
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    let code = loop {
+        match process.try_wait() {
+            Ok(Some(code)) => break Ok(code),
+            Ok(None) if started.elapsed() > timeout => break Err("didn't finish".to_owned()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => break Err(format!("couldn't be waited for ({e})")),
+        }
+    };
+    // Dropping it kills what's left and closes the SDK's ends of the pipes.
+    drop(process);
+    let output: Vec<u8> = readers
+        .into_iter()
+        .flat_map(|r| r.join().unwrap_or_default())
+        .collect();
+    Ok((code?, String::from_utf8_lossy(&output).into_owned()))
+}
+
+/// Starts `launch` in a BaseContainer confined to `policy`.
+fn start(launch: Launch, policy: &SandboxPolicy, support: Support) -> Result<Contained, String> {
+    if policy.network != Network::Blocked {
+        return Err("this sandbox can't allow network access yet".into());
+    }
+    let home = dirs::home_dir()
+        .and_then(|h| std::fs::canonicalize(h).ok())
+        .map(|h| plain(&h));
+    let system: Vec<PathBuf> = SYSTEM_READ
+        .iter()
+        .filter_map(|name| launch.env.get(OsStr::new(name)))
+        .map(PathBuf::from)
+        .collect();
+    let paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
+    let request = request(&launch, &paths)?;
+    check(&request)?;
+    let options = v1::SpawnOptions {
+        telemetry: Some(v1::TelemetryConfig {
+            enabled: Some(false),
+        }),
+    };
+    let mut process = v1::spawn(request, options)
+        .map_err(|e| format!("Windows couldn't start it in the sandbox ({e})"))?;
+    for warning in process.warnings() {
+        tracing::warn!(%warning, "command sandbox");
+    }
+    // No input can be sent: the command sees end-of-file, as with a null stdin.
+    drop(process.take_stdin());
+    Ok(Contained(process))
+}
+
+/// Refuses a request the SDK wouldn't run in a BaseContainer, or would run only after
+/// changing host folders' ACLs.
+fn check(request: &v1::ContainerRequest) -> Result<(), String> {
+    let out = v1::probe(Some(request))
+        .map_err(|e| format!("Windows' process sandbox couldn't check it ({e})"))?;
+    if let Some(e) = out.error {
+        return Err(e);
+    }
+    match (out.tier, out.needs_dacl_augmentation) {
+        (Some(BASE_CONTAINER), Some(false)) => Ok(()),
+        (tier, _) => Err(format!(
+            "Windows would run it only with weaker isolation that changes folder permissions \
+             ({})",
+            tier.unwrap_or("no tier")
+        )),
+    }
+}
+
+/// The request for `launch` under `paths`: no network, clipboard or input injection, and
+/// exactly `launch`'s environment.
+fn request(launch: &Launch, paths: &Paths) -> Result<v1::ContainerRequest, String> {
+    let mut request = v1::ContainerRequest::new(command_line(&launch.program, &launch.args)?);
+    let mut config = v1::configs::ProcessContainerConfig::default();
+    if !paths.enumerate.is_empty() {
+        let mut filesystem = v1::configs::ProcessContainerFilesystem::default();
+        filesystem.enumerate_paths = strings(&paths.enumerate)?;
+        config.filesystem = Some(filesystem);
+    }
+    request.containment = v1::Containment::ProcessContainer(config);
+    request.filesystem = Some(v1::FilesystemPolicy {
+        readwrite_paths: strings(&paths.read_write)?,
+        readonly_paths: strings(&paths.read)?,
+        denied_paths: strings(&paths.deny)?,
+        clear_policy_on_exit: None,
+    });
+    request.network = Some(v1::NetworkPolicy {
+        egress: Some(v1::NetworkEgressPolicy {
+            default: Some(v1::NetworkAction::Deny),
+            ..Default::default()
+        }),
+        ingress: Some(v1::NetworkIngressPolicy {
+            default: Some(v1::NetworkAction::Deny),
+            host_loopback: Some(v1::NetworkAction::Deny),
+        }),
+        ..Default::default()
+    });
+    // `disable` would also take PowerShell's window station away (it fails to start).
+    request.ui = Some(v1::UiPolicy {
+        disable: false,
+        clipboard: v1::ClipboardPolicy::None,
+        allow_input_injection: false,
+    });
+    request.working_directory = Some(string(plain(&launch.cwd).as_os_str())?);
+    request.environment = Some(
+        launch
+            .env
+            .iter()
+            .map(|(k, v)| Ok((string(k)?, string(v)?)))
+            .collect::<Result<_, String>>()?,
+    );
+    request.inherit_default_environment = Some(false);
+    Ok(request)
+}
+
+/// The paths of one request, as plain (not verbatim) Windows paths.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Paths {
+    read_write: Vec<PathBuf>,
+    read: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
+    enumerate: Vec<PathBuf>,
+}
+
+impl Paths {
+    /// Grants `policy`'s folders (and `system`'s, read-only) that exist. Denies `policy`'s
+    /// denied paths, except one with a grant inside (denying it outright would also refuse
+    /// looking it up on the way to the grant, which breaks PowerShell and Node): that one is
+    /// already unreadable, and the folders beside the way to the grant are denied instead,
+    /// as are those beside the way from each granted folder's drive root and the home
+    /// folder's children, so their names can't be listed.
+    fn plan(
+        policy: &SandboxPolicy,
+        system: &[PathBuf],
+        home: Option<&Path>,
+        support: Support,
+        disk: &dyn Disk,
+    ) -> Result<Self, String> {
+        let mut read_write: Vec<PathBuf> = Vec::new();
+        for p in &policy.read_write {
+            let p = plain(p);
+            if disk.is_dir(&p) && !read_write.contains(&p) {
+                read_write.push(p);
+            }
+        }
+        let mut read: Vec<PathBuf> = Vec::new();
+        for p in policy.read.iter().chain(system) {
+            let p = plain(p);
+            if disk.is_dir(&p) && !read_write.contains(&p) && !read.contains(&p) {
+                read.push(p);
+            }
+        }
+        let grants: Vec<&PathBuf> = read_write.iter().chain(&read).collect();
+        // Inside a grant (or one): readable, so never hidden.
+        let within = |p: &Path| grants.iter().any(|g| p.starts_with(g));
+        // A grant or above one: looked up on the way to it.
+        let on_the_way = |p: &Path| grants.iter().any(|g| g.starts_with(p));
+
+        let mut deny: Vec<PathBuf> = Vec::new();
+        for d in &policy.deny {
+            let d = plain(d);
+            if within(&d) {
+                if !support.deny {
+                    return Err(format!(
+                        "this version of Windows can't keep `{}` out of a granted folder",
+                        d.display()
+                    ));
+                }
+                deny.push(d);
+            } else if support.deny && !on_the_way(&d) && disk.is_dir(&d) {
+                deny.push(d);
+            }
+        }
+
+        if support.deny {
+            // The folders whose other children are hidden: the home folder, and every folder
+            // between a grant and its drive root that isn't readable itself.
+            let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
+            if let Some(home) = home.filter(|h| !within(h)) {
+                parents.insert(home.to_path_buf());
+            }
+            for g in &grants {
+                for a in g.ancestors().skip(1) {
+                    if a.parent().is_none() {
+                        break;
+                    }
+                    if !within(a) {
+                        parents.insert(a.to_path_buf());
+                    }
+                }
+            }
+            // Shallow first: the home folder's children matter more than the hundredth
+            // other chat's workspace.
+            let mut parents: Vec<PathBuf> = parents.into_iter().collect();
+            parents.sort_by_key(|p| p.components().count());
+            'hide: for parent in parents {
+                for child in disk.subfolders(&parent) {
+                    if deny.len() >= MAX_HIDDEN {
+                        tracing::debug!(max = MAX_HIDDEN, "command sandbox: hidden-folder cap");
+                        break 'hide;
+                    }
+                    if !on_the_way(&child) && !within(&child) && !deny.contains(&child) {
+                        deny.push(child);
+                    }
+                }
+            }
+        }
+
+        let mut enumerate: Vec<PathBuf> = Vec::new();
+        if support.enumerate {
+            for g in &grants {
+                if let Some(root) = g.ancestors().last() {
+                    if !enumerate.iter().any(|r| r == root) {
+                        enumerate.push(root.to_path_buf());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            read_write,
+            read,
+            deny,
+            enumerate,
+        })
+    }
+}
+
+/// What planning reads from the disk.
+trait Disk {
+    fn is_dir(&self, path: &Path) -> bool;
+    /// The folders directly in `path` that a request can deny: real folders (no links or
+    /// other reparse points) this process can open. Denying anything else fails the
+    /// container's start.
+    fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
+}
+
+struct RealDisk;
+
+impl Disk for RealDisk {
+    fn is_dir(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
+
+    fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            // On Windows, an entry's metadata comes with the listing and isn't followed.
+            .filter(|e| {
+                e.metadata().is_ok_and(|m| {
+                    m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                })
+            })
+            .map(|e| e.path())
+            .filter(|p| std::fs::read_dir(p).is_ok())
+            .collect()
+    }
+}
+
+/// A command running in its container. Dropping it kills the tree and tears the container
+/// down.
+struct Contained(v1::MxcProcess);
+
+impl Started for Contained {
+    fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
+        [self.0.take_stdout(), self.0.take_stderr()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        self.0.try_wait()
+    }
+
+    fn kill(&mut self) {
+        // Terminates the container's job object and waits for it to empty; fails harmlessly
+        // when nothing is left.
+        let _ = self.0.kill();
+    }
+}
+
+/// `program` and `args` as one Windows command line, quoted so that the C runtime's (and
+/// `CommandLineToArgvW`'s) splitting gives them back.
+fn command_line(program: &Path, args: &[OsString]) -> Result<String, String> {
+    let program = string(program.as_os_str())?;
+    // Unreachable for a real path: Windows file names can't contain quotes.
+    if program.contains('"') {
+        return Err("the program's path contains a quote".into());
+    }
+    let mut line = format!("\"{program}\"");
+    for arg in args {
+        line.push(' ');
+        quote(&string(arg)?, &mut line);
+    }
+    Ok(line)
+}
+
+/// Appends `arg` to `line` as one argument: as is when nothing needs quoting, otherwise in
+/// quotes with each quote and the backslashes before it (and those at the end) escaped.
+fn quote(arg: &str, line: &mut String) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        line.push_str(arg);
+        return;
+    }
+    line.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        let escaped = if c == '"' {
+            backslashes * 2 + 1
+        } else {
+            backslashes
+        };
+        line.extend(std::iter::repeat_n('\\', escaped));
+        line.push(c);
+        backslashes = 0;
+    }
+    line.extend(std::iter::repeat_n('\\', backslashes * 2));
+    line.push('"');
+}
+
+fn string(s: &OsStr) -> Result<String, String> {
+    s.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("`{}` isn't valid Unicode", s.to_string_lossy()))
+}
+
+fn strings(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    paths.iter().map(|p| string(p.as_os_str())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap};
+
+    const BOTH: Support = Support {
+        deny: true,
+        enumerate: true,
+    };
+
+    /// An in-memory folder tree: each folder and the subfolders a request could deny.
+    struct FakeDisk(HashMap<PathBuf, Vec<PathBuf>>);
+
+    impl FakeDisk {
+        /// `dirs` are full paths; every ancestor exists too.
+        fn new(dirs: &[&str]) -> Self {
+            let mut tree: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+            for d in dirs {
+                let mut child = PathBuf::from(d);
+                tree.entry(child.clone()).or_default();
+                while let Some(parent) = child.parent() {
+                    let kids = tree.entry(parent.to_path_buf()).or_default();
+                    if !kids.contains(&child) {
+                        kids.push(child.clone());
+                    }
+                    child = parent.to_path_buf();
+                }
+            }
+            Self(tree)
+        }
+    }
+
+    impl Disk for FakeDisk {
+        fn is_dir(&self, path: &Path) -> bool {
+            self.0.contains_key(path)
+        }
+        fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
+            let mut kids = self.0.get(path).cloned().unwrap_or_default();
+            kids.sort();
+            kids
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    /// A user's machine: the data root in the home folder with three chats' workspaces, a
+    /// project on another drive, and the system's program folders.
+    fn machine() -> FakeDisk {
+        FakeDisk::new(&[
+            r"C:\Users\u\.ssh",
+            r"C:\Users\u\Documents\taxes",
+            r"C:\Users\u\AppData\Local",
+            r"C:\Users\u\.og\logs",
+            r"C:\Users\u\.og\workspaces\a\.home",
+            r"C:\Users\u\.og\workspaces\b",
+            r"C:\Users\u\.og\workspaces\c",
+            r"C:\Users\Public",
+            r"C:\Program Files\Git",
+            r"C:\ProgramData",
+            r"C:\Windows\System32",
+            r"C:\dev\other",
+            r"D:\work\proj\src",
+            r"D:\work\secret",
+            r"D:\games",
+        ])
+    }
+
+    fn run_policy() -> SandboxPolicy {
+        SandboxPolicy::for_run(
+            Path::new(r"\\?\C:\Users\u\.og\workspaces\a"),
+            [(PathBuf::from(r"\\?\D:\work\proj"), false)],
+            vec![PathBuf::from(r"\\?\C:\Users\u\.og")],
+        )
+    }
+
+    fn system() -> Vec<PathBuf> {
+        paths(&[
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+        ])
+    }
+
+    #[test]
+    fn grants_the_workspace_folders_and_system_and_hides_whats_beside_them() {
+        let plan = Paths::plan(
+            &run_policy(),
+            &system(),
+            Some(Path::new(r"C:\Users\u")),
+            BOTH,
+            &machine(),
+        )
+        .unwrap();
+        assert_eq!(plan.read_write, paths(&[r"C:\Users\u\.og\workspaces\a"]));
+        // Verbatim prefixes are gone, and a system folder that doesn't exist is left out.
+        assert_eq!(
+            plan.read,
+            paths(&[r"D:\work\proj", r"C:\Program Files", r"C:\ProgramData"])
+        );
+        // The data root itself isn't denied (the workspace is looked up through it); what's
+        // beside the way to the workspace and the project is, shallowest first.
+        assert_eq!(
+            plan.deny,
+            paths(&[
+                r"C:\Users\Public",
+                r"D:\work\secret",
+                r"C:\Users\u\.ssh",
+                r"C:\Users\u\AppData",
+                r"C:\Users\u\Documents",
+                r"C:\Users\u\.og\logs",
+                r"C:\Users\u\.og\workspaces\b",
+                r"C:\Users\u\.og\workspaces\c",
+            ])
+        );
+        // Drive roots are never denied, and nothing on the way to a grant is.
+        for kept in [r"C:\dev", r"C:\Windows", r"D:\games", r"C:\Users\u\.og"] {
+            assert!(!plan.deny.contains(&PathBuf::from(kept)), "{kept}");
+        }
+        assert_eq!(plan.enumerate, paths(&[r"C:\", r"D:\"]));
+    }
+
+    #[test]
+    fn a_denied_path_without_a_grant_inside_is_denied_itself() {
+        let policy = SandboxPolicy::for_run(
+            Path::new(r"C:\Users\u\.og\workspaces\a"),
+            [],
+            paths(&[r"C:\dev", r"C:\missing"]),
+        );
+        let plan = Paths::plan(&policy, &[], None, BOTH, &machine()).unwrap();
+        assert_eq!(plan.deny[0], PathBuf::from(r"C:\dev"));
+        assert!(!plan.deny.contains(&PathBuf::from(r"C:\missing")));
+    }
+
+    #[test]
+    fn without_os_support_nothing_is_denied_or_enumerated() {
+        let none = Support {
+            deny: false,
+            enumerate: false,
+        };
+        let plan = Paths::plan(
+            &run_policy(),
+            &system(),
+            Some(Path::new(r"C:\Users\u")),
+            none,
+            &machine(),
+        )
+        .unwrap();
+        assert_eq!(plan.read_write.len(), 1);
+        assert!(
+            plan.deny.is_empty() && plan.enumerate.is_empty(),
+            "{plan:?}"
+        );
+
+        // A denied folder inside a granted one can't be left to the default: refused.
+        let policy = SandboxPolicy::for_run(
+            Path::new(r"C:\Users\u\.og\workspaces\a"),
+            [],
+            paths(&[r"C:\Users\u\.og\workspaces\a\.home"]),
+        );
+        let e = Paths::plan(&policy, &[], None, none, &machine()).unwrap_err();
+        assert!(e.contains("can't keep"), "{e}");
+        let plan = Paths::plan(&policy, &[], None, BOTH, &machine()).unwrap();
+        assert_eq!(
+            plan.deny[0],
+            PathBuf::from(r"C:\Users\u\.og\workspaces\a\.home")
+        );
+    }
+
+    #[test]
+    fn hidden_folders_are_capped_shallowest_first() {
+        let mut dirs: Vec<String> = (0..MAX_HIDDEN + 50)
+            .map(|i| format!(r"C:\Users\u\.og\workspaces\w{i:04}"))
+            .collect();
+        dirs.push(r"C:\Users\u\.og\workspaces\a".into());
+        dirs.push(r"C:\Users\u\Documents".into());
+        let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let disk = FakeDisk::new(&dirs);
+        let plan = Paths::plan(
+            &run_policy(),
+            &[],
+            Some(Path::new(r"C:\Users\u")),
+            BOTH,
+            &disk,
+        )
+        .unwrap();
+        assert_eq!(plan.deny.len(), MAX_HIDDEN);
+        assert_eq!(plan.deny[0], PathBuf::from(r"C:\Users\u\Documents"));
+    }
+
+    #[test]
+    fn a_granted_home_folder_hides_nothing_in_it() {
+        let policy = SandboxPolicy::for_run(
+            Path::new(r"C:\Users\u\.og\workspaces\a"),
+            [(PathBuf::from(r"C:\Users\u"), false)],
+            vec![],
+        );
+        let plan = Paths::plan(
+            &policy,
+            &[],
+            Some(Path::new(r"C:\Users\u")),
+            BOTH,
+            &machine(),
+        )
+        .unwrap();
+        assert_eq!(plan.deny, paths(&[r"C:\Users\Public"]));
+    }
+
+    #[test]
+    fn command_lines_split_back_into_the_same_arguments() {
+        let line = |args: &[&str]| {
+            command_line(
+                Path::new(r"C:\Windows\System32\cmd.exe"),
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            line(&["-NoProfile", "-EncodedCommand", "AAB+/=="]),
+            r#""C:\Windows\System32\cmd.exe" -NoProfile -EncodedCommand AAB+/=="#
+        );
+        assert_eq!(
+            line(&["a b", ""]),
+            r#""C:\Windows\System32\cmd.exe" "a b" """#
+        );
+        // Backslashes are literal unless they precede a quote (or the closing one).
+        assert_eq!(
+            line(&[r"C:\a\", r#"say "hi""#, r#"a\"b"#, r"C:\x y\"]),
+            r#""C:\Windows\System32\cmd.exe" C:\a\ "say \"hi\"" "a\\\"b" "C:\x y\\""#
+        );
+    }
+
+    #[test]
+    fn requests_deny_network_clipboard_and_input_and_pass_the_environment() {
+        let launch = Launch {
+            program: r"C:\Windows\System32\cmd.exe".into(),
+            args: vec!["/c".into(), "ver".into()],
+            cwd: r"\\?\C:\Users\u\.og\workspaces\a".into(),
+            env: BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]),
+        };
+        let plan = Paths {
+            read_write: paths(&[r"C:\ws"]),
+            read: paths(&[r"C:\ro"]),
+            deny: paths(&[r"C:\no"]),
+            enumerate: paths(&[r"C:\"]),
+        };
+        let r = request(&launch, &plan).unwrap();
+        assert_eq!(r.command, r#""C:\Windows\System32\cmd.exe" /c ver"#);
+        assert_eq!(
+            r.working_directory.as_deref(),
+            Some(r"C:\Users\u\.og\workspaces\a")
+        );
+        assert_eq!(
+            r.environment,
+            Some(vec![("SystemRoot".into(), r"C:\Windows".into())])
+        );
+        assert_eq!(r.inherit_default_environment, Some(false));
+        let fs = r.filesystem.unwrap();
+        assert_eq!(
+            (fs.readwrite_paths, fs.readonly_paths, fs.denied_paths),
+            (
+                vec![r"C:\ws".into()],
+                vec![r"C:\ro".into()],
+                vec![r"C:\no".into()]
+            )
+        );
+        let v1::Containment::ProcessContainer(config) = r.containment else {
+            panic!("not a ProcessContainer");
+        };
+        assert_eq!(
+            config.filesystem.unwrap().enumerate_paths,
+            vec![r"C:\".to_owned()]
+        );
+        let network = r.network.unwrap();
+        assert_eq!(
+            network.egress.unwrap().default,
+            Some(v1::NetworkAction::Deny)
+        );
+        let ingress = network.ingress.unwrap();
+        assert_eq!(ingress.default, Some(v1::NetworkAction::Deny));
+        assert_eq!(ingress.host_loopback, Some(v1::NetworkAction::Deny));
+        let ui = r.ui.unwrap();
+        assert_eq!(ui.clipboard, v1::ClipboardPolicy::None);
+        assert!(!ui.allow_input_injection);
+    }
+
+    #[test]
+    fn network_access_is_refused_rather_than_granted() {
+        let launch = Launch {
+            program: r"C:\Windows\System32\cmd.exe".into(),
+            args: vec![],
+            cwd: r"C:\".into(),
+            env: BTreeMap::new(),
+        };
+        let policy = SandboxPolicy {
+            read: vec![],
+            read_write: vec![],
+            deny: vec![],
+            network: Network::Unrestricted,
+        };
+        let e = start(launch, &policy, BOTH).err().expect("refused");
+        assert!(e.contains("network"), "{e}");
+    }
+
+    // Live tests: they need a host with a BaseContainer (Windows 11 24H2 or later). Run by
+    // hand: `cargo test -p agent-core --lib sandbox::mxc -- --ignored`.
+
+    use crate::sandbox::{Exit, Limits, Sandbox};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    /// A data root with two chat workspaces, a read-only and a read-write granted folder,
+    /// and a folder nothing grants, under a fresh temporary folder.
+    struct Host {
+        base: PathBuf,
+        data: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!("opengent-mxc-{}", uuid::Uuid::new_v4()));
+            for dir in [
+                r"data\workspaces\chat\.home",
+                r"data\workspaces\chat\.tmp",
+                r"data\workspaces\other",
+                "ro",
+                "rw",
+                "outside",
+            ] {
+                std::fs::create_dir_all(base.join(dir)).unwrap();
+            }
+            for (file, text) in [
+                (r"data\settings.json", "app-settings"),
+                (r"data\workspaces\other\notes.txt", "other-chat"),
+                (r"ro\r.txt", "read-only-grant"),
+                (r"outside\o.txt", "outside-grant"),
+            ] {
+                std::fs::write(base.join(file), text).unwrap();
+            }
+            let base = std::fs::canonicalize(&base).unwrap();
+            Self {
+                data: base.join("data"),
+                workspace: base.join(r"data\workspaces\chat"),
+                base,
+            }
+        }
+
+        fn policy(&self) -> SandboxPolicy {
+            SandboxPolicy::for_run(
+                &self.workspace,
+                [(self.base.join("ro"), false), (self.base.join("rw"), true)],
+                vec![self.data.clone()],
+            )
+        }
+
+        async fn run(&self, command: &str, timeout: Duration) -> (Exit, String) {
+            let cancel = CancellationToken::new();
+            self.run_with(command, timeout, &cancel).await.unwrap()
+        }
+
+        async fn run_with(
+            &self,
+            command: &str,
+            timeout: Duration,
+            cancel: &CancellationToken,
+        ) -> Result<(Exit, String), String> {
+            let sandbox = Sandbox::with_backend(Arc::new(Mxc));
+            assert_eq!(*sandbox.probe(), Probe::Enforced);
+            let launch = shell_launch(
+                command,
+                &ShellDirs {
+                    cwd: self.workspace.clone(),
+                    home: self.workspace.join(".home"),
+                    tmp: self.workspace.join(".tmp"),
+                },
+                |name| std::env::var_os(name),
+            );
+            let limits = Limits {
+                timeout,
+                max_output: 20_000,
+            };
+            let ran = sandbox
+                .run(launch, &self.policy(), false, limits, cancel)
+                .await?;
+            assert!(ran.enforced);
+            // Tearing the container down closes every end of its output pipes.
+            assert!(!ran.outcome.incomplete, "{}", ran.outcome.output);
+            Ok((ran.outcome.exit, ran.outcome.output))
+        }
+
+        fn path(&self, rel: &str) -> String {
+            plain(&self.base.join(rel)).display().to_string()
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_probe_reports_enforced() {
+        assert_eq!(Mxc.probe(), Probe::Enforced);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_commands_run_in_the_workspace_and_granted_folders() {
+        let h = Host::new();
+        let (exit, out) = h
+            .run(
+                &format!(
+                    "Set-Content made.txt ok; Get-Content made.txt; \
+                     Get-Content -LiteralPath '{}'; \
+                     Set-Content -LiteralPath '{}' rw; \
+                     (Get-Location).Path; $env:USERPROFILE",
+                    h.path(r"ro\r.txt"),
+                    h.path(r"rw\w.txt"),
+                ),
+                MINUTE,
+            )
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(
+            out.contains("ok") && out.contains("read-only-grant"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.base.join(r"rw\w.txt"))
+                .unwrap()
+                .trim(),
+            "rw"
+        );
+        assert!(
+            out.contains(&plain(&h.workspace).display().to_string()),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_reads_and_writes_outside_the_grants_are_denied() {
+        let h = Host::new();
+        for (what, command) in [
+            ("data root", format!("Get-Content -LiteralPath '{}'", h.path(r"data\settings.json"))),
+            (
+                "other chat",
+                format!("Get-Content -LiteralPath '{}'", h.path(r"data\workspaces\other\notes.txt")),
+            ),
+            ("ungranted", format!("Get-Content -LiteralPath '{}'", h.path(r"outside\o.txt"))),
+            (
+                "home",
+                r"Get-ChildItem -LiteralPath (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Roaming') -Name -ErrorAction Stop".into(),
+            ),
+            ("write ro", format!("Set-Content -LiteralPath '{}' x", h.path(r"ro\new.txt"))),
+            ("write outside", format!("Set-Content -LiteralPath '{}' x", h.path(r"outside\new.txt"))),
+            ("write data root", format!("Set-Content -LiteralPath '{}' x", h.path(r"data\new.txt"))),
+            (
+                "list other chat",
+                format!("Get-ChildItem -LiteralPath '{}' -Name", h.path(r"data\workspaces\other")),
+            ),
+        ] {
+            let (exit, out) = h.run(&command, MINUTE).await;
+            assert_ne!(exit, Exit::Code(0), "{what}: {out}");
+            for secret in ["app-settings", "other-chat", "outside-grant"] {
+                assert!(!out.contains(secret), "{what}: {out}");
+            }
+            if what == "list other chat" {
+                assert!(!out.contains("notes.txt"), "{what}: {out}");
+            }
+        }
+        for written in [r"ro\new.txt", r"outside\new.txt", r"data\new.txt"] {
+            assert!(!h.base.join(written).exists(), "{written}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_network_is_denied() {
+        let h = Host::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (what, command) in [
+            (
+                "loopback",
+                format!("$c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', {port}); 'CONNECTED'"),
+            ),
+            (
+                "internet",
+                "$c = New-Object Net.Sockets.TcpClient; $c.Connect('1.1.1.1', 443); 'CONNECTED'".into(),
+            ),
+            ("dns", "[Net.Dns]::GetHostAddresses('example.com'); 'RESOLVED'".into()),
+        ] {
+            // A failed .NET call doesn't stop a script by default.
+            let command = format!("$ErrorActionPreference = 'Stop'; {command}");
+            let (exit, out) = h.run(&command, MINUTE).await;
+            assert_ne!(exit, Exit::Code(0), "{what}: {out}");
+            assert!(!out.contains("CONNECTED") && !out.contains("RESOLVED"), "{what}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_the_tree_is_killed_at_the_timeout_and_on_cancel() {
+        let h = Host::new();
+        let beat = h.workspace.join("beat");
+        let size = || std::fs::metadata(&beat).map_or(0, |m| m.len());
+        // A grandchild appends to `beat` twice a second for as long as it lives.
+        let command = "Start-Process -NoNewWindow -FilePath powershell.exe -ArgumentList \
+            '-NoProfile','-Command','while ($true) { Add-Content beat x; Start-Sleep -Milliseconds 500 }'; \
+            Start-Sleep 2; Write-Output ready; Start-Sleep -Seconds 600";
+        let (exit, out) = h.run(command, Duration::from_secs(20)).await;
+        assert_eq!(exit, Exit::TimedOut, "{out}");
+        assert!(out.contains("ready") && size() > 0, "{out}");
+        let after = size();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(size(), after, "a grandchild outlived the timeout");
+
+        std::fs::remove_file(&beat).unwrap();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            c.cancel();
+        });
+        let e = h.run_with(command, MINUTE, &cancel).await.unwrap_err();
+        assert_eq!(e, "cancelled");
+        let after = size();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(size(), after, "a grandchild outlived the cancel");
+    }
+}

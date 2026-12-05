@@ -28,7 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
-| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS; on Windows, without one and only after you opt in |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
@@ -534,9 +534,10 @@ very moment is a remaining edge case.
 on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the command's
 output. It is one more native tool, with the *Destructive* badge.
 
-> **Sandbox on macOS only.** On macOS, commands run in a sandbox that keeps them to the
-> workspace and the folders you grant, with no network (see [The macOS
-> sandbox](#the-macos-sandbox)). Windows has no sandbox yet, so there commands can only run
+> **Sandbox on macOS and Windows 11 24H2 or later.** There, commands run in a sandbox that
+> keeps them to the workspace and the folders you grant, with no network (see [The macOS
+> sandbox](#the-macos-sandbox) and [The Windows sandbox](#the-windows-sandbox)). Windows 10
+> and earlier versions of Windows 11 have no sandbox, so there commands can only run
 > **unsandboxed**, with your account's full permissions, and only after you turn that on.
 > An unsandboxed command can read, change or delete any of your files and reach the
 > internet; folder limits and network rules don't apply to it. A model can be tricked into
@@ -547,8 +548,9 @@ output. It is one more native tool, with the *Destructive* badge.
 
 1. Turn on native tools (see [Native tools & workspace](#native-tools--workspace)).
 2. In *Settings → Native tools → Commands*, *Sandbox* shows whether a sandbox is available
-   and, if not, why. When it is (macOS), there is nothing to turn on. While none is
-   available, turn on **Run commands without a sandbox** and confirm in the system dialog.
+   and, if not, why. When it is (macOS, Windows 11 24H2 or later), there is nothing to turn
+   on. While none is available, turn on **Run commands without a sandbox** and confirm in
+   the system dialog.
    Turning it off needs no confirmation; from then on commands are refused, also in replies
    already running (one already running finishes).
 3. Ask for something that needs a command: "count the lines in inputs/log.txt with wc",
@@ -568,9 +570,11 @@ With the sandbox, the switch and the badge aren't shown.
 such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locations, plus
 `PSModulePath` set to Windows PowerShell's own module folders), with `HOME` (and on Windows the user-profile and
 AppData variables) pointing at a private `.home` folder and the temporary folder at `.tmp`,
-both in the workspace. Nothing else from the app's environment is passed on. There is no
-input: interactive prompts fail. Output and errors are returned together, in the order
-they were written.
+both in the workspace. Nothing else from the app's environment is passed on. PowerShell
+runs with its execution policy set to *Bypass* for that process only, so script shims such as
+`npm.ps1` work whatever the machine's policy. There is no input: interactive prompts fail.
+Output and errors are returned together, in the order they were written (in the Windows
+sandbox, in the order they arrive, which can differ slightly).
 
 Each command runs as its own process group (a job object on Windows). When it finishes,
 times out or is cancelled — or you stop the reply — every process it started is stopped
@@ -625,13 +629,63 @@ installs (`pip install`, `npm install`, `brew`) fail. Apple's tool shims (`/usr/
 `cc`) keep a small lookup cache in the workspace's `.tmp`, so their first call in a chat
 takes a second or two longer.
 
+#### The Windows sandbox
+
+On Windows 11 version 24H2 and later, every command runs in a BaseContainer, the process
+sandbox built into the Windows kernel, started through Microsoft's MXC SDK. No virtual
+machine or container image is involved: the command runs on your PC with your installed
+tools, but Windows refuses whatever its rules don't allow. The rules start from "deny
+everything" and allow only:
+
+| | Allowed |
+|---|---|
+| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
+| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Network | None: no internet, no local servers (`localhost` included), no DNS |
+| Other | No clipboard, no typing or clicking into other windows |
+
+Everything else is refused with *Access is denied* (or the program's own words for it, such
+as *Access to the path … is denied* or *EPERM*). Every process a command starts runs in the
+same container and is stopped with it.
+
+Models are told up front what they can't reach, and that `~`, `$HOME` and
+`$env:USERPROFILE` are the workspace's private `.home`, not your home folder. When the
+sandbox refuses something, the result says so.
+
+Before the first command, the app checks once that Windows has the BaseContainer and runs a
+test command in it, which must be able to write its own folder and must be refused reading
+the folder beside it. If that fails — on Windows 10 and Windows 11 before 24H2, for example
+— *Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in
+above. Each command is checked again before it starts: Windows can also run sandboxed
+programs with weaker isolation that works by changing the permissions of your folders while
+they run, and the app never allows that — such a command is refused, not run another way.
+The SDK's telemetry is turned off for every command.
+
+What this means in practice: programs installed for all users work (Windows' own tools,
+Git, Node.js, Python or .NET installed in `Program Files`), but programs installed only for
+you can't run: those under `AppData` (per-user Python, `AppData\Roaming\npm` global npm
+packages, Scoop) or in your home folder (`.cargo`, `.rustup`), and the Microsoft Store's
+`python` alias. Grant their folder read-only if a command needs one — keeping in mind that
+such folders can also hold credentials (for example `.cargo\credentials.toml`), which
+commands can then read. Downloads and package installs fail. A command takes about half a
+second longer to start than unsandboxed.
+
+What the Windows sandbox can't hide: a command can read (not change) the registry, as any
+program you run can; it can see the size and dates of some files it can't read; and it can
+list folder and file names — not contents — on the drives of the workspace and granted
+folders. In your home folder and the app's data folder it sees only the names of the
+folders along the way to the workspace and granted folders (your home folder's top-level
+folders, for instance, but nothing inside them); with more than about 500 such folders (many
+chats), the names inside some other chats' workspaces become listable too.
+
 **Limits.**
 
 | Limit | Value |
 |---|---|
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
-| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive` (Windows PowerShell 5.1) on Windows |
+| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass` (Windows PowerShell 5.1) on Windows |
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
 escapes the stop at the end; its later output is reported missing (on macOS it stays

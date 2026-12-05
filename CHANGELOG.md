@@ -34,11 +34,19 @@ under *Unreleased*.
   checked against a test policy before the first command and is reported unavailable if it
   doesn't hold. The *Run commands without a
   sandbox* switch and the **Not sandboxed** badge now appear only where no sandbox is
-  available (Windows, for now). Models are told what they can't reach and ask you to grant a
-  folder instead of probing for it.
+  available. Models are told what they can't reach and ask you to grant a folder instead of
+  probing for it.
+- **Tools**: On Windows 11 24H2 and later, `run_command` runs in a BaseContainer, Windows'
+  kernel-enforced process sandbox (through Microsoft's MXC SDK), with no opt-in needed and
+  the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
+  that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
+  *Settings* says why there is no sandbox and the opt-in remains.
 
 ### Changed
 
+- **Tools**: On Windows, `run_command` starts PowerShell with its execution policy set to
+  *Bypass* for that process, so script shims such as `npm.ps1` run whatever the machine's
+  policy.
 - **Chat**: The cut-off notice now names both causes — the model's output limit or the
   server's context window — and points to the provider's *Context window* setting.
 - **Platform**: `opengent run` also exits with code `4` when the reply was cut off by a token

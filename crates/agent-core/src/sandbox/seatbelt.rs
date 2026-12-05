@@ -26,7 +26,7 @@
 //! grants and in a denied folder fail), so a release that changes how profiles are read
 //! fails closed.
 //!
-//! Policy paths are used as given, never resolved again (see `confine`).
+//! Policy paths are used as given, never resolved again (see `rewrite`).
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{Launch, Network, Probe, SandboxBackend, SandboxPolicy};
+use super::{Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -156,56 +156,62 @@ impl SandboxBackend for Seatbelt {
         // …and a real policy must hold: what it grants works, what it doesn't is refused.
         // This makes a macOS release that changes rule ordering or `(param …)` handling
         // fail closed instead of running commands under rules that no longer hold.
-        match Canary::new().and_then(|c| c.check(self)) {
+        match Canary::new().and_then(|c| c.check()) {
             Ok(()) => Probe::Enforced,
             Err(e) => unavailable(e),
         }
     }
 
-    fn confine(&self, launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
-        if policy.network != Network::Blocked {
-            return Err("this sandbox can't allow network access yet".into());
-        }
-        // Rules match the paths the kernel resolves, so they must be canonical (`/var` is
-        // `/private/var`). Policy paths already are (resolved when the run started) and are
-        // used exactly as given: resolving them again here would follow a symlink an
-        // earlier command put where a granted folder was (`rm -rf A/sub && ln -s ~/.ssh
-        // A/sub` with `A` read-write and `A/sub` granted too) and grant its target. As
-        // given, a swapped path's rule matches nothing (the kernel resolves the link to a
-        // path outside it).
-        if let Some(p) = policy
-            .read
-            .iter()
-            .chain(&policy.read_write)
-            .chain(&policy.deny)
-            .find(|p| !p.is_absolute())
-        {
-            return Err(format!("a sandbox path isn't absolute ({})", p.display()));
-        }
-        let profile = Profile::build(policy);
-        let mut args: Vec<OsString> = vec!["-p".into(), profile.text.into()];
-        for (key, path) in &profile.params {
-            let mut define = OsString::from(key);
-            define.push("=");
-            define.push(path.as_os_str());
-            args.push("-D".into());
-            args.push(define);
-        }
-        args.push("--".into());
-        args.push(std::mem::take(&mut launch.program).into_os_string());
-        args.append(&mut launch.args);
-        launch.program = SANDBOX_EXEC.into();
-        launch.args = args;
-        // Apple's tool shims (`/usr/bin/git`, `cc`, `python3`) cache where the real tool is
-        // in a per-user temporary folder outside the sandbox; without a cache they run
-        // `xcodebuild` (seconds) on every call. Each workspace gets its own cache instead.
-        // Writing the shared one would let a command redirect the user's own tools.
-        if let Some(tmp) = launch.env.get(OsStr::new("TMPDIR")) {
-            let cache = Path::new(tmp).join("xcrun_db").into_os_string();
-            launch.env.insert("xcrun_db".into(), cache);
-        }
-        Ok(())
+    fn confine(&self, mut launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
+        rewrite(&mut launch, policy)?;
+        Ok(Confined::Launch(launch))
     }
+}
+
+/// Rewrites `launch` to run under `sandbox-exec` with `policy`'s profile.
+fn rewrite(launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
+    if policy.network != Network::Blocked {
+        return Err("this sandbox can't allow network access yet".into());
+    }
+    // Rules match the paths the kernel resolves, so they must be canonical (`/var` is
+    // `/private/var`). Policy paths already are (resolved when the run started) and are
+    // used exactly as given: resolving them again here would follow a symlink an
+    // earlier command put where a granted folder was (`rm -rf A/sub && ln -s ~/.ssh
+    // A/sub` with `A` read-write and `A/sub` granted too) and grant its target. As
+    // given, a swapped path's rule matches nothing (the kernel resolves the link to a
+    // path outside it).
+    if let Some(p) = policy
+        .read
+        .iter()
+        .chain(&policy.read_write)
+        .chain(&policy.deny)
+        .find(|p| !p.is_absolute())
+    {
+        return Err(format!("a sandbox path isn't absolute ({})", p.display()));
+    }
+    let profile = Profile::build(policy);
+    let mut args: Vec<OsString> = vec!["-p".into(), profile.text.into()];
+    for (key, path) in &profile.params {
+        let mut define = OsString::from(key);
+        define.push("=");
+        define.push(path.as_os_str());
+        args.push("-D".into());
+        args.push(define);
+    }
+    args.push("--".into());
+    args.push(std::mem::take(&mut launch.program).into_os_string());
+    args.append(&mut launch.args);
+    launch.program = SANDBOX_EXEC.into();
+    launch.args = args;
+    // Apple's tool shims (`/usr/bin/git`, `cc`, `python3`) cache where the real tool is
+    // in a per-user temporary folder outside the sandbox; without a cache they run
+    // `xcodebuild` (seconds) on every call. Each workspace gets its own cache instead.
+    // Writing the shared one would let a command redirect the user's own tools.
+    if let Some(tmp) = launch.env.get(OsStr::new("TMPDIR")) {
+        let cache = Path::new(tmp).join("xcrun_db").into_os_string();
+        launch.env.insert("xcrun_db".into(), cache);
+    }
+    Ok(())
 }
 
 fn unavailable(detail: String) -> Probe {
@@ -363,7 +369,7 @@ impl Canary {
         Ok(canary)
     }
 
-    fn check(&self, backend: &Seatbelt) -> Result<(), String> {
+    fn check(&self) -> Result<(), String> {
         let grant = self.base.join("grant");
         let data = grant.join("data");
         let ws = data.join("ws");
@@ -384,7 +390,7 @@ impl Canary {
             cwd: ws.clone(),
             env: Default::default(),
         };
-        backend.confine(&mut launch, &policy)?;
+        rewrite(&mut launch, &policy)?;
         let broken = |what: &str| format!("a test policy didn't hold ({what})");
         match attempt(&launch.program, &launch.args, &launch.cwd)? {
             Ran::Succeeded => {}
@@ -531,7 +537,7 @@ mod tests {
             },
             |_| None,
         );
-        Seatbelt.confine(&mut launch, &policy).unwrap();
+        rewrite(&mut launch, &policy).unwrap();
         assert_eq!(launch.program, PathBuf::from(SANDBOX_EXEC));
         let args: Vec<&OsStr> = launch.args.iter().map(OsString::as_os_str).collect();
         assert_eq!(args[0].as_bytes(), b"-p");
@@ -590,7 +596,7 @@ mod tests {
             deny: vec![],
             network: Network::Unrestricted,
         };
-        assert!(Seatbelt.confine(&mut launch, &policy).is_err());
+        assert!(rewrite(&mut launch, &policy).is_err());
         assert_eq!(launch.program, PathBuf::from("/bin/bash"));
     }
 
@@ -865,7 +871,7 @@ mod tests {
             |_| None,
         );
         let policy = SandboxPolicy::for_run(Path::new("ws"), [], vec![]);
-        assert!(Seatbelt.confine(&mut launch, &policy).is_err());
+        assert!(rewrite(&mut launch, &policy).is_err());
         assert_eq!(launch.program, PathBuf::from("/bin/bash"));
     }
 
@@ -873,7 +879,7 @@ mod tests {
     fn the_canary_checks_the_policy_and_cleans_up() {
         let canary = Canary::new().unwrap();
         let base = canary.base.clone();
-        assert_eq!(canary.check(&Seatbelt), Ok(()));
+        assert_eq!(canary.check(), Ok(()));
         drop(canary);
         assert!(!base.exists());
     }

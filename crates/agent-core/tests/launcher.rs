@@ -380,8 +380,9 @@ const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
-/// Writes in the workspace, then tries to read the app's settings in the data root.
-#[cfg(target_os = "macos")]
+/// Writes in the workspace, then tries to read the app's settings in the data root. Works
+/// the same in bash and PowerShell.
+#[cfg(any(target_os = "macos", windows))]
 const CONFINED_RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo hi > made.txt; cat ../../settings.json\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
@@ -649,6 +650,20 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
+    run_command_is_sandboxed_without_the_opt_in("Operation not permitted").await;
+}
+
+/// Windows: the same with a BaseContainer. Needs Windows 11 24H2 or later, so run by hand:
+/// `cargo test -p agent-core --test launcher -- --ignored sandboxed`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Windows 11 24H2 or later"]
+async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
+    run_command_is_sandboxed_without_the_opt_in("Access is denied").await;
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
     let h = harness();
     enable_native(&h);
     assert!(h.services.native.sandbox().enforced());
@@ -693,7 +708,7 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
     assert!(!is_error, "{content}");
     let text = content.to_string();
     assert!(
-        text.contains("Exit code: 1") && text.contains("Operation not permitted"),
+        text.contains("Exit code: 1") && text.contains(denial),
         "{text}"
     );
     assert!(text.contains("the sandbox blocked it"), "explained: {text}");
