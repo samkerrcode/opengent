@@ -61,6 +61,23 @@ unsafe fn install_hooks(
         .map_err(|e| format!("could not reach the WebView2 webview: {e}"))?;
     let mut token = 0i64;
 
+    // Crash recovery first: it needs only the base interface, so even a runtime too old for
+    // the hooks below (which then leaves isolation unavailable) still gets its page back.
+    webview
+        .add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(|sender, args| {
+                let (Some(webview), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                on_process_failed(&webview, kind);
+                Ok(())
+            })),
+            &mut token,
+        )
+        .map_err(|e| format!("could not hook process failures: {e}"))?;
+
     // Navigation guard on every subframe, nested ones included.
     let webview4: ICoreWebView2_4 = webview
         .cast()
@@ -94,21 +111,6 @@ unsafe fn install_hooks(
             &mut token,
         )
         .map_err(|e| format!("could not hook external scheme launches: {e}"))?;
-
-    webview
-        .add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(|sender, args| {
-                let (Some(webview), Some(args)) = (sender, args) else {
-                    return Ok(());
-                };
-                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-                args.ProcessFailedKind(&mut kind)?;
-                on_process_failed(&webview, kind);
-                Ok(())
-            })),
-            &mut token,
-        )
-        .map_err(|e| format!("could not hook process failures: {e}"))?;
 
     let mut pid = 0u32;
     webview
@@ -169,12 +171,14 @@ unsafe fn try_guard_frame(
     )
 }
 
-/// Reloads the app page when its renderer died; every canvas went with it, and the reloaded
-/// page starts none on its own. A frame's own renderer exiting leaves the app page intact.
+/// Reloads the app page when its renderer died (within the crash budget); every canvas went
+/// with it, and the reloaded page starts none on its own. A frame's own renderer exiting leaves the app page intact.
 unsafe fn on_process_failed(webview: &ICoreWebView2, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
     match kind {
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
-            tracing::warn!("web content process ended; reloading the app page");
+            if !super::reload_after_crash() {
+                return;
+            }
             if let Err(err) = webview.Reload() {
                 tracing::error!(error = %err, "could not reload the app page");
             }

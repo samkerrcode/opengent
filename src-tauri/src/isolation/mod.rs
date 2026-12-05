@@ -19,7 +19,8 @@
 //!
 //! The web content process can die (on macOS a frame shares it with the app page). The app
 //! page is then reloaded; it keeps no state across a reload, so nothing a frame was running
-//! starts again.
+//! starts again. A page that keeps crashing is reloaded at most [`MAX_CRASH_RELOADS`] times
+//! within [`CRASH_WINDOW`], so a renderer that crashes on load doesn't reload forever.
 
 mod guard;
 #[cfg(target_os = "macos")]
@@ -29,8 +30,9 @@ mod webview2;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod webview2_args;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::webview::{WebviewWindow, WebviewWindowBuilder};
@@ -42,6 +44,10 @@ pub use guard::navigation_allowed;
 
 /// How long `status` waits for the startup check before reporting it unfinished.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
+
+/// Crash reloads allowed within [`CRASH_WINDOW`]; past that the page stays down.
+const MAX_CRASH_RELOADS: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(60);
 
 /// Whether isolated frames can run on this machine, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -169,16 +175,66 @@ fn log_blocked(url: &Url) {
     );
 }
 
+/// Recent crash reloads, to stop a page that crashes on load from reloading forever.
+struct CrashReloads {
+    recent: VecDeque<Instant>,
+}
+
+impl CrashReloads {
+    const fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// Whether the page may be reloaded after a crash at `now`; records the reload if so.
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= CRASH_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= MAX_CRASH_RELOADS {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
+/// One budget for the process: the app has a single webview, and every crash path reloads
+/// that page.
+static CRASH_RELOADS: Mutex<CrashReloads> = Mutex::new(CrashReloads::new());
+
+/// Whether the app page should be reloaded after its web content process ended. Logs the
+/// decision; past the budget the page stays blank until the app is restarted.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn reload_after_crash() -> bool {
+    let allowed = CRASH_RELOADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .allow(Instant::now());
+    if allowed {
+        tracing::warn!("web content process ended; reloading the app page");
+    } else {
+        tracing::error!(
+            "web content process keeps ending; not reloading the app page again, restart the app"
+        );
+    }
+    allowed
+}
+
 /// Called when the web content process ended. Reloads the app page; every canvas is gone
 /// with the old page, and the reloaded page starts none on its own.
 #[cfg(target_os = "macos")]
 pub fn on_content_process_terminated(webview: &tauri::Webview) {
-    tracing::warn!(
-        label = webview.label(),
-        "web content process ended; reloading the app page"
-    );
+    if !reload_after_crash() {
+        return;
+    }
     if let Err(err) = webview.reload() {
-        tracing::error!(error = %err, "could not reload the app page");
+        tracing::error!(label = webview.label(), error = %err, "could not reload the app page");
     }
 }
 
@@ -286,6 +342,28 @@ mod tests {
             waiter.await
         });
         assert_eq!(status.reason.as_deref(), Some("missing SPI"));
+    }
+
+    #[test]
+    fn crash_reloads_stop_after_the_budget_and_resume_after_the_window() {
+        let mut reloads = CrashReloads::new();
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert!(reloads.allow(at(0)));
+        assert!(reloads.allow(at(1)));
+        assert!(reloads.allow(at(2)));
+        assert!(!reloads.allow(at(3)), "a fourth crash within the window");
+        assert!(!reloads.allow(at(59)));
+        // Each reload leaves the window 60 s after it happened, freeing one slot.
+        assert!(reloads.allow(at(60)));
+        assert!(!reloads.allow(at(60)));
+        assert!(reloads.allow(at(61)));
+        assert!(!reloads.allow(at(61)));
+        // Long after, the full budget is back.
+        assert!(reloads.allow(at(1000)));
+        assert!(reloads.allow(at(1001)));
+        assert!(reloads.allow(at(1002)));
+        assert!(!reloads.allow(at(1003)));
     }
 
     #[test]
