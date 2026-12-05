@@ -14,6 +14,22 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Added
+
+- **Chat**: A reply that runs out of tool steps now says so and offers **Continue**, which
+  picks the task up in the same chat. The explanation is saved with the reply, so it's still
+  there after a reload. Previously such a reply just ended as *Done*.
+- **Tools**: *Tool steps per reply* in *Settings → General* (default 25, up to 100), with an
+  optional per-agent limit in the agent editor. Scheduled runs of an agent without its own
+  limit use at most 8.
+- **Platform**: `opengent run` exits with code `4` when the reply stopped at the tool step
+  limit, and prints the command that continues it on stderr.
+
+### Changed
+
+- **Tools**: The default tool step limit rose from 8 to 25. At the limit, the reply now ends
+  after that step's results instead of dropping the calls the model asked for next.
+
 ### Security
 
 - **Platform**: The app window is hardened ahead of interactive HTML previews: it can no

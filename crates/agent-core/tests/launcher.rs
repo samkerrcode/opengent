@@ -313,6 +313,7 @@ async fn agent_chat_ignores_caller_model() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: Vec::new(),
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)
@@ -556,6 +557,7 @@ async fn native_tools_are_offered_only_where_allowed() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: Vec::new(),
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)
@@ -700,6 +702,7 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
                         default_policy: Some(ToolPolicy::AlwaysAllow),
                         policies: [("write_file".to_owned(), ToolPolicy::AlwaysAllow)].into(),
                     }],
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)

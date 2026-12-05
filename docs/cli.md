@@ -100,6 +100,7 @@ connect to anything or touch the keychain, and they never print secret values.
 | `1` | The run or command failed (the reason is on stderr) |
 | `2` | Usage error: bad arguments, or something named that doesn't exist |
 | `3` | Cancelled: Ctrl-C, a termination signal, or the output was closed |
+| `4` | Incomplete: the reply was stored but stopped at the tool step limit before the model finished; continue it with `--chat` (see below) |
 | `130` | A second Ctrl-C quit without waiting for the cancellation to be saved |
 
 ## Running prompts
@@ -142,6 +143,15 @@ its id is printed on stderr (`chat <id> — continue it with …`). Chats made h
 chats: they appear in the app's sidebar, and a chat started in the app can be continued here.
 A continued chat keeps its model unless `--model` says otherwise, and keeps its agent — an
 agent's chat can only be continued with that agent.
+
+**Long tasks.** A reply may take a limited number of tool steps (*Settings → General → Tool
+steps per reply* in the app, or the agent's own limit; an agent run without a terminal uses
+at most 8 unless the agent sets one). A reply that reaches the limit is stored with what it
+did so far, and `run` exits with `4` and prints how to continue:
+
+```text
+note: stopped at the tool step limit before the model finished — continue with `opengent run --chat <id> "Continue the task."`
+```
 
 **Stopping.** Ctrl-C cancels the run, waits up to ten seconds for the cancellation to be
 saved, and exits with `3`; what was generated so far stays in the chat, marked cancelled.
@@ -343,4 +353,5 @@ The command line and the app can run at the same time, and so can several comman
 | `<server> is turned off in Connections` | `--mcp` and `--tool` can't turn a connection on; do that in the app |
 | `warning: the OS credential store is unavailable` | The keychain can't be reached (for example in a session without a login keychain), so stored API keys can't be read |
 | A keychain prompt on macOS | Expected for a newly built binary; see [Install](#install) |
+| `stopped at the tool step limit before the model finished` (exit `4`) | The reply used all its tool steps. Run the printed command to continue in the same chat, or raise *Tool steps per reply* in the app (or the agent's limit) |
 | Nothing useful on stderr | Run again with `OPENGENT_LOG=debug` |

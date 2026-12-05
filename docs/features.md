@@ -807,16 +807,25 @@ and the model retries.
 
 **What.** Tool calls appear as cards inside the reply, with status, arguments and result.
 
+**How to use.** A reply that uses up its tool steps ends with *Stopped at the tool step limit
+before the model finished* and a **Continue** button. Continue sends "Continue the task." in
+the same chat, so the model picks up from where it stopped instead of starting over. Change
+the limit in **Settings → General → Replies** (*Tool steps per reply*), or per agent in the
+agent editor's *Tools* section.
+
 **How it works.** The model can call tools, read the results and continue, repeatedly, within
-one reply. Results are shortened before they are stored and sent back to the model; older
-results are shortened further on later turns. A cancelled or timed-out call is cancelled on
-the server too.
+one reply. A *tool step* is one model turn whose tool calls are run. When a reply has used
+its steps, it ends after that step's results, before the model is asked again, so no call
+it requested is left unrun. The explanation is saved with the reply and is still there after
+a reload or restart. Results are shortened before they are stored and sent back to the model;
+older results are shortened further on later turns. A cancelled or timed-out call is
+cancelled on the server too.
 
 **Limits.**
 
 | Limit | Value |
 |---|---|
-| Tool steps per reply | 8 |
+| Tool steps per reply | 25 by default; 1–100 in Settings or per agent. Scheduled runs of an agent without its own limit use at most 8 |
 | Calls per step | 16, run one after another |
 | Tool result kept | Up to 40k characters or a quarter of the context window; 2k on later turns |
 | Images and other binary results | Passed to the model as a text placeholder |
@@ -837,7 +846,7 @@ existing card with **Configure**). The editor has four sections:
 | Identity | Name and description |
 | Models | Default model, optional fallback |
 | Instructions | Your system prompt for the agent |
-| Tools | Tick **Native tools** or a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*); a saved agent's native tool folders are granted here too |
+| Tools | Tick **Native tools** or a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*); a saved agent's native tool folders are granted here too; optional *Tool steps per reply* (empty = the global setting) |
 
 **Save & start chat** opens a new chat with the agent; **Chat** on a card does the same. The
 same tool controls are available in an agent chat's ⚒ Tools menu and save straight to the
@@ -1002,7 +1011,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 
 | Section | What's there |
 |---|---|
-| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
+| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
 | **Artifacts** | **Let models show charts**, the *Default permission* and `create_chart`'s permission for every chat and agent (see [Charts](#charts)) |
@@ -1017,7 +1026,7 @@ if it is damaged it is kept next to the original as `settings.json.corrupt-<time
 app starts with defaults.
 
 **Limits.** Later features add their own sections. Providers and Connections still open as separate dialogs. There is no search, import or
-export, and settings are app-wide (not per chat or agent).
+export, and settings are app-wide (not per chat); agents can override the tool step limit.
 
 ---
 

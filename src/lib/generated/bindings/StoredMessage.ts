@@ -4,6 +4,13 @@ import type { ContentBlock } from "./ContentBlock";
 import type { MessageStatus } from "./MessageStatus";
 import type { Role } from "./Role";
 import type { RunId } from "./RunId";
+import type { StopReason } from "./StopReason";
 import type { Usage } from "./Usage";
 
-export type StoredMessage = { id: string, chat_id: ChatId, seq: number, role: Role, blocks: Array<ContentBlock>, status: MessageStatus, model: string | null, run_id: RunId | null, usage: Usage | null, error: string | null, created_at: number, };
+export type StoredMessage = { id: string, chat_id: ChatId, seq: number, role: Role, blocks: Array<ContentBlock>, status: MessageStatus, model: string | null, run_id: RunId | null, usage: Usage | null, error: string | null, 
+/**
+ * Why a completed assistant reply ended (e.g. `step_limit`: the tool-step budget ran
+ * out before the model finished). `None` for user messages, replies that didn't
+ * complete, and replies stored before this was recorded.
+ */
+end_reason: StopReason | null, created_at: number, };

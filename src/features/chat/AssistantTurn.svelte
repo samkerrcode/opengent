@@ -8,8 +8,14 @@
   import ArtifactView from "$features/artifacts/ArtifactView.svelte";
   import { artifactRefs } from "$features/artifacts/artifacts";
 
-  let { turn, chatId, model, onretry }: { turn: AssistantTurn; chatId: string; model: string; onretry: () => void } =
-    $props();
+  // `oncontinue` is set only where continuing makes sense (the chat's last reply, no run active).
+  let {
+    turn,
+    chatId,
+    model,
+    onretry,
+    oncontinue,
+  }: { turn: AssistantTurn; chatId: string; model: string; onretry: () => void; oncontinue?: (() => void) | undefined } = $props();
 
   const phaseLabel: Record<AssistantTurn["phase"], string> = {
     queued: "Queued",
@@ -57,6 +63,7 @@
   }
   const followThinking = () => thinkingPin?.follow();
   const truncated = $derived(turn.stopReason === "max_tokens");
+  const stepLimited = $derived(turn.phase === "completed" && turn.stopReason === "step_limit");
   // The last segment may end mid-formula while streaming, or when the run was stopped,
   // failed or hit the token limit; render unclosed math there as pending source. Read it
   // through {@const} in the markup: `turn` is a new object on every delta, and an inline
@@ -163,6 +170,13 @@
         <div class="stopped">
           <span>Stopped.</span>
           <button class="btn-ghost btn-sm" onclick={onretry}>Regenerate</button>
+        </div>
+      {:else if stepLimited}
+        <div class="step-limit" role="status">
+          <p>Stopped at the tool step limit before the model finished. It may have more to do.</p>
+          {#if oncontinue}
+            <button class="btn-outline btn-sm" onclick={oncontinue} title="Send “Continue the task.” in this chat">Continue</button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -311,6 +325,22 @@
     margin-top: var(--space-2);
   }
   .error p {
+    margin: 0;
+    flex: 1;
+  }
+  .step-limit {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: 8px 12px;
+    border-left: 2px solid var(--warning);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: var(--bg-sunken);
+    color: var(--fg-muted);
+    font-size: 13.5px;
+    margin-top: var(--space-2);
+  }
+  .step-limit p {
     margin: 0;
     flex: 1;
   }

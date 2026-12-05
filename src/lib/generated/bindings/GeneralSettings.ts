@@ -8,4 +8,9 @@ export type GeneralSettings = {
  * Send the OS, time zone and each user message's local send time to models
  * (`agent::environment`). Read when a run starts.
  */
-share_environment: boolean, };
+share_environment: boolean, 
+/**
+ * Tool steps (model turns whose tool calls are run) one reply may take before it stops
+ * and offers Continue. Agents may set their own. Read when a run starts.
+ */
+max_tool_steps: number, };

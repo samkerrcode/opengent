@@ -13,6 +13,7 @@ use ts_rs::TS;
 use crate::domain::{AgentId, ToolPolicy};
 use crate::mcp::permissions::{clean_tool_name, ScopePolicies, MAX_SCOPE_TOOLS};
 use crate::native::NativeToolsConfig;
+use crate::settings::validate_tool_steps;
 use crate::{Error, Result};
 
 pub use schedule::{
@@ -67,6 +68,10 @@ pub struct Agent {
     /// Folders the agent's native tools may use, shared by all its chats. Set only through
     /// the native folder picker, never by `save_agent`.
     pub native_tools: NativeToolsConfig,
+    /// The agent's own tool-step limit per reply; `None` = the global setting (at most
+    /// `settings::UNATTENDED_TOOL_STEPS` in unattended runs).
+    #[ts(type = "number | null")]
+    pub max_tool_steps: Option<u32>,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
@@ -88,6 +93,8 @@ pub(crate) struct AgentConfigJson {
     pub servers: Vec<AgentServerAccess>,
     #[serde(default)]
     pub native_tools: NativeToolsConfig,
+    #[serde(default)]
+    pub max_tool_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -103,6 +110,10 @@ pub struct AgentInput {
     pub system_prompt: String,
     #[serde(default)]
     pub servers: Vec<AgentServerAccess>,
+    /// `None` = use the global setting.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_tool_steps: Option<u32>,
 }
 
 fn clean_model(m: ModelRef, what: &str) -> Result<ModelRef> {
@@ -144,6 +155,9 @@ impl AgentInput {
             .map(|m| clean_model(m, "fallback model"))
             .transpose()?
             .filter(|m| *m != default_model);
+        if let Some(steps) = self.max_tool_steps {
+            validate_tool_steps(steps)?;
+        }
         if self.servers.len() > MAX_SERVERS {
             return Err(Error::InvalidInput("too many MCP servers".into()));
         }
@@ -190,6 +204,7 @@ impl AgentInput {
                 system_prompt,
                 servers,
                 native_tools: NativeToolsConfig::default(),
+                max_tool_steps: self.max_tool_steps,
             },
         ))
     }
@@ -212,6 +227,7 @@ impl Agent {
             system_prompt: config.system_prompt,
             servers: config.servers,
             native_tools: config.native_tools,
+            max_tool_steps: config.max_tool_steps,
             created_at,
             updated_at,
         }
@@ -246,6 +262,7 @@ mod tests {
                 legacy("fs", None),
                 legacy("web", None),
             ],
+            max_tool_steps: None,
         }
     }
 

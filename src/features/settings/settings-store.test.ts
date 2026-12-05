@@ -15,7 +15,7 @@ describe("applyPatch", () => {
 
   it("sets the theme the Appearance pane sends", () => {
     const settings: Settings = {
-      general: { share_environment: true },
+      general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
       native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
@@ -26,7 +26,7 @@ describe("applyPatch", () => {
 
   it("turns native tools on without touching their default", () => {
     const settings: Settings = {
-      general: { share_environment: true },
+      general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
       native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
