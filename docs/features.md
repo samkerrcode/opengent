@@ -28,7 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
-| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — without a sandbox for now, only after you opt in |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS; on Windows, without one and only after you opt in |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
@@ -534,21 +534,23 @@ very moment is a remaining edge case.
 on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the command's
 output. It is one more native tool, with the *Destructive* badge.
 
-> **No sandbox yet.** Commands are meant to run in a sandbox that keeps them to the
-> workspace and the folders you grant. This version has no sandbox for macOS or Windows, so
-> commands can only run **unsandboxed**, with your account's full permissions, and only
-> after you turn that on. An unsandboxed command can read, change or delete any of your
-> files and reach the internet; folder limits and network rules don't apply to it. A model
-> can be tricked into running a harmful command by text it reads (a web page, a file, a
-> tool result), so check each command before you allow it.
+> **Sandbox on macOS only.** On macOS, commands run in a sandbox that keeps them to the
+> workspace and the folders you grant, with no network (see [The macOS
+> sandbox](#the-macos-sandbox)). Windows has no sandbox yet, so there commands can only run
+> **unsandboxed**, with your account's full permissions, and only after you turn that on.
+> An unsandboxed command can read, change or delete any of your files and reach the
+> internet; folder limits and network rules don't apply to it. A model can be tricked into
+> running a harmful command by text it reads (a web page, a file, a tool result), so check
+> each command before you allow it, sandboxed or not.
 
 **How to use.**
 
 1. Turn on native tools (see [Native tools & workspace](#native-tools--workspace)).
 2. In *Settings → Native tools → Commands*, *Sandbox* shows whether a sandbox is available
-   and, if not, why. While none is available, turn on **Run commands without a sandbox**
-   and confirm in the system dialog. Turning it off needs no confirmation; from then on
-   commands are refused, also in replies already running (one already running finishes).
+   and, if not, why. When it is (macOS), there is nothing to turn on. While none is
+   available, turn on **Run commands without a sandbox** and confirm in the system dialog.
+   Turning it off needs no confirmation; from then on commands are refused, also in replies
+   already running (one already running finishes).
 3. Ask for something that needs a command: "count the lines in inputs/log.txt with wc",
    "run the tests in @project". Each call asks for approval by default: **Run command**
    follows *Ask* unless you give it its own permission, whatever the *Default permission*
@@ -556,8 +558,9 @@ output. It is one more native tool, with the *Destructive* badge.
 
 While commands run unsandboxed, a red **Not sandboxed** badge is shown on every
 `run_command` card (including while it waits for approval), next to *Native tools* in the
-⚒ Tools menu, and next to the switch in Settings. Until you turn the switch on, *Run
-command* is listed as *not available* and isn't offered to models at all.
+⚒ Tools menu, and next to the switch in Settings. Without a sandbox and until you turn the
+switch on, *Run command* is listed as *not available* and isn't offered to models at all.
+With the sandbox, the switch and the badge aren't shown.
 
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
 `@folder/...`, checked like any native tool path). It gets a small, fixed environment:
@@ -575,9 +578,52 @@ too, so background processes and servers don't keep running. The permission and 
 switch are checked at every call, in Rust. The [command line](#command-line-opengent) runs
 commands under the same stored switch and permissions, and can't turn the switch on.
 
-Sandbox enforcement for macOS and Windows will plug into the same path. Once a sandbox is
-available, commands run in it without asking you to opt in, the badge disappears, and the
-switch remains only for computers where the sandbox can't run.
+#### The macOS sandbox
+
+On macOS every command runs under Seatbelt, the sandbox built into the macOS kernel (the
+mechanism under the App Sandbox), through the system's `/usr/bin/sandbox-exec`. No
+virtual machine or container is involved: the command runs on your Mac with your tools, but
+the kernel refuses whatever its rules don't allow. The rules start from "deny everything"
+and allow only:
+
+| | Allowed |
+|---|---|
+| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
+| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Network | None: no internet, no local servers, no DNS |
+| Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes |
+
+Everything else is refused with *Operation not permitted*: your home folder and other
+users' folders, `/Volumes`, shared temporary folders, other apps' services (no Finder,
+clipboard, keychain, Apple events or `open`), and programs that run as another user
+(`sudo`, `ps`, `top`). Within the system locations, the folders that hold this Mac's data
+rather than software are refused as well: `/Library/Application Support`,
+`/Library/Preferences` (network configuration among it), `/Library/Logs`,
+`/Library/Keychains`, and Homebrew's `etc` and `var` (`/opt/homebrew/…` and `/usr/local/…`:
+service configuration and data, such as a local database's files). A folder you grant inside
+one of them is still allowed. Every process a command starts stays inside the same sandbox, also
+after it exits. Of the folders above the workspace and granted folders, a command can see
+only the folders themselves (as `pwd` and `realpath` need), not what's in them.
+
+Models are told up front what they can't reach, and that `~` in a command is the
+workspace's private `.home`, not your home folder. When the sandbox refuses something, the
+result says so. Asked about files elsewhere (say, a folder on your Desktop), a model should
+ask you to grant that folder in the ⚒ Tools menu rather than try command after command.
+
+Before the first command, the app checks once that the sandbox works: that it blocks a
+program outright, and that a test layout like a real chat's holds (a granted file can be
+read, the workspace written; a file outside the grants, a file in a denied folder and a
+read-only folder can't be read or written). If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
+*Unavailable* with the reason, and commands fall back to the opt-in above. A command is
+never run unsandboxed while the sandbox is on.
+
+What this means in practice: tools that come with macOS, the Xcode command line tools and
+Homebrew work, but programs installed in your home folder (nvm, pyenv, rustup, `~/.local`)
+can't be read — grant their folder read-only if a command needs one. Downloads and package
+installs (`pip install`, `npm install`, `brew`) fail. Apple's tool shims (`/usr/bin/git`,
+`cc`) keep a small lookup cache in the workspace's `.tmp`, so their first call in a chat
+takes a second or two longer.
 
 **Limits.**
 
@@ -588,7 +634,13 @@ switch remains only for computers where the sandbox can't run.
 | Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive` (Windows PowerShell 5.1) on Windows |
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
-escapes the stop at the end; its later output is reported missing. `PATH` is the app's own:
+escapes the stop at the end; its later output is reported missing (on macOS it stays
+sandboxed). A sandboxed command can still read system-wide files under the locations listed
+above and the command lines (not the environment) of your other running programs, which
+macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. It can
+also tell whether a path outside the sandbox exists (a missing one reads *No such file*, an
+existing one *Operation not permitted*), though not what it contains, and `launchctl print
+gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
 

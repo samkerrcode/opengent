@@ -8,14 +8,16 @@
 //! caller says the user opted in, and hands the result to the runner (`exec`), which owns the
 //! process tree, the timeout and the output capture.
 //!
-//! This build ships only [`NullBackend`] (always `Unavailable`); platform backends plug in
-//! through `Sandbox::platform` without touching the runner. A network proxy's environment is
-//! injected into `Launch::env` before `confine`, on the same path.
+//! `Sandbox::platform` picks the backend: Seatbelt on macOS (`seatbelt`), otherwise
+//! [`NullBackend`] (always `Unavailable`) until a backend exists for the platform. A network
+//! proxy's environment is injected into `Launch::env` before `confine`, on the same path.
 //!
 //! Self-contained on purpose: nothing here depends on MCP or the rest of the crate, so the
 //! runner builds without the `mcp` feature.
 
 mod exec;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,9 +33,11 @@ pub use exec::{shell_launch, CommandOutcome, Exit, Limits, ShellDirs};
 /// What the confined processes may reach on the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
-    /// No rules: the processes use the network like any program the user runs.
+    /// No rules: the processes use the network like any program the user runs. What an
+    /// unsandboxed launch gets; enforcing backends refuse a policy that asks for it until
+    /// they can grant it.
     Unrestricted,
-    /// No network access.
+    /// No network access: what every run asks for.
     Blocked,
 }
 
@@ -52,7 +56,7 @@ pub struct SandboxPolicy {
 }
 
 impl SandboxPolicy {
-    /// The policy for one run: `folders` are `(path, writable)` pairs.
+    /// The policy for one run: `folders` are `(path, writable)` pairs. No network.
     pub fn for_run(
         workspace: &Path,
         folders: impl IntoIterator<Item = (PathBuf, bool)>,
@@ -71,7 +75,7 @@ impl SandboxPolicy {
             read,
             read_write,
             deny,
-            network: Network::Unrestricted,
+            network: Network::Blocked,
         }
     }
 }
@@ -113,9 +117,7 @@ pub struct NullBackend;
 
 impl NullBackend {
     fn reason() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "this build has no macOS sandbox backend yet"
-        } else if cfg!(windows) {
+        if cfg!(windows) {
             "this build has no Windows sandbox backend yet"
         } else {
             "this build has no sandbox backend for this platform"
@@ -168,7 +170,11 @@ pub struct Sandbox {
 impl Sandbox {
     /// The backend for this platform and build.
     pub fn platform() -> Self {
-        Self::with_backend(Arc::new(NullBackend))
+        #[cfg(target_os = "macos")]
+        let backend: Arc<dyn SandboxBackend> = Arc::new(seatbelt::Seatbelt);
+        #[cfg(not(target_os = "macos"))]
+        let backend: Arc<dyn SandboxBackend> = Arc::new(NullBackend);
+        Self::with_backend(backend)
     }
 
     pub fn with_backend(backend: Arc<dyn SandboxBackend>) -> Self {
@@ -178,8 +184,18 @@ impl Sandbox {
         }
     }
 
+    /// The backend's probe, run on first use (it may start test processes) and cached.
     pub fn probe(&self) -> &Probe {
-        self.probe.get_or_init(|| self.backend.probe())
+        self.probe.get_or_init(|| {
+            let probe = self.backend.probe();
+            match &probe {
+                Probe::Enforced => tracing::info!(backend = self.backend.name(), "command sandbox enforced"),
+                Probe::Unavailable { reason } => {
+                    tracing::warn!(backend = self.backend.name(), %reason, "command sandbox unavailable")
+                }
+            }
+            probe
+        })
     }
 
     pub fn enforced(&self) -> bool {
@@ -237,7 +253,7 @@ mod tests {
 
     #[test]
     fn null_backend_is_unavailable_with_a_reason() {
-        let sandbox = Sandbox::platform();
+        let sandbox = Sandbox::with_backend(Arc::new(NullBackend));
         let status = sandbox.status();
         assert!(!status.enforced);
         assert_eq!(status.backend, "none");
@@ -259,7 +275,7 @@ mod tests {
             vec![PathBuf::from("/ws"), PathBuf::from("/rw")]
         );
         assert_eq!(p.deny, vec![PathBuf::from("/data")]);
-        assert_eq!(p.network, Network::Unrestricted);
+        assert_eq!(p.network, Network::Blocked);
     }
 
     /// Records what it was asked to confine; enforcement is "rewrite the command".
@@ -320,7 +336,7 @@ mod tests {
             "echo plain"
         };
 
-        let null = Sandbox::platform();
+        let null = Sandbox::with_backend(Arc::new(NullBackend));
         let e = null
             .run(test_launch(echo), &policy, false, limits(), &cancel)
             .await

@@ -169,6 +169,11 @@ The run ends with a draft pre-release. Open it from the Releases page (drafts ar
 maintainers only), download the assets and check:
 
 - [ ] macOS: installs from the `.dmg` and launches on Apple Silicon and, if available, Intel
+- [ ] macOS: on each macOS major version released since the last release (and the oldest
+  supported, macOS 12), *Settings → Native tools → Sandbox* shows *On* and
+  `cargo test -p agent-core seatbelt` passes. Seatbelt is undocumented and `sandbox-exec` is
+  deprecated, so a new macOS can change what the profile in
+  `crates/agent-core/src/sandbox/seatbelt.rs` allows or breaks
 - [ ] Windows: both the `.exe` and the `.msi` install, launch and uninstall
 - [ ] the app reports the expected version; existing `~/.opengent` data opens
 - [ ] `SHA256SUMS.txt` matches the downloaded files
