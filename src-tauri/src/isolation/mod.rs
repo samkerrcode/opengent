@@ -15,7 +15,9 @@
 //! needs the webview itself on the network or WebRTC needs a separate webview environment.
 //!
 //! Whether all of it is in place is decided once at startup ([`IsolationStatus`]). Anything
-//! unconfirmed makes isolation unavailable, and model-authored HTML must not run then.
+//! unconfirmed makes isolation unavailable, and model-authored HTML must not run then. A
+//! later failure revokes it ([`Isolation::revoke`]), and every frame's grant goes with it
+//! ([`Isolation::on_frames_reset`]).
 //!
 //! The web content process can die (on macOS a frame shares it with the app page). The app
 //! page is then reloaded; it keeps no state across a reload, so nothing a frame was running
@@ -40,7 +42,9 @@ use tauri::{AppHandle, Url, Wry};
 use tokio::sync::watch;
 use ts_rs::TS;
 
-pub use guard::navigation_allowed;
+#[cfg(test)]
+pub use guard::artifact_frame_source;
+pub use guard::{app_origin, artifact_origin, navigation_allowed, FrameKind, ARTIFACT_SCHEME};
 
 /// How long `status` waits for the startup check before reporting it unfinished.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
@@ -74,17 +78,22 @@ impl IsolationStatus {
     }
 }
 
+/// Called when every isolated frame is gone or must go (see [`Isolation::on_frames_reset`]).
+type ResetHook = Box<dyn Fn() + Send + Sync>;
+
 /// Managed state holding the startup check's outcome. Some checks finish only once the
 /// webview exists (on the event loop), so the status is published, not computed up front.
 #[derive(Clone)]
 pub struct Isolation {
     status: Arc<watch::Sender<Option<IsolationStatus>>>,
+    on_reset: Arc<Mutex<Vec<ResetHook>>>,
 }
 
 impl Default for Isolation {
     fn default() -> Self {
         Self {
             status: Arc::new(watch::channel(None).0),
+            on_reset: Arc::default(),
         }
     }
 }
@@ -92,7 +101,7 @@ impl Default for Isolation {
 impl Isolation {
     /// Records the startup check. Only the first result counts; a later failure goes
     /// through [`Isolation::revoke`].
-    fn publish(&self, result: Result<(), String>) {
+    pub(crate) fn publish(&self, result: Result<(), String>) {
         let status = IsolationStatus::from_result(result);
         let published = self.status.send_if_modified(|current| {
             if current.is_some() {
@@ -106,17 +115,51 @@ impl Isolation {
         }
     }
 
-    /// Makes isolation unavailable from now on, whatever the startup check said.
+    /// Makes isolation unavailable from now on, whatever the startup check said, and drops
+    /// every frame's grant: frames already running can no longer load anything.
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn revoke(&self, reason: String) {
+    pub(crate) fn revoke(&self, reason: String) {
         let status = IsolationStatus::from_result(Err(reason));
         log(&status);
+        // Published before the hooks run: a grant made concurrently (under the lock its hook
+        // takes) either sees the new status and is refused, or exists when the hook drops it.
         self.status.send_replace(Some(status));
+        self.reset_frames();
     }
 
     /// The current status, waiting for the startup check if it hasn't finished yet.
     pub async fn status(&self) -> IsolationStatus {
         self.status_within(STATUS_WAIT).await
+    }
+
+    /// The status right now, without waiting: `None` until the startup check has finished
+    /// (callers must then refuse). For paths that can't wait, such as scheme requests.
+    pub fn current(&self) -> Option<IsolationStatus> {
+        self.status.borrow().clone()
+    }
+
+    /// Whether isolated frames may run right now; `false` while the check is unfinished.
+    pub fn enforced(&self) -> bool {
+        self.current().is_some_and(|s| s.enforced)
+    }
+
+    /// Registers `hook` to run whenever every isolated frame is gone or must go: isolation
+    /// was revoked, or the app page's web content process ended (taking its frames along).
+    pub fn on_frames_reset(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.hooks().push(Box::new(hook));
+    }
+
+    /// Runs the [`Isolation::on_frames_reset`] hooks.
+    pub fn reset_frames(&self) {
+        for hook in self.hooks().iter() {
+            hook();
+        }
+    }
+
+    fn hooks(&self) -> std::sync::MutexGuard<'_, Vec<ResetHook>> {
+        self.on_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn status_within(&self, wait: Duration) -> IsolationStatus {
@@ -149,7 +192,7 @@ pub fn build(
     let dev_url = dev_url(app);
     let guard_dev_url = dev_url.clone();
     let builder = builder.on_navigation(move |url| {
-        let allowed = navigation_allowed(url, guard_dev_url.as_ref());
+        let allowed = navigation_allowed(url, guard_dev_url.as_ref(), WRY_HOOK_FRAMES);
         if !allowed {
             log_blocked(url);
         }
@@ -158,8 +201,16 @@ pub fn build(
     platform::build(builder, dev_url, isolation)
 }
 
+/// The frames wry's navigation hook sees. On Windows it hooks only the top-level
+/// `NavigationStarting` (subframes are hooked in `webview2`); elsewhere it sees every frame
+/// and isn't told which one navigates.
+#[cfg(windows)]
+const WRY_HOOK_FRAMES: FrameKind = FrameKind::Top;
+#[cfg(not(windows))]
+const WRY_HOOK_FRAMES: FrameKind = FrameKind::Any;
+
 /// The dev server URL in dev builds; `None` in production.
-fn dev_url(app: &AppHandle) -> Option<Url> {
+pub fn dev_url(app: &AppHandle) -> Option<Url> {
     tauri::is_dev()
         .then(|| app.config().build.dev_url.clone())
         .flatten()
@@ -227,9 +278,13 @@ fn reload_after_crash() -> bool {
 }
 
 /// Called when the web content process ended. Reloads the app page; every canvas is gone
-/// with the old page, and the reloaded page starts none on its own.
+/// with the old page (so are their grants), and the reloaded page starts none on its own.
 #[cfg(target_os = "macos")]
 pub fn on_content_process_terminated(webview: &tauri::Webview) {
+    use tauri::Manager;
+    if let Some(isolation) = webview.try_state::<Isolation>() {
+        isolation.reset_frames();
+    }
     if !reload_after_crash() {
         return;
     }
@@ -328,6 +383,44 @@ mod tests {
             status.reason.as_deref(),
             Some("a frame could not be guarded")
         );
+    }
+
+    #[test]
+    fn current_never_waits_and_is_unknown_until_published() {
+        let isolation = Isolation::default();
+        assert_eq!(isolation.current(), None);
+        assert!(!isolation.enforced(), "unknown counts as unavailable");
+        isolation.publish(Ok(()));
+        assert!(isolation.current().unwrap().enforced);
+        assert!(isolation.enforced());
+        isolation.revoke("gone".into());
+        assert_eq!(isolation.current().unwrap().reason.as_deref(), Some("gone"));
+        assert!(!isolation.enforced());
+    }
+
+    #[test]
+    fn revoke_runs_the_reset_hooks_after_publishing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let isolation = Isolation::default();
+        isolation.publish(Ok(()));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let (seen, observer) = (resets.clone(), isolation.clone());
+        isolation.on_frames_reset(move || {
+            assert!(!observer.enforced(), "the hook sees the revoked status");
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        isolation.revoke("a frame could not be guarded".into());
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        // A crash reload resets frames without touching the status.
+        let isolation = Isolation::default();
+        isolation.publish(Ok(()));
+        let seen = resets.clone();
+        isolation.on_frames_reset(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        isolation.reset_frames();
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert!(isolation.enforced());
     }
 
     #[test]

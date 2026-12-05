@@ -21,7 +21,7 @@ use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandL
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, UNICODE_STRING};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-use super::{log_blocked, navigation_allowed, webview2_args, Isolation};
+use super::{log_blocked, navigation_allowed, webview2_args, FrameKind, Isolation};
 
 /// Deletes every WebRTC global. Added as a builder initialization script for all frames, so
 /// WebView2 runs it in every document, including sandboxed and `srcdoc` children and the
@@ -63,15 +63,16 @@ unsafe fn install_hooks(
 
     // Crash recovery first: it needs only the base interface, so even a runtime too old for
     // the hooks below (which then leaves isolation unavailable) still gets its page back.
+    let crash_isolation = isolation.clone();
     webview
         .add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(|sender, args| {
+            &ProcessFailedEventHandler::create(Box::new(move |sender, args| {
                 let (Some(webview), Some(args)) = (sender, args) else {
                     return Ok(());
                 };
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 args.ProcessFailedKind(&mut kind)?;
-                on_process_failed(&webview, kind);
+                on_process_failed(&webview, kind, &crash_isolation);
                 Ok(())
             })),
             &mut token,
@@ -145,7 +146,7 @@ unsafe fn try_guard_frame(
             args.Uri(&mut uri)?;
             let uri = take_pwstr(uri);
             match Url::parse(&uri) {
-                Ok(url) if navigation_allowed(&url, guard_dev_url.as_ref()) => {}
+                Ok(url) if navigation_allowed(&url, guard_dev_url.as_ref(), FrameKind::Sub) => {}
                 Ok(url) => {
                     log_blocked(&url);
                     args.SetCancel(true)?;
@@ -172,10 +173,16 @@ unsafe fn try_guard_frame(
 }
 
 /// Reloads the app page when its renderer died (within the crash budget); every canvas went
-/// with it, and the reloaded page starts none on its own. A frame's own renderer exiting leaves the app page intact.
-unsafe fn on_process_failed(webview: &ICoreWebView2, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
+/// with it (so do their grants), and the reloaded page starts none on its own. A frame's own
+/// renderer exiting leaves the app page, and that frame's grant, intact.
+unsafe fn on_process_failed(
+    webview: &ICoreWebView2,
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+    isolation: &Isolation,
+) {
     match kind {
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            isolation.reset_frames();
             if !super::reload_after_crash() {
                 return;
             }
@@ -187,6 +194,7 @@ unsafe fn on_process_failed(webview: &ICoreWebView2, kind: COREWEBVIEW2_PROCESS_
             tracing::warn!("a frame's web content process ended; the app page is unaffected");
         }
         COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            isolation.reset_frames();
             tracing::error!("the WebView2 browser process ended; restart the app");
         }
         other => tracing::warn!(kind = other.0, "a WebView2 process failed"),

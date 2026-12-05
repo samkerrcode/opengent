@@ -1,20 +1,22 @@
 <script lang="ts">
   // One artifact a tool result references, fetched from storage and drawn by its kind.
   import ChartView from "./chart/ChartView.svelte";
-  import { canRender, type ArtifactRef } from "./artifacts";
+  import { canRender, isKnownCanvas, type ArtifactRef } from "./artifacts";
   import { artifactStore } from "./artifact-store.svelte";
 
   let { chatId, ref }: { chatId: string; ref: ArtifactRef } = $props();
 
   const supported = $derived(canRender(ref));
-  const entry = $derived(artifactStore.get(ref.id));
+  const entry = $derived(artifactStore.get(chatId, ref.id));
 
   $effect(() => {
     if (supported) void artifactStore.fetch(chatId, ref.id);
   });
 </script>
 
-{#if !supported}
+{#if isKnownCanvas(ref)}
+  <p class="note">“{ref.title || "Canvas"}” is an interactive canvas, saved with this chat. This version of the app can't run canvases yet.</p>
+{:else if !supported}
   <p class="note">“{ref.title || "Artifact"}” was made by a newer version of this app and can't be shown here.</p>
 {:else if entry?.artifact && entry.artifact.payload.kind === "chart"}
   <ChartView spec={entry.artifact.payload.spec} />

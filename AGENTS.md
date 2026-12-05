@@ -46,7 +46,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a
   text summary plus an `{"type":"artifact",id,kind,version,title}` part that providers never see, `cap_result_with`
   always keeps, and MCP results can't carry (stubbed in `toolset`). The UI fetches it with `get_artifact` and draws it
-  in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`).
+  in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`). `show_canvas` (same group) stores
+  `CanvasSpec` (`canvas.v1`: title + one HTML document ≤ 512 KB, checked for size only); its result never repeats
+  the HTML, and the app never renders it as markup — only `src-tauri/src/canvas` serves it, to a sandboxed frame.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
@@ -56,8 +58,21 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   built through `isolation::build` (`window::create_main` builds `main` in code; it isn't in `tauri.conf.json`):
   navigation guard (`navigation_allowed`, the one allow list — add anything newly embedded there), macOS WebKit SPIs
   (WebRTC, DNS prefetch, server preconnect off on a persistent data store), WebView2 dead-end proxy +
-  `RTC*` removal + raw subframe/external-scheme hooks. `IsolationStatus` (`get_isolation_status`) is confirmed
-  once at startup; anything unconfirmed is `Unavailable` and model-authored HTML must not run.
+  `RTC*` removal + raw subframe/external-scheme hooks. The guard takes a `FrameKind`: on Windows the top frame
+  (wry's hook) may load only the app and subframes (`Frame2` hooks) only artifacts; macOS can't tell (`Any`).
+  `guard.rs` is also the one table of each platform's scheme forms (`app_origin`, `artifact_origin`).
+  `IsolationStatus` (`get_isolation_status`) is confirmed once at startup; anything unconfirmed is `Unavailable` and
+  model-authored HTML must not run. `Isolation::current()` never waits (use it on request paths, never `status()`);
+  `revoke` and a renderer crash run the `on_frames_reset` hooks.
+- `src-tauri/src/canvas` – the `artifact` URI scheme and canvas tokens. `mint_canvas_token` (isolation enforced, the
+  artifact is that chat's `canvas.v1`) returns `{url, token}`; the scheme serves only
+  `GET artifact://localhost/<chat>/<artifact>/<token>` (wry hands Windows' `http://artifact.localhost` over in that
+  form) for a live token of exactly that chat and artifact, checking isolation on every request; anything else is
+  an empty 404. Every response has the artifact CSP (`frame-ancestors` = this platform's app origin, + dev server
+  in dev builds), `no-store` and `no-referrer`. Tokens live in memory, last as long as the frame (reloads work),
+  are revoked by `revoke_canvas_token` (Stop/unmount), `delete_chat`, isolation reset, or `tokens::MAX_AGE`, and
+  are never logged (`CanvasToken`'s `Debug` is redacted). The main CSP's `frame-src` is per platform in
+  `tauri.macos.conf.json` / `tauri.windows.conf.json` (a test checks the compiled config).
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
   First-party arg parsing, no new deps. It shares the data root with a running app: every host opens the database with
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need

@@ -37,17 +37,17 @@
   }
 </script>
 
-<SettingsGroup title="Charts">
+<SettingsGroup title="Charts and canvases">
   <SettingRow
-    label="Let models show charts"
-    description="Models can draw a line, bar, area, scatter or pie chart below their reply. The chart is drawn by the app from validated values. With native tools on, a chart can read a data file in the workspace or a granted folder without its contents being sent to the model. Plain chats get charts by default; agents only when you add them in the agent's tools."
+    label="Let models show charts and canvases"
+    description="Models can draw a line, bar, area, scatter or pie chart below their reply. The chart is drawn by the app from validated values. With native tools on, a chart can read a data file in the workspace or a granted folder without its contents being sent to the model. A canvas is an interactive page a model writes, such as a calculator or a simulation; it is saved with the chat. Plain chats get both by default; agents only when you add them in the agent's tools."
     error={enableError}
   >
     {#if artifacts}
       <Switch
         checked={artifacts.enabled}
         onchange={(on) => update({ artifacts: { enabled: on } }, (e) => (enableError = e))}
-        label="Let models show charts"
+        label="Let models show charts and canvases"
       />
     {/if}
   </SettingRow>

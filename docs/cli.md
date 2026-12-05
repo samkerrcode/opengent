@@ -232,6 +232,19 @@ The chart is saved with the chat, so it appears when you open the chat in the ap
 `--json`, the `tool_result` event's `content` has the summary as a `text` part and an
 `{"type": "artifact", "id", "kind": "chart", "version", "title"}` part.
 
+**Canvases.** The built-in `show_canvas` tool (an interactive HTML page; on and off with
+charts) follows the same rules. A canvas runs only in the app, so stderr gets one
+`[canvas]` line with its title, and its HTML is never printed:
+
+```text
+[tool] Artifacts/show_canvas
+[canvas] Tip calculator (open the chat in the app to see it)
+```
+
+With `--json`, the `tool_result` event has a short `text` part and an artifact part with
+`"kind": "canvas"`. The page is in the `tool_call` event's `arguments`, as the model sent
+it, like any tool call's arguments.
+
 ## Scripting
 
 **Plain text.** Stdout is exactly the reply. Check the exit code rather than parsing stderr:

@@ -21,7 +21,7 @@ pub const MAX_FILE_ROWS: usize = 5_000;
 pub const MAX_BAR_POINTS: usize = 200;
 /// Slices a pie chart may have.
 pub const MAX_PIE_SLICES: usize = 50;
-pub const MAX_TITLE_CHARS: usize = 120;
+pub use super::MAX_TITLE_CHARS;
 pub const MAX_LABEL_CHARS: usize = 60;
 /// Characters of one text x value (a category).
 pub const MAX_CATEGORY_CHARS: usize = 100;
@@ -127,7 +127,12 @@ pub(crate) struct ChartHead {
     pub unit: Option<String>,
 }
 
-fn text_field(args: &Map<String, Value>, key: &str, max: usize) -> Result<Option<String>, String> {
+/// An optional one-line text field of at most `max` characters; empty counts as absent.
+pub(super) fn text_field(
+    args: &Map<String, Value>,
+    key: &str,
+    max: usize,
+) -> Result<Option<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {

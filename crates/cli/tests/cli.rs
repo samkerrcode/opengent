@@ -629,15 +629,19 @@ fn mcp_offered(names: &[String]) -> Vec<String> {
     names.iter().filter(|n| n.contains("__")).cloned().collect()
 }
 
-/// Arguments the mock model sends: a valid chart for `show_chart`, `{"text":"hi"}` otherwise.
+/// Body of the canvas the mock model sends; it must never reach the terminal.
+const CANVAS_HTML: &str = "<button id=b>0</button><script>b.onclick=()=>b.textContent++</script>";
+
+/// Arguments the mock model sends: a valid chart for `show_chart`, a valid canvas for
+/// `show_canvas`, `{"text":"hi"}` otherwise.
 fn mock_arguments(tool: &str) -> String {
-    if tool == "show_chart" {
-        serde_json::json!({ "type": "bar", "title": "Sales", "series": [
+    match tool {
+        "show_chart" => serde_json::json!({ "type": "bar", "title": "Sales", "series": [
             { "name": "EU", "points": [{ "x": "Q1", "y": 3 }, { "x": "Q2", "y": 5 }] }
         ] })
-        .to_string()
-    } else {
-        r#"{"text":"hi"}"#.to_owned()
+        .to_string(),
+        "show_canvas" => serde_json::json!({ "title": "Counter", "html": CANVAS_HTML }).to_string(),
+        _ => r#"{"text":"hi"}"#.to_owned(),
     }
 }
 
@@ -1162,7 +1166,7 @@ async fn native_tools_run_under_the_stored_settings() {
     assert!(tool_statuses(&events(&o)).is_empty());
     assert_eq!(
         app.offered.lock().unwrap()[0],
-        vec!["show_chart".to_string()]
+        vec!["show_chart".to_string(), "show_canvas".to_string()]
     );
 
     SettingsStore::load(&app.r.root)
@@ -1220,6 +1224,55 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
         .await
         .unwrap();
     assert_eq!(stored.title, "Sales");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canvases_are_reported_on_the_terminal_without_their_html() {
+    let app = App::new().await;
+    let model = app.model();
+    let o = app
+        .cli(&["run", "--model", &model, "call show_canvas"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("[canvas] Counter (open the chat in the app to see it)"),
+        "{err}"
+    );
+    let out = format!("{err}{}", String::from_utf8_lossy(&o.stdout));
+    assert!(
+        !out.contains("<button"),
+        "the html never reaches the terminal: {out}"
+    );
+    assert!(
+        !out.contains("Saved the canvas"),
+        "model-facing text stays out: {out}"
+    );
+
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call show_canvas"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let part = events(&o)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            RunEventPayload::ToolResult { content, .. } => content
+                .as_array()
+                .and_then(|p| p.iter().find(|p| p["type"] == "artifact").cloned()),
+            _ => None,
+        })
+        .expect("artifact part");
+    assert_eq!(part["kind"], "canvas");
+    let (chat, id) = (chat_of(&o), part["id"].as_str().unwrap().parse().unwrap());
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::artifacts::get(c, chat, id))
+        .await
+        .unwrap();
+    let agent_core::artifacts::ArtifactPayload::Canvas(spec) = stored.payload else {
+        panic!("a canvas")
+    };
+    assert_eq!(spec.html, CANVAS_HTML);
 }
 
 #[tokio::test(flavor = "multi_thread")]

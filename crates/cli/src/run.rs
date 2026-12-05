@@ -911,7 +911,7 @@ impl Writer {
                 is_error: false,
                 ..
             } if text_mode => {
-                if let Some(text) = chart_note(&content) {
+                if let Some(text) = artifact_note(&content) {
                     note(&text);
                 }
             }
@@ -1010,15 +1010,20 @@ impl Writer {
     }
 }
 
-/// `[chart] <title>` plus each series' range for a result that created a chart (it is drawn
-/// only in the app); `None` for any other result.
-fn chart_note(content: &serde_json::Value) -> Option<String> {
+/// For a result that created an artifact (shown only in the app): `[chart] <title>` plus each
+/// series' range, or `[canvas] <title>` (never its html). `None` for any other result.
+fn artifact_note(content: &serde_json::Value) -> Option<String> {
     let parts = content.as_array()?;
-    let chart = parts
-        .iter()
-        .find(|p| p["type"] == agent_core::artifacts::ARTIFACT_PART && p["kind"] == "chart")?;
-    let title = term::sanitize(chart["title"].as_str().unwrap_or_default(), false);
-    let mut out = format!("[chart] {title} (open the chat in the app to see it)");
+    let artifact = parts.iter().find(|p| {
+        p["type"] == agent_core::artifacts::ARTIFACT_PART
+            && matches!(p["kind"].as_str(), Some("chart" | "canvas"))
+    })?;
+    let kind = artifact["kind"].as_str().unwrap_or_default();
+    let title = term::sanitize(artifact["title"].as_str().unwrap_or_default(), false);
+    let mut out = format!("[{kind}] {title} (open the chat in the app to see it)");
+    if kind != "chart" {
+        return Some(out);
+    }
     let summary = parts
         .iter()
         .filter(|p| p["type"] == "text")
@@ -1035,6 +1040,30 @@ fn chart_note(content: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_notes_name_the_kind_and_keep_canvas_output_to_one_line() {
+        let part = |kind: &str, title: &str| serde_json::json!({ "type": "artifact", "id": "a", "kind": kind, "version": 1, "title": title });
+        let chart = serde_json::json!([
+            { "type": "text", "text": "Created a chart.\n- EU: 2 point(s), min 3, max 5" },
+            part("chart", "Sales"),
+        ]);
+        assert_eq!(
+            artifact_note(&chart).unwrap(),
+            "[chart] Sales (open the chat in the app to see it)\n  - EU: 2 point(s), min 3, max 5"
+        );
+        let canvas = serde_json::json!([
+            { "type": "text", "text": "Saved the canvas.\n- not a range" },
+            part("canvas", "Tip\u{202e}calc"),
+        ]);
+        assert_eq!(
+            artifact_note(&canvas).unwrap(),
+            "[canvas] Tipcalc (open the chat in the app to see it)"
+        );
+        let future = serde_json::json!([part("diagram", "x")]);
+        assert_eq!(artifact_note(&future), None);
+        assert_eq!(artifact_note(&serde_json::json!("text")), None);
+    }
 
     struct Item(&'static str, &'static str);
 

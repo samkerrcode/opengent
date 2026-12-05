@@ -12,7 +12,10 @@ use super::files::{self, ToolDef};
 use super::paths::{Root, Roots};
 use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
 use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
-use crate::artifacts::{self, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME};
+use crate::artifacts::{
+    self, canvas, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME, SHOW_CANVAS,
+    SHOW_CHART,
+};
 use crate::domain::{ChatId, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies, ScopedServerView, ScopedToolView};
 use crate::providers::ToolSpec;
@@ -45,6 +48,8 @@ pub struct ArtifactsBrief {
     pub chart: bool,
     /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
     pub data_file: bool,
+    /// `show_canvas` is offered.
+    pub canvas: bool,
     /// Artifact tools turned off in this scope.
     pub disabled: Vec<String>,
 }
@@ -321,12 +326,17 @@ impl BuiltinHost {
             disabled.extend(off);
         }
         let data_file = self.files_allowed();
-        if let Some((e, off)) = self.group_catalog(Group::Artifacts, &settings, &policies, |_| {
-            chart_tool::parameters(data_file)
+        if let Some((e, off)) = self.group_catalog(Group::Artifacts, &settings, &policies, |t| {
+            if t.name == SHOW_CHART {
+                chart_tool::parameters(data_file)
+            } else {
+                (t.parameters)()
+            }
         }) {
             brief.artifacts = Some(ArtifactsBrief {
-                chart: e.iter().any(|e| e.tool == artifacts::SHOW_CHART),
+                chart: e.iter().any(|e| e.tool == SHOW_CHART),
                 data_file,
+                canvas: e.iter().any(|e| e.tool == SHOW_CANVAS),
                 disabled: off.clone(),
             });
             entries.extend(e);
@@ -349,7 +359,9 @@ impl BuiltinHost {
         let server_id = group.server_id();
         let needs_workspace = match group {
             Group::Native => true,
-            Group::Artifacts => arguments.get("data_file").is_some_and(|v| !v.is_null()),
+            Group::Artifacts => {
+                tool == SHOW_CHART && arguments.get("data_file").is_some_and(|v| !v.is_null())
+            }
         };
         Box::pin(async move {
             let native = inner.native.clone();
@@ -397,6 +409,7 @@ impl BuiltinHost {
                         files::run(&roots, &tool, &arguments, inner.result_cap, &cancel)
                             .map(Ran::Text)
                     }
+                    Group::Artifacts if tool == SHOW_CANVAS => show_canvas(&inner, &arguments),
                     Group::Artifacts => {
                         let commands = host.commands_offered();
                         show_chart(&inner, &arguments, roots.as_deref(), commands)
@@ -453,13 +466,25 @@ fn show_chart(
 ) -> Result<Ran, String> {
     let spec = chart_tool::build(arguments, roots, commands)?;
     let summary = artifacts::chart::summary(&spec);
-    let payload = ArtifactPayload::Chart(spec);
+    store_artifact(inner, ArtifactPayload::Chart(spec), summary)
+}
+
+/// Validates and stores a canvas; the result is a short summary (never the html) plus the
+/// part the UI shows it from.
+fn show_canvas(inner: &Inner, arguments: &Value) -> Result<Ran, String> {
+    let spec = canvas::build(arguments)?;
+    let summary = canvas::summary(&spec);
+    store_artifact(inner, ArtifactPayload::Canvas(spec), summary)
+}
+
+fn store_artifact(inner: &Inner, payload: ArtifactPayload, summary: String) -> Result<Ran, String> {
     let chat_id = inner.chat_id;
+    let kind = payload.kind();
     let stored = payload.clone();
     let id = inner
         .db
         .call_blocking(move |c| storage::artifacts::insert(c, chat_id, &stored))
-        .map_err(|e| format!("the chart couldn't be saved ({e})"))?;
+        .map_err(|e| format!("the {kind} couldn't be saved ({e})"))?;
     Ok(Ran::Parts(json!([
         { "type": "text", "text": summary },
         artifacts::artifact_part(id, &payload),

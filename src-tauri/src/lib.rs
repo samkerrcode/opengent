@@ -2,6 +2,7 @@
 //! surface to the webview. All privileged work (network, secrets, files) happens here or in
 //! `agent-core`, never in the frontend.
 
+mod canvas;
 mod commands;
 mod isolation;
 mod scheduler;
@@ -51,11 +52,15 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Canvases, for sandboxed frames only (`canvas`); the main CSP's `frame-src` allows
+        // this scheme alone, in this platform's form (`tauri.<platform>.conf.json`).
+        .register_asynchronous_uri_scheme_protocol(canvas::SCHEME, canvas::handle)
         .setup(|app| {
             #[cfg(target_os = "macos")]
             install_menu(app)?;
             let isolation = isolation::Isolation::default();
             app.manage(isolation.clone());
+            app.manage(canvas::CanvasTokens::new(isolation.clone()));
             window::create_main(app, &isolation)?;
             let state = AppState::initialize(app.handle())?;
             // Before the window is first shown, so it never paints in the wrong theme.
@@ -122,6 +127,8 @@ pub fn run() {
             commands::set_unsandboxed_commands,
             commands::get_artifact_tools_status,
             commands::get_artifact,
+            commands::mint_canvas_token,
+            commands::revoke_canvas_token,
             commands::list_native_folders,
             commands::add_native_folder,
             commands::set_native_folder_writable,
@@ -153,7 +160,7 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building the desktop application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
@@ -163,6 +170,12 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// The app's compiled-in context: `tauri.conf.json` merged with this platform's
+/// `tauri.<platform>.conf.json`, and the frontend assets.
+pub(crate) fn context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 fn init_tracing() {
