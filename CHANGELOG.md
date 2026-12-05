@@ -38,6 +38,9 @@ under *Unreleased*.
   process crashes, the app page reloads instead of staying blank (up to three times a
   minute, so a page that crashes on load doesn't reload forever). Nothing changes in normal
   use: the window makes no network requests of its own.
+- **Chat**: The bundled DOMPurify sanitizer is updated to 3.5.0 for CVE-2026-140391 and
+  CVE-2026-144292 (`SAFE_FOR_TEMPLATES` bypasses). OpenGent was not affected: it doesn't
+  use that option, and it sanitizes HTML strings with `<form>` removed.
 
 ## 0.3.0 — 2026-12-03
 
