@@ -211,8 +211,8 @@ line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave nat
 the chat has them.
 
 **Commands.** `run_command` follows the app's stored settings too: it is offered only when
-native tools are on and either the sandbox is available (macOS) or *Run commands without a
-sandbox* is turned on in the app's *Settings → Native tools*, and it asks before each
+native tools are on and either the sandbox is available (macOS, Windows 11 24H2 or later)
+or *Run commands without a sandbox* is turned on in the app's *Settings → Native tools*, and it asks before each
 command unless its permission is *Allow*. Sandboxed commands get the same limits as in the
 app (no network, no home folder). The command line can't turn that switch on — it needs the
 app's confirmation dialog — and has no options for it. Commands run in the chat's

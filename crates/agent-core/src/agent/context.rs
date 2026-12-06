@@ -213,6 +213,24 @@ pub fn tools_prompt(
     s
 }
 
+/// What sandboxed commands can reach, and how a refusal reads on this platform.
+#[cfg(not(windows))]
+const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
+    `workdir`) in a sandbox: they can read system programs and libraries, the workspace and \
+    granted folders, write only to the workspace and read-write folders, and have no network \
+    access (downloads and package installs fail). `~` and `$HOME` are a private folder in the \
+    workspace, not the user's home. Anything else fails with \"Operation not permitted\"; \
+    don't retry it another way. Prefer the file tools for reading and editing files.";
+#[cfg(windows)]
+const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
+    `workdir`) in a sandbox: they can read Windows and the programs installed for all users, \
+    the workspace and granted folders, write only to the workspace and read-write folders, and \
+    have no network access (downloads and package installs fail). Programs installed only for \
+    the user (under their AppData or home folder) can't run. `~`, `$HOME` and \
+    `$env:USERPROFILE` are a private folder in the workspace, not the user's home. Anything \
+    else fails with \"Access is denied\" or a similar access error; don't retry it another \
+    way. Prefer the file tools for reading and editing files.";
+
 /// How the built-in file tools address files, and which folders this run may use.
 fn builtin_section(b: &NativeBrief) -> String {
     let mut s = String::from(
@@ -246,15 +264,7 @@ fn builtin_section(b: &NativeBrief) -> String {
          files.",
     );
     match b.commands {
-        Some(true) => s.push_str(
-            "\n`run_command` runs shell commands in the workspace (or `workdir`) in a sandbox: \
-             they can read system programs and libraries, the workspace and granted folders, \
-             write only to the workspace and read-write folders, and have no network access \
-             (downloads and package installs fail). `~` and `$HOME` are a private folder in \
-             the workspace, not the user's home. Anything else fails with \"Operation not \
-             permitted\"; don't retry it another way. Prefer the file tools for reading and \
-             editing files.",
-        ),
+        Some(true) => s.push_str(SANDBOXED_COMMANDS),
         Some(false) => s.push_str(
             "\n`run_command` runs shell commands in the workspace (or `workdir`) with the \
              user's own permissions: it is not sandboxed, so the folder limits above don't \
@@ -1351,10 +1361,12 @@ mod tests {
         let confined = tools_prompt(&[], Some(&commands(true)), false);
         assert!(confined.contains("`run_command`") && !confined.contains("not sandboxed"));
         assert!(confined.contains("Nothing else on the user's computer is reachable"));
-        assert!(
-            confined.contains("not the user's home")
-                && confined.contains("Operation not permitted")
-        );
+        let denial = if cfg!(windows) {
+            "Access is denied"
+        } else {
+            "Operation not permitted"
+        };
+        assert!(confined.contains("not the user's home") && confined.contains(denial));
         // Every variant says how to get access to another folder.
         let files_only = tools_prompt(
             &[],
