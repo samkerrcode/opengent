@@ -60,6 +60,13 @@ under *Unreleased*.
   reach …?** while the command waits, its time limit paused: *Allow* for the rest of the
   reply, *Always allow* in this chat or for this agent, or *Deny*. Scheduled runs never
   ask; they reach only the allowed domains.
+- **Tools**: Commands can reach servers on your home or company network: allow the server's
+  name together with its address or range (`192.168.1.20`, `10.0.0.0/8`).
+- **Tools**: Network entries can list ports (`db.example.com:5432,5433`,
+  `example.com:8000-8100`); without ports they still allow only 80 and 443. Under the new
+  collapsed **Advanced** section you can allow services on this computer by port (a local
+  database or dev server). Any program can connect to these, database clients included, and
+  every other port stays closed.
 - **Platform**: `opengent run` asks about such a domain on the terminal and refuses it
   without one or with `--json`.
 
@@ -88,12 +95,13 @@ under *Unreleased*.
 
 ### Security
 
-- **Tools**: A command's proxy decides each domain before looking up its address, and
-  connects only to public addresses. A name that points at this computer, the local network
-  or a cloud metadata address is refused even when its domain is allowed. Blocked domains
-  win over every allowed list. A command's result names what it reached and what was refused.
-  On Windows, a command with network access can also reach services on this computer and
-  possibly the local network (see SECURITY.md).
+- **Tools**: A command's proxy decides each domain before looking up its address. It never
+  connects to this computer or a cloud metadata address. It reaches a private network
+  address only when an allowed entry is that address or its range, so a domain name alone
+  can't be pointed at your router. Blocked domains win over every allowed list, on every
+  port. A command's result names what it reached and what was refused.
+  On Windows, a command can connect only to its own proxy's port: not to other services on
+  the computer, the local network or the internet directly.
 - **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
   longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
   DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content

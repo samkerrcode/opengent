@@ -51,8 +51,8 @@ pub enum Network {
     /// No network access.
     Blocked,
     /// Only this port on `127.0.0.1`, where the command's [`proxy::Proxy`] listens. Nothing
-    /// else, the host's other loopback services included where the backend can tell them
-    /// apart (Seatbelt can; a Windows BaseContainer allows all of loopback).
+    /// else: not the host's other loopback services, not the local network. A backend
+    /// offers it only once `probe_network` showed it holds.
     Proxy { port: u16 },
 }
 
@@ -88,6 +88,10 @@ pub struct SandboxPolicy {
     /// (the workspace is inside the app's data root, which is denied).
     pub deny: Vec<PathBuf>,
     pub network: Network,
+    /// Ports on this computer the command may connect to directly, besides its proxy (the
+    /// user's `localhost` entries: database clients and the like don't use a proxy). Only
+    /// with [`Network::Proxy`]; backends ignore it otherwise.
+    pub local_ports: Vec<u16>,
 }
 
 impl SandboxPolicy {
@@ -111,6 +115,7 @@ impl SandboxPolicy {
             read_write,
             deny,
             network: Network::Blocked,
+            local_ports: Vec::new(),
         }
     }
 }

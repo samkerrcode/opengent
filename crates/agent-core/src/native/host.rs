@@ -487,6 +487,7 @@ fn run_command(
     let gate = (sandbox.enforced() && sandbox.network_available())
         .then(|| inner.network.command_gate())
         .flatten();
+    let local_ports = gate.as_ref().map(|g| g.local_ports()).unwrap_or_default();
     let proxy = match gate {
         Some(gate) => Some(
             runtime
@@ -497,6 +498,7 @@ fn run_command(
     };
     if let Some(proxy) = &proxy {
         policy.network = Network::Proxy { port: proxy.port() };
+        policy.local_ports = local_ports;
         limits.pause = Some(proxy.pause());
     }
     let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));

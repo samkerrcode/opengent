@@ -740,7 +740,8 @@ mod tests {
         for bad in [
             json!(["*"]),
             json!(["localhost"]),
-            json!(["10.0.0.1"]),
+            json!(["169.254.169.254"]),
+            json!(["8.8.8.0/24"]),
             json!([1]),
         ] {
             let e = store

@@ -241,7 +241,10 @@ fn network_sentence(network: Option<&NetworkBrief>) -> String {
     let mut s = String::from(
         " Commands reach the network only through a proxy (already set in `HTTP_PROXY` and \
          `HTTPS_PROXY`), for HTTP and HTTPS to allowed domains; no DNS lookups, SSH or other \
-         protocols, and never local or private network addresses.",
+         protocols, private network addresses only where the allowed domains list the address \
+         or its range, and this computer only on ports listed as `localhost:<port>`. Programs \
+         that ignore the proxy (database clients, ssh) reach nothing but those localhost \
+         ports, which any program may connect to directly.",
     );
     if n.allowed.is_empty() {
         s.push_str(" No domains are allowed yet.");

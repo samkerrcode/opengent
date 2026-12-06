@@ -12,8 +12,12 @@ use std::sync::{Arc, Mutex};
 use crate::agent::{Question, RunAsks};
 use crate::domain::ApprovalDecision;
 use crate::mcp::PermissionScope;
-use crate::sandbox::network::{normalize_domains, parse_rules, DomainRule, Target, MAX_DOMAINS};
-use crate::sandbox::proxy::{BoxFuture, Gate, Refusal};
+use std::net::Ipv4Addr;
+
+use crate::sandbox::network::{
+    is_local_host, normalize_domains, parse_rules, DomainRule, Host, Target, MAX_DOMAINS,
+};
+use crate::sandbox::proxy::{address_rules, BoxFuture, Gate, Refusal};
 use crate::settings::{CommandNetwork, NativeToolsSettings, SettingsStore};
 use crate::storage::Db;
 use crate::{Error, Result};
@@ -131,11 +135,56 @@ pub(crate) struct CommandGate {
     asked: AtomicUsize,
 }
 
+/// Most ports on this computer one command may connect to directly.
+pub const MAX_DIRECT_PORTS: usize = 256;
+
 impl CommandGate {
+    /// The ports on this computer the lists open, which the sandbox lets the command connect
+    /// to directly (database clients don't use a proxy): the allowed `localhost` entries'
+    /// ports, less blocked ones, at most [`MAX_DIRECT_PORTS`].
+    pub fn local_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .allowed
+            .iter()
+            .filter_map(DomainRule::local_ports)
+            .flat_map(|p| p.ranges().iter().flat_map(|&(lo, hi)| lo..=hi))
+            .filter(|&port| {
+                let target = Target {
+                    host: Host::Name("localhost".into()),
+                    port,
+                };
+                !self.blocked.iter().any(|r| r.blocks(&target))
+            })
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        if ports.len() > MAX_DIRECT_PORTS {
+            tracing::warn!(
+                count = ports.len(),
+                "too many local ports allowed; the rest go only through the proxy"
+            );
+            ports.truncate(MAX_DIRECT_PORTS);
+        }
+        ports
+    }
+
     /// Without asking: `Some` when a rule or an earlier answer decides `target`.
     fn decided(&self, target: &Target) -> Option<Result<(), Refusal>> {
-        if self.blocked.iter().any(|r| r.matches(target)) {
+        if self.blocked.iter().any(|r| r.blocks(target)) {
             return Some(Err(Refusal::Blocked));
+        }
+        // An address no rule can open (reserved, private and not listed, or a port on this
+        // computer not listed) is refused before anyone is asked: those are opened only in
+        // the lists, never by an answer.
+        let address = match target.host {
+            Host::Ip(ip) => Some(ip),
+            ref host if is_local_host(host) => Some(Ipv4Addr::LOCALHOST.into()),
+            Host::Name(_) => None,
+        };
+        if let Some(ip) = address {
+            if let Err(refusal) = self.address(std::net::SocketAddr::new(ip, target.port)) {
+                return Some(Err(refusal));
+            }
         }
         if self.allowed.iter().any(|r| r.matches(target)) {
             return Some(Ok(()));
@@ -192,6 +241,12 @@ impl CommandGate {
 impl Gate for CommandGate {
     fn check<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<(), Refusal>> {
         Box::pin(self.decide(target))
+    }
+
+    /// Private addresses only where Settings' or the scope's list names them; answers given
+    /// in the run never open one.
+    fn address(&self, address: std::net::SocketAddr) -> Result<(), Refusal> {
+        address_rules(address, &self.blocked, &self.allowed)
     }
 }
 
@@ -359,6 +414,69 @@ mod tests {
             .update(&json!({ "native_tools": { "network": "off" } }))
             .unwrap();
         assert!(f.run(RunAsks::unattended()).command_gate().is_none());
+    }
+
+    #[tokio::test]
+    async fn private_addresses_need_an_address_entry_and_are_never_asked_about() {
+        let f = fixture(json!({
+            "network": "ask",
+            "allowed_domains": ["nas.lan.example", "*.corp.example"],
+            "blocked_domains": ["192.168.1.66", "evil.test"]
+        }));
+        f.add("192.168.1.0/24");
+        let (asks, inbox) = RunAsks::interactive();
+        let answering = answer(inbox);
+        let gate = f.run(asks).command_gate().unwrap();
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        // A listed range opens its addresses, for an allowed name or as a literal.
+        assert_eq!(gate.address(at("192.168.1.20:5000")), Ok(()));
+        assert_eq!(gate.check(&target("192.168.1.20:443")).await, Ok(()));
+        // Not listed: refused without asking, also for a name allowed by a wildcard.
+        assert_eq!(
+            gate.address(at("10.0.0.7:443")),
+            Err(Refusal::PrivateAddress)
+        );
+        assert_eq!(
+            gate.check(&target("10.0.0.7:443")).await,
+            Err(Refusal::PrivateAddress)
+        );
+        assert_eq!(
+            gate.check(&target("169.254.169.254:80")).await,
+            Err(Refusal::ReservedAddress)
+        );
+        // This computer: unlisted ports are refused without asking, by name or address.
+        for t in ["127.0.0.1:443", "localhost:5432"] {
+            assert_eq!(gate.check(&target(t)).await, Err(Refusal::LocalPort), "{t}");
+        }
+        // Blocked entries without a port block every port, addresses included.
+        assert_eq!(
+            gate.check(&target("evil.test:8443")).await,
+            Err(Refusal::Blocked)
+        );
+        assert_eq!(gate.address(at("192.168.1.66:22")), Err(Refusal::Blocked));
+        drop(gate);
+        assert_eq!(asked(answering).await, 0);
+    }
+
+    #[tokio::test]
+    async fn listed_local_ports_are_allowed_and_opened_in_the_sandbox() {
+        let f = fixture(json!({
+            "network": "allowed",
+            "allowed_domains": ["localhost:5432,8000-8002"],
+            "blocked_domains": ["localhost:8001"]
+        }));
+        f.add("127.0.0.1:6379");
+        let gate = f.run(RunAsks::unattended()).command_gate().unwrap();
+        for (t, want) in [
+            ("localhost:5432", Ok(())),
+            ("[::1]:6379", Ok(())),
+            ("127.0.0.1:8000", Ok(())),
+            ("localhost:8001", Err(Refusal::Blocked)),
+            ("localhost:22", Err(Refusal::LocalPort)),
+        ] {
+            assert_eq!(gate.check(&target(t)).await, want, "{t}");
+        }
+        assert_eq!(gate.local_ports(), [5432, 6379, 8000, 8002]);
     }
 
     #[tokio::test]

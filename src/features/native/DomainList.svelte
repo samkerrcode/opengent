@@ -11,6 +11,8 @@
     onadd,
     onremove,
     disabled = false,
+    placeholder = "example.com, *.example.com or 192.168.1.0/24",
+    show = (d: string) => d,
   }: {
     domains: string[];
     /** Names the input (and its list) for assistive tech. */
@@ -20,6 +22,9 @@
     onadd: (entry: string) => Promise<unknown>;
     onremove: (domain: string) => Promise<unknown>;
     disabled?: boolean;
+    placeholder?: string;
+    /** How an entry is shown (the stored text is what's removed). */
+    show?: (domain: string) => string;
   } = $props();
 
   let draft = $state("");
@@ -50,8 +55,8 @@
   <ul aria-label={label}>
     {#each domains as d (d)}
       <li class="domain">
-        <span class="name selectable" title={d}>{d}</span>
-        <button type="button" class="rm" disabled={busy || disabled} aria-label="Remove {d}" title="Remove" onclick={() => run(() => onremove(d))}>✕</button>
+        <span class="name selectable" title={d}>{show(d)}</span>
+        <button type="button" class="rm" disabled={busy || disabled} aria-label="Remove {show(d)}" title="Remove" onclick={() => run(() => onremove(d))}>✕</button>
       </li>
     {:else}
       <li class="hint">{empty}</li>
@@ -61,7 +66,7 @@
     <input
       type="text"
       bind:value={draft}
-      placeholder="example.com or *.example.com"
+      {placeholder}
       aria-label={label}
       disabled={busy || disabled}
       spellcheck="false"

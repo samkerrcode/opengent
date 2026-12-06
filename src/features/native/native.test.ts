@@ -6,6 +6,8 @@ import {
   displayPath,
   globalPolicy,
   hostLabel,
+  isLocalEntry,
+  localEntry,
   isBuiltinCall,
   nativeSource,
   nativeView,
@@ -155,5 +157,13 @@ describe("network", () => {
     expect(hostLabel("example.com", 80)).toBe("example.com");
     expect(hostLabel("example.com", 8080)).toBe("example.com:8080");
     expect(hostLabel("[2606:4700::1111]", 8443)).toBe("[2606:4700::1111]:8443");
+  });
+
+  it("turns typed ports into entries for this computer", () => {
+    expect(localEntry("5432")).toBe("localhost:5432");
+    expect(localEntry(" 3000 - 3005, 8080 ")).toBe("localhost:3000-3005,8080");
+    expect(localEntry("127.0.0.1:5432")).toBe("127.0.0.1:5432");
+    expect(isLocalEntry("localhost:5432")).toBe(true);
+    expect(isLocalEntry("example.com:5432")).toBe(false);
   });
 });

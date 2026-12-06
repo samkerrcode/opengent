@@ -116,3 +116,15 @@ export function writtenPath(
   const path = (call.arguments as { path?: unknown } | null)?.path;
   return typeof path === "string" && path.trim() ? path : null;
 }
+
+/** A `localhost:<ports>` entry (Rust stores every spelling of this computer this way). */
+export function isLocalEntry(entry: string): boolean {
+  return entry.startsWith("localhost:");
+}
+
+/** What the user typed for a service on this computer, as an entry: `5432` or `3000-3005`
+ * becomes `localhost:5432`; anything naming the host already is left for Rust to check. */
+export function localEntry(input: string): string {
+  const v = input.trim();
+  return /^[\d\s,-]+$/.test(v) ? `localhost:${v.replace(/\s+/g, "")}` : v;
+}

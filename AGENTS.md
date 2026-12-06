@@ -51,7 +51,12 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   proxy per command: CONNECT + absolute-form HTTP, a `Gate` decides each target before any DNS lookup, connects only
   to `is_public` addresses, 403/502 otherwise, a `Report` for the result; a pending decision `Pause`s the timeout).
   A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
-  proxy mode, which can't be narrowed to one port). `native::network` builds the gate from settings
+  an egress allow rule for TCP `127.0.0.1/32:port` with host loopback on and inbound off — not MXC's proxy mode,
+  which opens all loopback and the LAN; the probe proves another loopback port is refused). Addresses: `AddressKind`
+  (public / private / loopback / reserved); a private address is reached only via an allowed IP or range entry
+  (`DomainRule::grants_address`, `proxy::address_rules`, `Gate::address`), loopback only on a `localhost:<ports>`
+  entry's ports (`Ports`; also opened directly in the sandbox via `SandboxPolicy::local_ports`, from
+  `CommandGate::local_ports`), a reserved one never. `native::network` builds the gate from settings
   (`CommandNetwork`, allowed/blocked domains), the scope's `NativeToolsConfig::domains` and the run's answers;
   questions go through `agent::asks` (`RunAsks` to the host, `AskInbox` to the coordinator, `NetworkAsk`/`AskClosed`
   run events, `RunCoordinator::resolve_ask`). Unattended runs get `RunAsks::unattended()` and never ask.

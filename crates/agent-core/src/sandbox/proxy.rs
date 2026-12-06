@@ -13,8 +13,9 @@
 //! of a name can itself carry data out. The answer is kept for the rest of the command, and
 //! requests for a target being decided wait for that one answer (and the command's timeout
 //! stands still meanwhile: the gate may be asking the user). An allowed name is then
-//! resolved and only its public addresses ([`super::network::is_public`]) are tried; the
-//! connection goes to the address that was checked, so a name that resolves differently a
+//! resolved and only the addresses the gate lets through ([`Gate::address`]: public ones,
+//! private ones its rules name, never reserved ones) are tried; the connection goes to the
+//! address that was checked, so a name that resolves differently a
 //! moment later can't redirect it. Refusals are answered with `403` (`502` when the target
 //! can't be reached) and a plain-text reason, and recorded in a [`Report`] for the
 //! command's result. Stopping the proxy closes every connection it holds.
@@ -34,7 +35,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::exec::Pause;
-use super::network::{is_public, Host, Target};
+use super::network::{address_kind, is_local_host, AddressKind, DomainRule, Host, Target};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -68,8 +69,13 @@ pub enum Refusal {
     NoAnswer,
     /// The command asked for more domains than one command may ask about.
     TooMany,
-    /// Allowed, but the name resolves only to local or private addresses.
+    /// A private network address no allowed entry names (or a name resolving only to such).
     PrivateAddress,
+    /// This computer, link-local or cloud metadata, or another reserved address (or a name
+    /// resolving only to such): never reachable.
+    ReservedAddress,
+    /// A port on this computer no `localhost` entry lists.
+    LocalPort,
     /// Allowed, but it doesn't resolve or no address took the connection.
     Unreachable,
 }
@@ -84,8 +90,16 @@ impl Refusal {
             Self::NoAnswer => "the user didn't answer when asked to allow it",
             Self::TooMany => "the command asked for too many domains",
             Self::PrivateAddress => {
-                "it resolves only to local or private network addresses, which commands \
-                 can never reach"
+                "it is on a private network: the allowed domains must also list its address \
+                 or range (like 192.168.1.0/24)"
+            }
+            Self::LocalPort => {
+                "it is a service on this computer, and only ports the user lists \
+                 (localhost:<port>, under Advanced) can be reached"
+            }
+            Self::ReservedAddress => {
+                "it is this computer, a link-local or cloud metadata address, or another \
+                 reserved address, which commands can never reach"
             }
             Self::Unreachable => "it couldn't be resolved or connected to",
         }
@@ -100,6 +114,8 @@ impl Refusal {
             Self::NoAnswer => "no-answer",
             Self::TooMany => "too-many",
             Self::PrivateAddress => "private-address",
+            Self::ReservedAddress => "reserved-address",
+            Self::LocalPort => "local-port",
             Self::Unreachable => "unreachable",
         }
     }
@@ -109,10 +125,40 @@ impl Refusal {
 /// any DNS lookup; it may take its time (ask the user).
 pub trait Gate: Send + Sync {
     fn check<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<(), Refusal>>;
+
+    /// Whether the proxy may connect to `address` (an allowed target's, resolved or
+    /// literal). By default only public addresses.
+    fn address(&self, address: SocketAddr) -> Result<(), Refusal> {
+        address_rules(address, &[], &[])
+    }
 }
 
-/// Where the proxy connects: name resolution and which addresses may be used. Tests swap it
-/// for one that resolves made-up names to local servers.
+/// Whether a command may connect to `address` under these blocked and allowed entries:
+/// never to a reserved address or a blocked one; to a public one; to a private one only
+/// when an allowed entry is that address or a range holding it; to this computer only on a
+/// port a `localhost` entry lists.
+pub fn address_rules(
+    address: SocketAddr,
+    blocked: &[DomainRule],
+    allowed: &[DomainRule],
+) -> Result<(), Refusal> {
+    let ip = address.ip();
+    let target = Target {
+        host: Host::Ip(ip),
+        port: address.port(),
+    };
+    match address_kind(ip) {
+        AddressKind::Reserved => Err(Refusal::ReservedAddress),
+        _ if blocked.iter().any(|r| r.blocks(&target)) => Err(Refusal::Blocked),
+        AddressKind::Public => Ok(()),
+        _ if allowed.iter().any(|r| r.grants_address(address)) => Ok(()),
+        AddressKind::Private => Err(Refusal::PrivateAddress),
+        AddressKind::Loopback => Err(Refusal::LocalPort),
+    }
+}
+
+/// Where the proxy connects: name resolution. Tests swap it for one that resolves made-up
+/// names to local servers.
 pub trait Upstream: Send + Sync {
     fn resolve<'a>(
         &'a self,
@@ -120,12 +166,14 @@ pub trait Upstream: Send + Sync {
         port: u16,
     ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>>;
 
-    fn permitted(&self, ip: IpAddr) -> bool {
-        is_public(ip)
+    /// Addresses connected to whatever the gate says: the tests' local servers. None for
+    /// the system.
+    fn bypasses_gate(&self, _ip: IpAddr) -> bool {
+        false
     }
 }
 
-/// The system resolver, and public addresses only.
+/// The system resolver.
 pub struct SystemUpstream;
 
 impl Upstream for SystemUpstream {
@@ -161,6 +209,8 @@ pub struct Proxy {
 type Decision = Arc<OnceCell<Result<(), Refusal>>>;
 
 struct Shared {
+    /// The proxy's own port, which it never connects to.
+    own_port: u16,
     gate: Arc<dyn Gate>,
     upstream: Arc<dyn Upstream>,
     pause: Arc<Pause>,
@@ -174,6 +224,7 @@ impl Proxy {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
+            own_port: port,
             gate,
             upstream,
             pause: Arc::new(Pause::default()),
@@ -332,6 +383,11 @@ impl Shared {
     async fn connect(&self, target: &Target) -> Result<TcpStream, Refusal> {
         let addresses = match &target.host {
             Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
+            // This computer is never looked up: a resolver could answer anything.
+            host if is_local_host(host) => vec![
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), target.port),
+                SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), target.port),
+            ],
             Host::Name(name) => {
                 match tokio::time::timeout(
                     RESOLVE_TIMEOUT,
@@ -347,12 +403,26 @@ impl Shared {
         if addresses.is_empty() {
             return Err(Refusal::Unreachable);
         }
+        let mut refusal = None;
         let permitted: Vec<SocketAddr> = addresses
             .into_iter()
-            .filter(|a| self.upstream.permitted(a.ip()))
+            .filter(|a| {
+                if a.ip().is_loopback() && a.port() == self.own_port {
+                    refusal.get_or_insert(Refusal::LocalPort);
+                    return false;
+                }
+                if self.upstream.bypasses_gate(a.ip()) {
+                    return true;
+                }
+                let verdict = self.gate.address(*a);
+                if let Err(r) = verdict {
+                    refusal.get_or_insert(r);
+                }
+                verdict.is_ok()
+            })
             .collect();
         if permitted.is_empty() {
-            return Err(Refusal::PrivateAddress);
+            return Err(refusal.unwrap_or(Refusal::Unreachable));
         }
         for address in permitted.iter().take(MAX_ADDRESSES) {
             if let Ok(Ok(stream)) =
@@ -662,8 +732,8 @@ pub(crate) mod tests {
             })
         }
 
-        fn permitted(&self, ip: IpAddr) -> bool {
-            ip.is_loopback() || is_public(ip)
+        fn bypasses_gate(&self, ip: IpAddr) -> bool {
+            ip.is_loopback()
         }
     }
 
@@ -828,7 +898,7 @@ pub(crate) mod tests {
             status.contains("403") && status.contains("private-address"),
             "{status}"
         );
-        assert!(body.contains("local or private"), "{body}");
+        assert!(body.contains("private network"), "{body}");
         // An address literal is checked the same way, whatever the gate says.
         let (status, _) = send(p.port(), b"CONNECT 10.1.2.3:443 HTTP/1.1\r\n\r\n").await;
         assert!(status.contains("not-allowed"), "{status}");
@@ -843,14 +913,14 @@ pub(crate) mod tests {
             format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
         )
         .await;
-        assert!(status.contains("private-address"), "{status}");
+        assert!(status.contains("local-port"), "{status}");
         let (status, _) = send(
             proxy_public.port(),
             format!("CONNECT [::ffff:127.0.0.1]:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(
-            status.contains("private-address"),
+            status.contains("local-port"),
             "IPv4-mapped loopback is loopback: {status}"
         );
         drop(proxy_public);
@@ -883,6 +953,55 @@ pub(crate) mod tests {
                 "10.1.2.3:443 not-allowed",
                 "nowhere.test:443 unreachable",
             ]
+        );
+    }
+
+    #[test]
+    fn addresses_follow_their_kind_and_the_entries() {
+        let rules = |list: &[&str]| -> Vec<DomainRule> {
+            list.iter().map(|e| e.parse().unwrap()).collect()
+        };
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let allowed = rules(&["nas.lan.example", "192.168.1.0/24", "10.0.0.5:8080"]);
+        let blocked = rules(&["8.8.4.4", "192.168.1.66:22"]);
+        let check = |a: &str| address_rules(at(a), &blocked, &allowed);
+        assert_eq!(check("8.8.8.8:443"), Ok(()));
+        assert_eq!(check("8.8.4.4:8443"), Err(Refusal::Blocked));
+        assert_eq!(
+            check("192.168.1.7:5000"),
+            Ok(()),
+            "a range opens every port"
+        );
+        assert_eq!(check("192.168.1.66:22"), Err(Refusal::Blocked));
+        assert_eq!(check("192.168.1.66:443"), Ok(()));
+        assert_eq!(check("10.0.0.5:443"), Ok(()));
+        assert_eq!(check("10.0.0.6:443"), Err(Refusal::PrivateAddress));
+        assert_eq!(check("[fd12::1]:443"), Err(Refusal::PrivateAddress));
+        for never in ["0.0.0.0:80", "169.254.169.254:80", "100.100.100.200:80"] {
+            assert_eq!(check(never), Err(Refusal::ReservedAddress), "{never}");
+        }
+        assert_eq!(check("127.0.0.1:80"), Err(Refusal::LocalPort));
+        let local = rules(&["localhost:5432"]);
+        assert_eq!(address_rules(at("127.0.0.1:5432"), &[], &local), Ok(()));
+        assert_eq!(address_rules(at("[::1]:5432"), &[], &local), Ok(()));
+        assert_eq!(
+            address_rules(at("127.0.0.1:5433"), &[], &local),
+            Err(Refusal::LocalPort)
+        );
+        assert_eq!(
+            address_rules(at("127.0.0.1:5432"), &local, &local),
+            Err(Refusal::Blocked)
+        );
+        let everything = rules(&[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "fc00::/7",
+        ]);
+        assert_eq!(
+            address_rules(at("[fd00:ec2::254]:80"), &[], &everything),
+            Err(Refusal::ReservedAddress)
         );
     }
 

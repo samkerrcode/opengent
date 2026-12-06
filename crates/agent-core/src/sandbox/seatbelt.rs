@@ -223,6 +223,7 @@ fn network_canary() -> Result<(), String> {
         read_write: vec![],
         deny: vec![],
         network: Network::Proxy { port: proxy },
+        local_ports: Vec::new(),
     };
     let mut launch = Launch {
         program: "/bin/bash".into(),
@@ -364,8 +365,17 @@ impl Profile {
             &above,
         );
         if let Network::Proxy { port } = policy.network {
-            // A number: nothing a policy holds is ever parsed as SBPL.
+            // Numbers: nothing a policy holds is ever parsed as SBPL.
             p.text.push_str(&PROXY.replace("{PORT}", &port.to_string()));
+            if !policy.local_ports.is_empty() {
+                p.text
+                    .push_str("\n; Services on this computer the user allowed, by port.\n");
+                for local in &policy.local_ports {
+                    p.text.push_str(&format!(
+                        "(allow network-outbound (remote ip \"localhost:{local}\"))\n"
+                    ));
+                }
+            }
         }
         p
     }
@@ -459,6 +469,7 @@ impl Canary {
             read_write: vec![ws.clone()],
             deny: vec![data.clone()],
             network: Network::Blocked,
+            local_ports: Vec::new(),
         };
         let mut launch = Launch {
             program: "/bin/sh".into(),
@@ -585,6 +596,7 @@ mod tests {
             read_write: vec![paths[0].clone(), paths[2].clone()],
             deny: vec![paths[3].clone()],
             network: Network::Blocked,
+            local_ports: Vec::new(),
         };
         let profile = Profile::build(&policy);
         assert!(!profile.text.contains("/base"), "{}", profile.text);
@@ -650,6 +662,7 @@ mod tests {
             read_write: vec![],
             deny: vec![],
             network: Network::Blocked,
+            local_ports: Vec::new(),
         };
         let profile = Profile::build(&empty);
         assert_eq!(profile.text, BASE);
@@ -676,6 +689,7 @@ mod tests {
             read_write: vec![],
             deny: vec![],
             network: Network::Unrestricted,
+            local_ports: Vec::new(),
         };
         assert!(rewrite(&mut launch, &policy).is_err());
         assert_eq!(launch.program, PathBuf::from("/bin/bash"));
@@ -980,6 +994,7 @@ mod tests {
             read_write: vec![],
             deny: vec![],
             network: Network::Proxy { port: 4567 },
+            local_ports: Vec::new(),
         };
         let proxied = Profile::build(&policy);
         assert!(
@@ -996,6 +1011,19 @@ mod tests {
             proxied.text
         );
         assert!(proxied.text.contains("com.apple.trustd.agent"));
+        policy.local_ports = vec![5432, 6379];
+        let local = Profile::build(&policy);
+        for port in [4567, 5432, 6379] {
+            assert!(
+                local.text.contains(&format!(
+                    r#"(allow network-outbound (remote ip "localhost:{port}"))"#
+                )),
+                "{}",
+                local.text
+            );
+        }
+        assert_eq!(local.text.matches("(allow network").count(), 3);
+        // Without a proxy (network off), local ports aren't opened either.
         policy.network = Network::Blocked;
         let blocked = Profile::build(&policy);
         assert!(!blocked.text.contains("network-outbound") && !blocked.text.contains("trustd"));
@@ -1061,6 +1089,20 @@ mod tests {
             // No DNS either: names reach the proxy, not a resolver.
             let (exit, _) = h.run_with("exec 3<>/dev/tcp/example.com/80", &policy).await;
             assert_ne!(exit, Exit::Code(0));
+            // A local port the user allowed is reached directly (as a database client
+            // would); the others stay closed.
+            let mut local = policy.clone();
+            local.local_ports = vec![echo];
+            let (exit, out) = h
+                .run_with(
+                    &format!("exec 3<>/dev/tcp/127.0.0.1/{echo} && echo OPEN"),
+                    &local,
+                )
+                .await;
+            assert_eq!(exit, Exit::Code(0), "{out}");
+            assert!(out.contains("OPEN"), "{out}");
+            h.denied_with(&format!("exec 3<>/dev/tcp/127.0.0.1/{http}"), &local)
+                .await;
             let report = proxy.stop().await;
             let refused: Vec<String> = report.refused.iter().map(|(t, _)| t.to_string()).collect();
             assert_eq!(refused, ["denied.test:80", "denied.test:443"]);

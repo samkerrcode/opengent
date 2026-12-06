@@ -648,7 +648,7 @@ everything" and allow only:
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
-| Network | Only through the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no direct internet, no DNS. With network access *Off*, nothing: no local servers (`localhost` included) either |
+| Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included), no devices on your network, no DNS. With network access *Off*, nothing |
 | Other | No clipboard, no typing or clicking into other windows |
 
 Everything else is refused with *Access is denied* (or the program's own words for it, such
@@ -663,8 +663,9 @@ Before the first command, the app checks once that Windows has the BaseContainer
 test command in it, which must be able to write its own folder and must be refused reading
 the folder beside it. If that fails — on Windows 10 and Windows 11 before 24H2, for example
 — *Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in
-above. It also checks that a sandboxed command can reach a proxy on this computer and
-can't reach the internet directly; if not, commands get no network. Each command is checked again before it starts: Windows can also run sandboxed
+above. It also checks that a sandboxed command can reach a stand-in proxy and can reach
+neither another service on this computer nor the internet directly; if not, commands get no
+network, and the reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while
 they run, and the app never allows that — such a command is refused, not run another way.
 The SDK's telemetry is turned off for every command.
@@ -750,13 +751,46 @@ How to write an entry:
 |---|---|
 | `example.com` | That host only |
 | `*.example.com` | Every subdomain of `example.com`, at any depth — not `example.com` itself (add both for both) |
-| `example.com:8443` | That port; without one, a rule allows ports 80 and 443 |
-| `203.0.113.7` | A public IP address |
+| `example.com:8443` | Only the ports listed; without any, an entry allows 80 and 443 (HTTP and HTTPS). Lists and ranges work: `db.example.com:5432,5433`, `example.com:8000-8100` |
+| `203.0.113.7` | An IP address, public or on your network (`192.168.1.20`) |
+| `192.168.1.0/24` | Addresses in a range on a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fd00::/8`, …) |
+| `localhost:5432` | A service on this computer, on the ports listed (required; at most 64 per entry). `127.0.0.1:5432` and `[::1]:5432` mean the same |
+
+In *Blocked domains*, an entry without ports blocks every port, and addresses and ranges
+work too.
+
+Ports and services on this computer are under **Advanced**, collapsed below the lists in
+Settings and in the ⚒ Tools menu: type a port (`5432`, `3000-3005`) to allow a service on
+this computer. You can also type any entry with its ports in the main list.
+
+**Databases and other non-web programs.** Database clients (`psql`, `mysql`,
+`redis-cli`), `ssh` and most drivers connect directly and ignore the proxy. Neither sandbox
+can let a direct connection through to a chosen remote host, and commands can't look up
+names themselves, so these programs can't reach other computers, even with ports on an
+entry. Ports on other hosts work for programs that use the proxy, such as `curl` and HTTP
+clients. A **service on this computer** is different: each `localhost` port you allow is
+opened in the sandbox itself, so any program can connect to it. To reach a remote database,
+run a tunnel or proxy to it on this computer and allow its local port. For example,
+`ssh -L 5432:db.internal:5432 you@bastion`, or a cloud provider's database proxy, plus
+`localhost:5432`.
 
 A pasted URL is reduced to its domain (`https://Example.com/docs` becomes `example.com`).
-`localhost`, private addresses, `*` alone and a wildcard over a whole top-level domain
+`localhost` without a port, other names under `.localhost`, reserved addresses (such as
+`169.254.169.254` or `0.0.0.0`), a
+range with public addresses in it, `*` alone and a wildcard over a whole top-level domain
 (`*.com`) are refused. A change applies from the next command, including one later in the
 same reply.
+
+**Servers on your network.** To reach an internal API, a NAS or a company service, allow
+its name *and* its address or range. For example, `nas.home.arpa` with `192.168.1.20`, or
+`*.corp.example` with `10.0.0.0/8`. A name alone never reaches a private address, because
+whoever controls a name's DNS chooses its addresses: a wildcard that covers a subdomain
+someone else controls (or a name a command asks you about) could otherwise be pointed at
+your router or another device on your network. A command asking for a private address no
+entry covers, or for a port on this computer no `localhost` entry lists, is refused without a
+question. An address entry opens every port of that
+address to an allowed name; the name's own entry decides the port. Ranges are per list, so
+a range in a chat's list applies only to that chat.
 
 **How it works.** Programs find the proxy through the standard variables (`HTTPS_PROXY`,
 `HTTP_PROXY`, `ALL_PROXY`, and their lowercase forms on macOS); Node's own `fetch` is told to
@@ -766,10 +800,13 @@ use them too, and on Windows so are PowerShell's `Invoke-WebRequest` and
 For each request, the proxy decides the domain before it looks up its address — a DNS
 lookup can itself carry data out. Blocked domains come first, then Settings' and the chat's
 or agent's allowed domains, then your answers in this reply. An allowed name is then
-resolved, and the proxy connects only to a public address: a name that resolves to this
-computer, your local network (`10.x`, `192.168.x`, …), a cloud provider's metadata address
-or another special-purpose range is refused even when the domain is allowed. HTTPS is
-passed through still encrypted, so the proxy sees the domain and port, never the content.
+resolved and the proxy checks each address before it connects. A public address is fine.
+A private one (`10.x`, `192.168.x`, …) needs an address entry that covers it, and this
+computer a `localhost` entry listing that port (`localhost` is never looked up). Link-local
+and cloud metadata addresses (such as `169.254.169.254`), multicast and other
+special-purpose ranges are never reached, whatever the lists say. The connection goes to
+the address that was checked. HTTPS is passed through still encrypted, so the proxy sees
+the domain and port, never the content.
 
 A command's result tells the model which domains it reached and which were refused and
 why, and the model is told up front which domains are allowed and whether you'll be asked,
@@ -785,6 +822,8 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 | Connections at once, per command | 128 |
 | Waiting for an answer | 15 minutes, then refused |
 
+- An allowed address or range on your network is open to commands on every port, for
+  every allowed name that resolves into it. Keep ranges as narrow as the servers you need.
 - An allowed domain is trusted with whatever a command sends it. `*.example.com` also
   covers subdomains you don't control on a site that hosts other people's content (such as
   `*.github.io`); prefer exact domains.
@@ -792,11 +831,12 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
   traffic, so it can't stop a server on an allowed domain from passing requests on
   elsewhere (as some content delivery networks can).
 - Only TCP through the proxy: no UDP, `ping` or direct DNS lookups.
+- A `localhost` port you allow is open to every program a command starts, without going
+  through the proxy, so the result doesn't list those connections. Whatever listens there
+  (a database with its data, a dev server) is in reach of a command, so allow only the
+  services a task needs.
 - On macOS, HTTPS certificate checks go through the system's trust services, which run
   outside the sandbox and can contact Apple to check a certificate.
-- On Windows, the sandbox can't limit a command with network access to the proxy's port:
-  such a command can also connect to services running on this computer, and possibly to
-  devices on your local network. With network *Off* it reaches neither.
 - Other programs on this computer can connect to a command's proxy while it runs; they are
   held to the same rules, and their requests can show questions in the chat.
 - Commands run [without a sandbox](#commands) don't go through the proxy: they reach the

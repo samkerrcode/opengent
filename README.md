@@ -269,9 +269,7 @@ start? Try an issue labeled
   can't attach files or change providers, connections or permissions.
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
   `run_command` has no sandbox on Windows 10 or Windows 11 before 24H2: there, commands run
-  only after you opt in, with your account's full permissions. In the Windows sandbox, a
-  command with network access can also reach services on this computer and possibly the
-  local network. In the Windows sandbox, programs installed only for you (under `AppData` or
+  only after you opt in, with your account's full permissions. In the Windows sandbox, programs installed only for you (under `AppData` or
   your home folder) can't run unless you grant their folder. Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
@@ -307,7 +305,7 @@ regularly. In short:
   sandbox: they read only system locations (not the machine's data folders among them), the
   workspace and granted folders, write only to the workspace and read-write folders, and
   reach the network only through a per-command proxy that allows only the domains you
-  allow (and only their public addresses). Where no sandbox is available (Windows 10, earlier Windows 11) they are
+  allow (servers on your own network only when you also allow their address or range). Where no sandbox is available (Windows 10, earlier Windows 11) they are
   off until you turn on *Run commands without a sandbox* and confirm in a native dialog;
   then they run with your account's privileges.
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk

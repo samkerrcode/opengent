@@ -8,6 +8,8 @@
   import { nativeStore } from "$features/native/native-store.svelte";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
   import DomainList from "$features/native/DomainList.svelte";
+  import NetworkAdvanced from "$features/native/NetworkAdvanced.svelte";
+  import { isLocalEntry } from "$features/native/native";
   import { settingsStore } from "./settings-store.svelte";
   import { isMac } from "$lib/platform";
   import SettingsGroup from "./SettingsGroup.svelte";
@@ -120,7 +122,7 @@
       <SettingRow
         label="Network"
         description={sandbox.network
-          ? `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain on a public address. With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.${isMac ? "" : " On Windows, a command with network access can also reach services on this computer, and possibly on your local network."}`
+          ? "Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain. With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it."
           : "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."}
         error={networkError}
         controlId="native-network"
@@ -140,11 +142,11 @@
       {#if sandbox.network}
         <SettingRow
           label="Allowed domains"
-          description="Every chat's and agent's commands may reach these, besides a chat's or agent's own (⚒ Tools menu → Native tools → Network). example.com is that host only; *.example.com is its subdomains. Ports 80 and 443 unless you add one (example.com:8443)."
+          description="Every chat's and agent's commands may reach these, besides a chat's or agent's own (⚒ Tools menu → Native tools → Network). example.com is that host only; *.example.com is its subdomains. A server on your home or company network also needs its address or range here (192.168.1.20, 10.0.0.0/8). Ports and services on this computer are under Advanced."
           stacked
         >
           <DomainList
-            domains={native.allowed_domains}
+            domains={native.allowed_domains.filter((d) => !isLocalEntry(d))}
             label="Allowed domains for every chat"
             empty="None: only a chat's or agent's own domains are allowed."
             onadd={addDomain("allowed_domains")}
@@ -153,7 +155,7 @@
         </SettingRow>
         <SettingRow
           label="Blocked domains"
-          description="No command may reach these, whatever any allowed list says, and you're never asked about them."
+          description="No command may reach these, on any port, whatever any allowed list says, and you're never asked about them. Addresses and ranges work too."
           stacked
         >
           <DomainList
@@ -164,6 +166,14 @@
             onremove={removeDomain("blocked_domains")}
           />
         </SettingRow>
+        <div class="advanced">
+          <NetworkAdvanced
+            domains={native.allowed_domains}
+            whose="every chat's and agent's"
+            onadd={addDomain("allowed_domains")}
+            onremove={removeDomain("allowed_domains")}
+          />
+        </div>
       {/if}
     {/if}
   </SettingsGroup>
@@ -221,6 +231,9 @@
 </SettingsGroup>
 
 <style>
+  .advanced {
+    padding: var(--space-3) var(--space-4);
+  }
   .state {
     font-size: 12px;
     color: var(--warning);

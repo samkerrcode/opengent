@@ -192,7 +192,10 @@ fn network_notes(report: &Report) -> String {
         let allowable = report.refused.iter().any(|(_, r)| {
             matches!(
                 r,
-                Refusal::NotAllowed | Refusal::NoAnswer | Refusal::TooMany
+                Refusal::NotAllowed
+                    | Refusal::NoAnswer
+                    | Refusal::TooMany
+                    | Refusal::PrivateAddress
             )
         });
         notes.push_str(&format!(

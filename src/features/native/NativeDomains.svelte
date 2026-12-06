@@ -3,7 +3,8 @@
   import type { PermissionScope } from "$lib/ipc/commands";
   import { settingsStore } from "$features/settings/settings-store.svelte";
   import DomainList from "./DomainList.svelte";
-  import { networkState } from "./native";
+  import NetworkAdvanced from "./NetworkAdvanced.svelte";
+  import { isLocalEntry, networkState } from "./native";
   import { nativeStore } from "./native-store.svelte";
 
   // The domains a chat's or agent's commands may reach, besides Settings' allowed domains.
@@ -38,9 +39,15 @@
       {/if}
     </p>
     <DomainList
-      {domains}
+      domains={domains.filter((d) => !isLocalEntry(d))}
       label="Allowed domains for {whose} commands"
       empty="None yet."
+      onadd={(d) => nativeStore.addDomain(scope, d)}
+      onremove={(d) => nativeStore.removeDomain(scope, d)}
+    />
+    <NetworkAdvanced
+      {domains}
+      {whose}
       onadd={(d) => nativeStore.addDomain(scope, d)}
       onremove={(d) => nativeStore.removeDomain(scope, d)}
     />
