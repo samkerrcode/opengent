@@ -13,7 +13,7 @@ use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
 pub use state::AppState;
-use state::OPEN_SETTINGS_EVENT;
+use state::{CANVAS_FRAMES_RESET_EVENT, OPEN_SETTINGS_EVENT};
 
 const SETTINGS_MENU_ID: &str = "settings";
 
@@ -61,6 +61,15 @@ pub fn run() {
             let isolation = isolation::Isolation::default();
             app.manage(isolation.clone());
             app.manage(canvas::CanvasTokens::new(isolation.clone()));
+            // Tell the UI to unload its running canvas. Hooks can run inside a webview
+            // callback on the main thread, so the emit is posted from another task.
+            let handle = app.handle().clone();
+            isolation.on_frames_reset(move || {
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = handle.emit(CANVAS_FRAMES_RESET_EVENT, ());
+                });
+            });
             window::create_main(app, &isolation)?;
             let state = AppState::initialize(app.handle())?;
             // Before the window is first shown, so it never paints in the wrong theme.

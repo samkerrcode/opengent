@@ -32,6 +32,10 @@ pub const ATTACHMENTS_DROPPED_EVENT: &str = "attachments-dropped";
 /// A picked or dropped PDF is being rendered (payload: `ImportProgress`), so the composer
 /// can show what it is waiting for.
 pub const ATTACHMENTS_IMPORTING_EVENT: &str = "attachments-importing";
+/// Every isolated frame is gone or must go (isolation revoked, or the app page's renderer
+/// or the WebView2 browser process ended): the UI unloads any running canvas and re-reads
+/// `get_isolation_status`. Their tokens are already revoked when this is sent.
+pub const CANVAS_FRAMES_RESET_EVENT: &str = "canvas-frames-reset";
 /// The macOS Settings… menu item (⌘,) was invoked. WKWebView never reports ⌘, as a
 /// `keydown` — AppKit claims key equivalents before the view sees them — so the shortcut
 /// has to live on the native menu. `Ctrl+,` elsewhere goes through the webview key handler.

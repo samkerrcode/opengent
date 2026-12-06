@@ -54,7 +54,7 @@ const SECTIONS: readonly SettingsSection[] = [
     id: "artifacts",
     label: "Artifacts",
     icon: "◫",
-    description: "Charts models can show in a reply, and their default permission.",
+    description: "Charts and canvases models can show in a reply, and their default permission.",
     component: ArtifactsSection,
   },
   {

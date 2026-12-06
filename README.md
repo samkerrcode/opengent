@@ -73,6 +73,10 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
 - **Charts in replies.** Models can show line, bar, area, scatter and pie charts. The app
   draws them from validated values, or straight from a CSV / JSON file in the workspace, so
   the data never has to pass through the conversation. See [charts](docs/features.md#charts).
+- **Interactive canvases.** Models can write a small interactive page, such as a calculator
+  or a simulation. It runs only when you click **Run preview**, in a sandboxed frame with no
+  network and no access to the app; **Stop** unloads it and **Source** shows the code. See
+  [canvases](docs/features.md#canvases).
 - **Real tools, real permissions.** Connect [MCP](https://modelcontextprotocol.io) servers over
   stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
   Each tool is *Allow*, *Ask*, or *Disable*. Permissions are enforced in Rust at dispatch,
@@ -229,7 +233,6 @@ numbered phases:
 |---|---|
 | **Encrypted chats** | A lock toggle in the composer prompts for a password. Every message in that chat is encrypted at rest with a strong, ideally quantum-resistant algorithm, and you have to unlock the chat again after navigating away or relaunching. |
 | **Security policies** | A policies menu with configurable data masking. Sensitive values are detected and replaced with placeholder tokens before a prompt leaves the app, the model is told to keep the tokens, and the original values are restored in the response. Each classification (phone numbers, SSN/TIN, email addresses) can be toggled separately. |
-| **Interactive HTML canvas** | Models write self-contained interactive HTML, such as calculators, simulations and small widgets. It runs in an isolated, network-blocked frame inside the chat, and only when you click **Run preview**; Stop unloads it and Source shows the code. Charts were the first artifact; the canvas is next: [#54](https://github.com/samkerrcode/opengent/issues/54), built in [#114](https://github.com/samkerrcode/opengent/issues/114)–[#117](https://github.com/samkerrcode/opengent/issues/117). |
 | **Sandboxed commands & web search** | `run_command` runs in a sandbox on macOS and on Windows 11 24H2 or later. Next comes a domain-allowlist network proxy ([#52](https://github.com/samkerrcode/opengent/issues/52)), so sandboxed commands can reach the sites you allow (package registries, for example). After that: web search over free, configurable sources and APIs. |
 | **Image generation** | Text-to-image, with automatic detection of provider models that support it. |
 
@@ -379,7 +382,7 @@ Svelte UI  ──typed commands / ordered Channel──▶  Tauri host (src-taur
                                              ├── mcp         rmcp client (stdio, Streamable HTTP)
                                              ├── native      built-in file tools, per-chat workspace
                                              ├── sandbox     run_command launch path, sandbox abstraction
-                                             └── artifacts   show_chart: chart specs, snapshots
+                                             └── artifacts   show_chart, show_canvas: specs, snapshots
 ```
 
 Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):

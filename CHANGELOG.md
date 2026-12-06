@@ -29,9 +29,13 @@ under *Unreleased*.
   still there after a reload.
 - **Tools**: Models can make canvases, interactive pages such as calculators and
   simulations, with the built-in `show_canvas` tool (*Show canvas*). A canvas is saved with
-  the chat and turned on and off with charts in *Settings → Artifacts*; the chat shows its
-  title, and running it there comes in a later version. `opengent run` reports one as a
-  `[canvas]` line.
+  the chat and turned on and off with charts in *Settings → Artifacts*. `opengent run`
+  reports one as a `[canvas]` line.
+- **Chat**: Canvases run in the chat. The canvas card's **Run preview** starts the page in a
+  sandboxed frame, **Stop** unloads it, and **Source** shows its code as highlighted text.
+  Nothing runs until you click, and only one canvas runs at a time. Where the app can't
+  confirm its window is locked down, a canvas shows only its source, with the reason;
+  *Settings → General → About* shows this as **Canvas isolation**.
 - **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
   commands read only system locations (not the machine's data among them, such as
   `/Library/Preferences` or Homebrew's `var` and `etc`), the workspace and granted folders,

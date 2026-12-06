@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { describeError, type AppInfo } from "$lib/ipc/commands";
   import { loadAppInfo } from "$lib/app-info";
+  import { isolationStore } from "$features/artifacts/canvas/isolation.svelte";
   import { copyText } from "$lib/clipboard";
   import Switch from "$lib/components/Switch.svelte";
   import { settingsStore } from "./settings-store.svelte";
@@ -43,7 +44,10 @@
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const isolation = $derived(isolationStore.status);
+
   onMount(() => {
+    void isolationStore.load();
     loadAppInfo().then(
       (i) => (info = i),
       (e) => (error = describeError(e)),
@@ -117,6 +121,18 @@
   {:else if error}
     <SettingRow label="Unavailable" {error}><span></span></SettingRow>
   {/if}
+  <SettingRow
+    label="Canvas isolation"
+    description={isolation.kind === "unavailable"
+      ? `Canvases show only their source on this computer: ${isolation.reason}.`
+      : isolation.kind === "checking"
+        ? "Checking that the app's window is locked down for canvases…"
+        : "The app's window is locked down, so canvases can run in their sandbox."}
+  >
+    <span class="value" class:warn={isolation.kind === "unavailable"} role="status">
+      {isolation.kind === "enforced" ? "enforced" : isolation.kind === "checking" ? "checking…" : "unavailable"}
+    </span>
+  </SettingRow>
 </SettingsGroup>
 
 <style>

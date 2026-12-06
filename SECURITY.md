@@ -201,6 +201,15 @@ In every case:
   chat's canvas, lives in memory only, and is revoked when the frame stops or unmounts,
   when the chat is deleted, after a few hours at most, and whenever isolation is revoked.
   Tokens are never logged.
+- A canvas runs only when the user clicks **Run preview**, never on arrival, reopen or
+  scroll, and one at a time. Its frame is exactly `sandbox="allow-scripts"` (an opaque
+  origin: no same-origin access, popups, top navigation or forms). Stop, leaving the chat,
+  or starting another canvas removes the frame and revokes its token; when the host revokes
+  every grant (isolation revoked, or a WebView2 process ended), the app also unloads the
+  running frame. The Source view never hands the page to an HTML parser: the highlighter's
+  escaped output is tokenized strictly and rebuilt from text nodes and spans. While the
+  startup check is unconfirmed or failed, Run preview is unavailable and only Source is
+  offered; the status and reason are shown in *Settings → General → About*.
 - Provider traffic originates in Rust, never the webview. API keys live in the OS keychain.
   HTTPS is required for non-loopback endpoints unless the user explicitly opts out, and
   redirects are never followed.
