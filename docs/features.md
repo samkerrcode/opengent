@@ -785,8 +785,9 @@ when you start it. For a picture of data the model uses a [chart](#charts) inste
    a gravity slider"). The model then says what the canvas does and how to use it.
 3. On the canvas card, click **Run preview** to start it. Nothing runs on its own: not when
    the reply arrives, nor when you reopen the chat or scroll to the card. Drag the frame's
-   bottom edge to make it taller, or click the maximize button (top right of the card) to
-   spread the card over the whole chat area; a running canvas carries on where it was.
+   bottom edge to make it taller. While it runs (or under **Source**), the maximize button
+   at the top right of the card spreads the card over the whole chat area; a running
+   canvas carries on where it was.
    Click it again, press **Esc** or **Stop** to put the card back.
 4. **Stop** unloads it; **Run preview** starts it again from the beginning. Starting a
    canvas stops any other one that is running, and leaving the chat stops it too.

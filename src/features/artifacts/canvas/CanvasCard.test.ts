@@ -179,8 +179,28 @@ describe("CanvasCard", () => {
     unmount(view);
   });
 
+  it("offers maximize only while running or on Source, and restores when the canvas unloads", async () => {
+    const { target, view } = card();
+    await settle();
+    expect(button(target, "Maximize canvas")).toBeUndefined();
+    button(target, "Source")!.click();
+    await settle();
+    expect(button(target, "Maximize canvas")).toBeDefined();
+    button(target, "Run preview")!.click();
+    await settle();
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    canvasRunner.reset();
+    await settle();
+    expect(target.querySelector("section")!.classList.contains("maximized")).toBe(false);
+    expect(button(target, "Maximize canvas")).toBeUndefined();
+    unmount(view);
+  });
+
   it("keeps the view maximized when switching to Source", async () => {
     const { target, view } = card();
+    button(target, "Run preview")!.click();
+    await settle();
     button(target, "Maximize canvas")!.click();
     await settle();
     button(target, "Source")!.click();

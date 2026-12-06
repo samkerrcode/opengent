@@ -32,6 +32,8 @@
   const running = $derived(canvasRunner.running?.key === key ? canvasRunner.running : null);
   const starting = $derived(canvasRunner.starting === key);
   const entry = $derived(tab === "source" ? artifactStore.get(chatId, ref.id) : undefined);
+  // Only something to look at is worth maximizing: a running (or starting) canvas, or Source.
+  const canMaximize = $derived(tab === "source" || running !== null || starting);
   const html = $derived(entry?.artifact?.payload.kind === "canvas" ? entry.artifact.payload.spec.html : null);
 
   $effect(() => {
@@ -42,6 +44,11 @@
   $effect(() => {
     const k = key;
     return () => canvasRunner.stop(k);
+  });
+
+  // Nothing left to show (the canvas was unloaded while its preview was maximized): restore.
+  $effect(() => {
+    if (maximized && !canMaximize) void setMaximized(false);
   });
 
   $effect(() => {
@@ -100,6 +107,7 @@
         {starting ? "Starting…" : "Run preview"}
       </button>
     {/if}
+    {#if canMaximize || maximized}
     <button
       type="button"
       class="icon"
@@ -109,11 +117,12 @@
       onclick={() => setMaximized(!maximized)}
     >
       {#if maximized}
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 2.5v4h-4M9.5 13.5v-4h4M6.5 6.5 2 2M9.5 9.5 14 14"/></svg>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M10 2.5V6h3.5M13.5 10H10v3.5M2.5 10H6v3.5"/></svg>
       {:else}
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/></svg>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
       {/if}
     </button>
+    {/if}
   </div>
 
   {#if error}
@@ -199,14 +208,20 @@
     flex: 1;
     max-height: none;
   }
+  /* As tall as the toolbar's buttons (the head's row), and square. */
   .icon {
     flex: none;
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
+    align-self: stretch;
+    width: 28px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     border-radius: var(--radius-sm);
     color: var(--fg-muted);
+  }
+  .icon svg {
+    display: block;
   }
   .icon:hover {
     background: var(--bg-hover);
