@@ -145,7 +145,10 @@
     if (menuEl && !menuEl.contains(e.target as Node)) onclose();
   }
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") onclose();
+    if (e.key !== "Escape") return;
+    // Claimed, in the capture phase, so window-level Escape handlers (a maximized canvas) don't also act.
+    e.preventDefault();
+    onclose();
   }
   function openConnections() {
     onclose();
@@ -153,7 +156,7 @@
   }
 </script>
 
-<svelte:window onmousedown={onDown} onkeydown={onKey} onresize={fit} />
+<svelte:window onmousedown={onDown} onkeydowncapture={onKey} onresize={fit} />
 
 <div class="menu" bind:this={menuEl} style:transform="translateX({shiftX}px)" style:max-height="{maxH}px" role="menu" aria-label="Tools and connections">
   <header class="head">

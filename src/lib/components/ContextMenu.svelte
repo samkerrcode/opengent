@@ -27,14 +27,17 @@
   const flipY = $derived(y > window.innerHeight / 2);
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") onclose();
+    if (e.key !== "Escape") return;
+    // Claimed, in the capture phase, so window-level Escape handlers (a maximized canvas) don't also act.
+    e.preventDefault();
+    onclose();
   }
   function onDown(e: MouseEvent) {
     if (menuEl && !menuEl.contains(e.target as Node)) onclose();
   }
 </script>
 
-<svelte:window onkeydown={onKey} onmousedown={onDown} onblur={onclose} onresize={onclose} />
+<svelte:window onkeydowncapture={onKey} onmousedown={onDown} onblur={onclose} onresize={onclose} />
 
 <div
   class="ctx-menu"

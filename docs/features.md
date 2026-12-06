@@ -30,7 +30,7 @@ Each feature is described the same way:
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
 | | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
-| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations, saved with the chat |
+| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
@@ -771,9 +771,9 @@ it then applies to `show_chart`.
 ### Canvases
 
 **What.** A model can make something for you to operate rather than read, such as a
-calculator, a simulation or a small game, as one self-contained HTML page. The canvas is
-saved with the chat, below the tool call that made it. For a picture of data the model uses
-a [chart](#charts) instead.
+calculator, a simulation or a small game, as one self-contained HTML page. It appears on a
+card below the tool call that made it, is saved with the chat, and runs in the chat only
+when you start it. For a picture of data the model uses a [chart](#charts) instead.
 
 **How to use.**
 
@@ -783,16 +783,35 @@ a [chart](#charts) instead.
    you tick **Artifacts** in the agent editor's *Tools* card.
 2. Ask for something interactive ("make a tip calculator", "simulate a bouncing ball with
    a gravity slider"). The model then says what the canvas does and how to use it.
-3. This version shows the canvas's title in the chat but can't run it yet.
+3. On the canvas card, click **Run preview** to start it. Nothing runs on its own: not when
+   the reply arrives, nor when you reopen the chat or scroll to the card. Drag the frame's
+   bottom edge to make it taller. While it runs (or under **Source**), the maximize button
+   at the top right of the card spreads the card over the whole chat area; a running
+   canvas carries on where it was.
+   Click it again, press **Esc** or **Stop** to put the card back. While it is spread out,
+   Tab moves only between the card's controls and the page in it; the sidebar stays usable.
+4. **Stop** unloads it; **Run preview** starts it again from the beginning. Starting a
+   canvas stops any other one that is running, and leaving the chat stops it too.
+5. **Source** shows the page's code, highlighted and selectable. It is shown as text and
+   never run. A running canvas keeps running while you read its source.
 
 **How it works.** The model calls the built-in `show_canvas` tool with a title and the
 page. The app checks the size and stores the page with the chat; it is deleted with the
 chat, or with the reply that made it when you retry or edit an earlier message. The model
 is told what works in a canvas, gets back only a short confirmation, and never sees it run.
-The page is never shown as part of the app: it is served only to an isolated frame, at a
-link that opens just that chat's canvas and stops working when the frame is stopped, closed
-or its chat deleted, and with a policy that blocks every network request. Nothing is served
-on a computer where the app couldn't confirm at startup that its webview is locked down. In
+The page is never shown as part of the app: it runs in a sandboxed frame that can run
+scripts but can't reach the app, its storage or other windows, submit forms or open
+popups. Each start asks the app for a new link that opens just that chat's canvas and
+stops working when you stop it, leave the chat, or delete the chat; every request goes
+through a policy that blocks network access.
+
+The app checks at startup that its window is locked down for canvases (navigation limited
+to the app, WebRTC off, the engine's own connections blocked). Until the check finishes,
+**Run preview** is disabled and the card says *Checking…*. If it can't be confirmed, the
+card shows only **Source**, with the reason, and *Settings → General → About* shows
+**Canvas isolation** as *unavailable* with the same reason; include it in bug reports. If
+the lockdown fails later while the app runs (Windows), the running canvas is unloaded and
+canvases switch to source only until the app restarts. In
 the [command line](#command-line-opengent) a canvas is reported as a `[canvas]` line with
 its title; the page itself is never printed.
 
@@ -808,7 +827,10 @@ images from the web (so no CDN libraries); images and fonts work only embedded a
 URIs. It has no network and no storage, so its state is lost when it stops or the chat is
 reopened, and it can't read workspace files: any data it needs is written into the page.
 Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't work, and
-the clipboard may not. Models that don't support tool calls can't make canvases.
+the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters, or
+so dense with tags that highlighting would hold up the app, are shown in Source without
+highlighting. Models that don't support tool calls can't make
+canvases.
 
 ### Connections
 
@@ -1179,7 +1201,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 
 | Section | What's there |
 |---|---|
-| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
+| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
 | **Artifacts** | **Let models show charts and canvases**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |

@@ -9,7 +9,7 @@ export const ARTIFACTS_SERVER_ID = "builtin:artifacts";
 /** Chart spec versions this build can draw. */
 export const CHART_VERSIONS = [1];
 
-/** Canvas versions this build stores. Running one in the chat comes with the canvas card. */
+/** Canvas versions this build can run (and show the source of). */
 export const CANVAS_VERSIONS = [1];
 
 export type ArtifactRef = { id: string; kind: string; version: number; title: string };
@@ -32,12 +32,12 @@ export function artifactRefs(content: unknown): ArtifactRef[] {
   return refs;
 }
 
-/** Whether this build can draw a reference (an older build reading newer history can't). */
+/** Whether this build can draw a chart reference (an older build reading newer history can't). */
 export function canRender(ref: Pick<ArtifactRef, "kind" | "version">): boolean {
   return ref.kind === "chart" && CHART_VERSIONS.includes(ref.version);
 }
 
-/** A canvas this build knows but has no card to run yet. */
+/** A canvas this build can show on a canvas card. */
 export function isKnownCanvas(ref: Pick<ArtifactRef, "kind" | "version">): boolean {
   return ref.kind === "canvas" && CANVAS_VERSIONS.includes(ref.version);
 }

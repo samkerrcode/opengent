@@ -55,6 +55,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`). `show_canvas` (same group) stores
   `CanvasSpec` (`canvas.v1`: title + one HTML document ≤ 512 KB, checked for size only); its result never repeats
   the HTML, and the app never renders it as markup — only `src-tauri/src/canvas` serves it, to a sandboxed frame.
+  The card (`src/features/artifacts/canvas/`): `canvasRunner` keeps one canvas running (mint on Run preview, revoke
+  on Stop/unmount), the frame is exactly `sandbox="allow-scripts"`, Source is built from text nodes and spans
+  (`source.ts`, never `innerHTML`), and `isolationStore` loads `get_isolation_status` in the background (it can
+  wait 10 s; never await it in a render). The host emits `canvas-frames-reset` from `on_frames_reset`.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.

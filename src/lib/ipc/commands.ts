@@ -60,6 +60,7 @@ import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
 import type { CanvasFrame } from "$lib/generated/bindings/CanvasFrame";
+import type { IsolationStatus } from "$lib/generated/bindings/IsolationStatus";
 import type { CanvasSpec } from "$lib/generated/bindings/CanvasSpec";
 import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
 import type { ChartSeries } from "$lib/generated/bindings/ChartSeries";
@@ -76,6 +77,7 @@ export type {
   Artifact,
   ArtifactToolsStatus,
   CanvasFrame,
+  IsolationStatus,
   CanvasSpec,
   ChartSpec,
   ChartSeries,
@@ -257,6 +259,9 @@ export const commands = {
   // Artifacts (charts, canvases) created by built-in tools, rendered from storage.
   getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),
   getArtifact: (chatId: ChatId, id: string) => invoke<Artifact>("get_artifact", { chatId, id }),
+  /** Whether canvases can run here. Waits (up to 10 s) for the startup check, so callers
+   *  load it in the background and show a pending state meanwhile. */
+  getIsolationStatus: () => invoke<IsolationStatus>("get_isolation_status"),
   /** Starts a canvas: a sandboxed frame URL whose token loads only this chat's canvas.
    *  Refused unless webview isolation is enforced on this computer. */
   mintCanvasToken: (chatId: ChatId, artifactId: string) =>
