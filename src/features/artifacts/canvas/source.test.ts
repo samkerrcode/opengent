@@ -48,6 +48,20 @@ describe("canvas source", () => {
     expect(parse("x</span>")).toBeNull();
   });
 
+  it("gives up past the span limit", () => {
+    const two = '<span class="a">x</span><span class="b">y</span>';
+    expect(parse(two, 2)).toEqual([
+      { cls: "a", children: ["x"] },
+      { cls: "b", children: ["y"] },
+    ]);
+    expect(parse(two, 1)).toBeNull();
+  });
+
+  it("shows a tag-dense page under the size limit plain", () => {
+    const dense = "<p>x</p>".repeat(HIGHLIGHT_LIMIT / 8 - 1);
+    expect(highlightSource(dense)).toEqual([dense]);
+  });
+
   it("shows a very large page plain", () => {
     const big = "<p>x</p>".repeat(HIGHLIGHT_LIMIT / 8 + 1);
     expect(highlightSource(big)).toEqual([big]);

@@ -10,6 +10,10 @@ export type SourceNode = string | { cls: string; children: SourceNode[] };
 /** Past this many characters the source is shown plain: highlighting would stall the view. */
 export const HIGHLIGHT_LIMIT = 200_000;
 
+/** Past this many highlighted runs the source is shown plain: each is a DOM node built at once.
+ *  A typical page makes about one per five characters; tag-dense ones, up to one per two. */
+export const SPAN_LIMIT = 50_000;
+
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#x27": "'" };
 const TOKEN = /<span class="([a-z0-9_\- ]+)">|<\/span>|&(amp|lt|gt|quot|#x27);|[^<&]+/y;
 
@@ -26,9 +30,11 @@ export function highlightSource(source: string): SourceNode[] {
   return nodes && textOf(nodes) === source ? nodes : [source];
 }
 
-/** highlight.js output → nodes, or null if it holds anything but spans and the five escapes. */
-export function parse(markup: string): SourceNode[] | null {
+/** highlight.js output → nodes, or null if it holds anything but spans and the five escapes,
+ *  or more than `spanLimit` spans. */
+export function parse(markup: string, spanLimit = SPAN_LIMIT): SourceNode[] | null {
   const root: SourceNode[] = [];
+  let spans = 0;
   const open: SourceNode[][] = [];
   let top = root;
   TOKEN.lastIndex = 0;
@@ -36,6 +42,7 @@ export function parse(markup: string): SourceNode[] | null {
     const m = TOKEN.exec(markup);
     if (!m) return null;
     if (m[1] !== undefined) {
+      if (++spans > spanLimit) return null;
       const children: SourceNode[] = [];
       top.push({ cls: m[1], children });
       open.push(top);

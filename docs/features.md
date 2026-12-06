@@ -788,7 +788,8 @@ when you start it. For a picture of data the model uses a [chart](#charts) inste
    bottom edge to make it taller. While it runs (or under **Source**), the maximize button
    at the top right of the card spreads the card over the whole chat area; a running
    canvas carries on where it was.
-   Click it again, press **Esc** or **Stop** to put the card back.
+   Click it again, press **Esc** or **Stop** to put the card back. While it is spread out,
+   Tab moves only between the card's controls and the page in it; the sidebar stays usable.
 4. **Stop** unloads it; **Run preview** starts it again from the beginning. Starting a
    canvas stops any other one that is running, and leaving the chat stops it too.
 5. **Source** shows the page's code, highlighted and selectable. It is shown as text and
@@ -826,8 +827,9 @@ images from the web (so no CDN libraries); images and fonts work only embedded a
 URIs. It has no network and no storage, so its state is lost when it stops or the chat is
 reopened, and it can't read workspace files: any data it needs is written into the page.
 Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't work, and
-the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters are
-shown in Source without highlighting. Models that don't support tool calls can't make
+the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters, or
+so dense with tags that highlighting would hold up the app, are shown in Source without
+highlighting. Models that don't support tool calls can't make
 canvases.
 
 ### Connections

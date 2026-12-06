@@ -7,8 +7,10 @@
   // Maximize lays the same card over the chat pane (sidebar still visible) with CSS alone:
   // the frame is never moved or re-created, so a running canvas keeps its state. A
   // placeholder holds the card's height in the transcript meanwhile, so nothing below jumps.
-  // Restore, Escape or Stop puts it back.
+  // Restore, Escape or Stop puts it back. While maximized, keyboard focus is kept out of the
+  // chat pane it covers (Safari 15.6 has no `inert`).
   import { tick } from "svelte";
+  import { containFocus } from "$lib/focus-trap";
   import { nav } from "$lib/state/nav.svelte";
   import type { ArtifactRef } from "../artifacts";
   import { artifactStore } from "../artifact-store.svelte";
@@ -25,6 +27,11 @@
   let slotHeight = $state<number | null>(null);
   let card = $state<HTMLElement | null>(null);
   let sizeButton = $state<HTMLButtonElement | null>(null);
+  // The chat pane the maximized card covers: its containing block.
+  const contain = containFocus(
+    () => card?.closest("main") ?? null,
+    () => nav.modal !== null,
+  );
 
   const key = $derived(canvasKey(chatId, ref.id));
   const title = $derived(ref.title || "Canvas");
@@ -55,38 +62,47 @@
     if (tab === "source") void artifactStore.fetch(chatId, ref.id);
   });
 
-  async function run() {
+  // One button that turns between Run preview and Stop, so the focused control is never
+  // removed from under the keyboard.
+  async function runOrStop() {
+    if (running) {
+      canvasRunner.stop(key);
+      // Focus stays on this button (now Run preview), not the size button.
+      void setMaximized(false, false);
+      return;
+    }
+    if (starting) return;
     error = null;
     tab = "preview";
     error = await canvasRunner.start(chatId, ref.id);
   }
 
-  function stop() {
-    canvasRunner.stop(key);
-    void setMaximized(false);
-  }
-
-  async function setMaximized(on: boolean) {
+  async function setMaximized(on: boolean, refocus = true) {
     if (on === maximized) return;
     slotHeight = on ? (card?.offsetHeight ?? null) : null;
     maximized = on;
+    if (!refocus) return;
     // The button moves with the card; keep focus on it so the keyboard follows.
     await tick();
     sizeButton?.focus();
   }
 
+  // Escape restores only when nothing else claimed it (menus, the composer's stop) and the key
+  // came from the card or from nowhere in particular, not from a control in another part of the app.
   function onkeydown(e: KeyboardEvent) {
-    if (maximized && e.key === "Escape" && !nav.modal && !e.defaultPrevented) {
-      e.preventDefault();
-      void setMaximized(false);
-    }
+    if (!maximized || e.key !== "Escape" || nav.modal || e.defaultPrevented) return;
+    const target = e.target as Node | null;
+    const fromCard = target === document.body || target === document.documentElement || !!card?.contains(target);
+    if (!fromCard) return;
+    e.preventDefault();
+    void setMaximized(false);
   }
 </script>
 
 <svelte:window {onkeydown} />
 
 <div class="slot" style:height={slotHeight === null ? undefined : `${slotHeight}px`}>
-<section class="canvas-card" class:maximized aria-label="Canvas: {title}" bind:this={card}>
+<section class="canvas-card" class:maximized aria-label="Canvas: {title}" bind:this={card} {@attach maximized ? contain : null}>
   <div class="head">
     <span class="kind">Canvas</span>
     <span class="title" {title}>{title}</span>
@@ -94,17 +110,17 @@
       <button type="button" role="tab" aria-selected={tab === "preview"} onclick={() => (tab = "preview")}>Preview</button>
       <button type="button" role="tab" aria-selected={tab === "source"} onclick={() => (tab = "source")}>Source</button>
     </div>
-    {#if running}
-      <button type="button" class="btn-outline btn-sm" onclick={stop}>Stop</button>
-    {:else if isolation.kind !== "unavailable"}
+    {#if running || isolation.kind !== "unavailable"}
+      <!-- While starting it stays enabled (aria-disabled, the click is ignored) to keep focus. -->
       <button
         type="button"
-        class="btn-primary btn-sm"
-        disabled={isolation.kind === "checking" || starting}
-        title={isolation.kind === "checking" ? "Checking whether canvases can run on this computer…" : undefined}
-        onclick={run}
+        class="btn-sm {running ? 'btn-outline' : 'btn-primary'}"
+        disabled={!running && isolation.kind === "checking"}
+        aria-disabled={!running && starting ? "true" : undefined}
+        title={!running && isolation.kind === "checking" ? "Checking whether canvases can run on this computer…" : undefined}
+        onclick={runOrStop}
       >
-        {starting ? "Starting…" : "Run preview"}
+        {running ? "Stop" : starting ? "Starting…" : "Run preview"}
       </button>
     {/if}
     {#if canMaximize || maximized}
@@ -207,6 +223,10 @@
   .maximized .source {
     flex: 1;
     max-height: none;
+  }
+  .head button[aria-disabled="true"] {
+    opacity: 0.45;
+    pointer-events: none;
   }
   /* As tall as the toolbar's buttons (the head's row), and square. */
   .icon {

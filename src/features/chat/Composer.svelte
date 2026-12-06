@@ -78,7 +78,11 @@
       e.preventDefault();
       submit();
     }
-    if (e.key === "Escape" && busy) onstop();
+    if (e.key === "Escape" && busy) {
+      // Claimed, so a maximized canvas doesn't also restore on the same key.
+      e.preventDefault();
+      onstop();
+    }
   }
 
   function fmtChars(n: number) {

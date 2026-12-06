@@ -67,7 +67,9 @@ pub fn run() {
             isolation.on_frames_reset(move || {
                 let handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = handle.emit(CANVAS_FRAMES_RESET_EVENT, ());
+                    if let Err(e) = handle.emit(CANVAS_FRAMES_RESET_EVENT, ()) {
+                        tracing::warn!("couldn't tell the UI its canvas frames were reset: {e}");
+                    }
                 });
             });
             window::create_main(app, &isolation)?;

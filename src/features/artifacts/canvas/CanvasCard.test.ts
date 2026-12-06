@@ -31,9 +31,9 @@ async function settle() {
   flushSync();
 }
 
-function card(id = "a", chatId = "c1") {
+function card(id = "a", chatId = "c1", parent: HTMLElement = document.body) {
   const target = document.createElement("div");
-  document.body.appendChild(target);
+  parent.appendChild(target);
   const view = mount(CanvasCard, { target, props: { chatId, ref: ref(id) } });
   flushSync();
   return { target, view };
@@ -166,7 +166,7 @@ describe("CanvasCard", () => {
 
     button(target, "Maximize canvas")!.click();
     await settle();
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
     expect(section.classList.contains("maximized")).toBe(false);
 
@@ -207,6 +207,112 @@ describe("CanvasCard", () => {
     await settle();
     expect(target.querySelector("section")!.classList.contains("maximized")).toBe(true);
     expect(target.querySelector("pre code")?.textContent).toBe(HTML);
+    unmount(view);
+  });
+
+  it("turns one button between Run preview and Stop, so focus stays on it", async () => {
+    const { target, view } = card();
+    await settle();
+    const toggle = button(target, "Run preview")!;
+    toggle.focus();
+    toggle.click();
+    await settle();
+    expect(button(target, "Stop")).toBe(toggle);
+    expect(document.activeElement).toBe(toggle);
+
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    toggle.focus();
+    toggle.click();
+    await settle();
+    expect(target.querySelector("section")!.classList.contains("maximized")).toBe(false);
+    expect(button(target, "Run preview")).toBe(toggle);
+    expect(document.activeElement).toBe(toggle);
+    unmount(view);
+  });
+
+  it("ignores clicks while starting", async () => {
+    let finish: (v: unknown) => void = () => {};
+    mintCanvasToken.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    const { target, view } = card();
+    await settle();
+    const toggle = button(target, "Run preview")!;
+    toggle.click();
+    await settle();
+    expect(toggle.textContent?.trim()).toBe("Starting…");
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    toggle.click();
+    await settle();
+    expect(mintCanvasToken).toHaveBeenCalledTimes(1);
+    finish({ url: "artifact://localhost/c1/a/t9", token: "t9" });
+    await settle();
+    expect(button(target, "Stop")).toBe(toggle);
+    unmount(view);
+  });
+
+  it("restores on Escape only when the key is unclaimed and comes from the card or the page", async () => {
+    const { target, view } = card();
+    const outside = document.createElement("textarea");
+    document.body.appendChild(outside);
+    button(target, "Run preview")!.click();
+    await settle();
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    const section = target.querySelector("section")!;
+    const esc = () => new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+
+    outside.dispatchEvent(esc());
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(true);
+
+    const claimed = (e: Event) => e.preventDefault();
+    document.body.addEventListener("keydown", claimed);
+    document.body.dispatchEvent(esc());
+    document.body.removeEventListener("keydown", claimed);
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(true);
+
+    button(target, "Source")!.dispatchEvent(esc());
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(false);
+    unmount(view);
+  });
+
+  it("keeps focus out of the chat pane while maximized", async () => {
+    const main = document.createElement("main");
+    const composer = document.createElement("textarea");
+    const sidebar = document.createElement("button");
+    document.body.append(sidebar, main);
+    const { target, view } = card("a", "c1", main);
+    main.appendChild(composer);
+    button(target, "Run preview")!.click();
+    await settle();
+    button(target, "Maximize canvas")!.click();
+    await settle();
+
+    // Focus landing in the covered pane (e.g. Tab out of the frame's end) comes back.
+    composer.focus();
+    expect(document.activeElement).toBe(button(target, "Preview"));
+    // The sidebar isn't covered.
+    sidebar.focus();
+    expect(document.activeElement).toBe(sidebar);
+
+    // Tab wraps from the last control (the frame) to the first; Shift+Tab the other way.
+    const frame = target.querySelector("iframe")!;
+    frame.focus();
+    const tab = (shiftKey = false) => {
+      const e = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+      document.activeElement!.dispatchEvent(e);
+    };
+    tab();
+    expect(document.activeElement).toBe(button(target, "Preview"));
+    tab(true);
+    expect(document.activeElement).toBe(frame);
+
+    button(target, "Restore canvas size")!.click();
+    await settle();
+    composer.focus();
+    expect(document.activeElement).toBe(composer);
     unmount(view);
   });
 });
