@@ -200,6 +200,16 @@ impl NativeTools {
         &self.sandbox
     }
 
+    /// Runs the sandbox probe now, on its own thread. It starts test processes and waits
+    /// for them, so it shouldn't first run inside a synchronous request or on an async
+    /// worker; whoever needs it before it finishes waits for the same result.
+    pub fn warm_sandbox(self: &Arc<Self>) {
+        let native = self.clone();
+        std::thread::spawn(move || {
+            native.sandbox.probe();
+        });
+    }
+
     /// `run_command` may be offered (when native tools are on): a sandbox enforces it on
     /// this host, or the user opted in to running commands without one.
     pub fn commands_allowed(&self, settings: &NativeToolsSettings) -> bool {

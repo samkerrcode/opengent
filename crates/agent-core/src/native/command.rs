@@ -16,6 +16,26 @@ use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, She
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// How a sandbox refusal reads in a command's output, lowercase: `EPERM`. Matched anywhere
+/// in the output, so a command that merely prints it gets the note too; the note is worded
+/// for that.
+#[cfg(not(windows))]
+const SANDBOX_DENIALS: &[&str] = &["operation not permitted"];
+/// `ERROR_ACCESS_DENIED` (cmd, Win32 programs, Python's `WinError 5`), .NET's "Access to the
+/// path '…' is denied", Node's `EPERM`/`EACCES`, and `WSAEACCES` for a blocked socket.
+#[cfg(windows)]
+const SANDBOX_DENIALS: &[&str] = &[
+    "access is denied",
+    "access to the path",
+    "operation not permitted",
+    "permission denied",
+    "forbidden by its access permissions",
+];
+/// How the note after a refused command names the error.
+#[cfg(not(windows))]
+const DENIAL_NAME: &str = "\"Operation not permitted\"";
+#[cfg(windows)]
+const DENIAL_NAME: &str = "An access error";
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
 
 #[cfg(windows)]
@@ -148,6 +168,12 @@ fn seconds(d: Duration) -> String {
     }
 }
 
+/// Whether `output` shows the kind of refusal the sandbox causes.
+fn denied(output: &str) -> bool {
+    let output = output.to_lowercase();
+    SANDBOX_DENIALS.iter().any(|d| output.contains(d))
+}
+
 /// The model's view of a finished command. A timeout is a tool error that still carries
 /// the output so far.
 pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
@@ -163,6 +189,16 @@ pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
             "\n[A process that detached itself from the command was not stopped and still \
              held its output open; anything it printed afterwards is missing.]",
         );
+    }
+    // A model that takes a denial for a wrong path keeps probing; say what it is.
+    if ran.enforced && denied(&o.output) {
+        notes.push_str(&format!(
+            "\n[{DENIAL_NAME} here most likely means the sandbox blocked it: commands reach \
+             only the workspace, granted folders and system locations, and no network. Trying \
+             another command or path won't get around it. If the user wants a folder outside \
+             these, ask them to grant it (⚒ Tools menu → Native tools → Folders → Add \
+             folder…).]"
+        ));
     }
     match o.exit {
         Exit::TimedOut => Err(format!(
@@ -258,6 +294,32 @@ mod tests {
             },
             enforced: false,
         }
+    }
+
+    #[test]
+    fn sandbox_denials_are_explained_once() {
+        let t = Duration::from_secs(30);
+        let denied = if cfg!(windows) {
+            "Get-Content : Access to the path 'C:\\x' is denied.\nAccess is denied."
+        } else {
+            "ls: /Users/x: Operation not permitted\nls: /Users: Operation not permitted"
+        };
+        let mut confined = ran(Exit::Code(1), denied);
+        confined.enforced = true;
+        let text = format(&confined, t).unwrap();
+        assert!(
+            text.starts_with("Exit code: 1") && text.contains(denied),
+            "{text}"
+        );
+        assert_eq!(text.matches("the sandbox blocked it").count(), 1, "{text}");
+        assert!(text.contains("Add folder…"), "{text}");
+        // Not for unsandboxed commands, nor for sandboxed ones that weren't refused.
+        assert!(!format(&ran(Exit::Code(1), denied), t)
+            .unwrap()
+            .contains("sandbox"));
+        let mut fine = ran(Exit::Code(0), "ok");
+        fine.enforced = true;
+        assert!(!format(&fine, t).unwrap().contains("sandbox"));
     }
 
     #[test]

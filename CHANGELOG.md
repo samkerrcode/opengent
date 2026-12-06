@@ -32,9 +32,26 @@ under *Unreleased*.
   the chat and turned on and off with charts in *Settings → Artifacts*; the chat shows its
   title, and running it there comes in a later version. `opengent run` reports one as a
   `[canvas]` line.
+- **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
+  commands read only system locations (not the machine's data among them, such as
+  `/Library/Preferences` or Homebrew's `var` and `etc`), the workspace and granted folders,
+  write only to the workspace and read-write folders, and have no network. The sandbox is
+  checked against a test policy before the first command and is reported unavailable if it
+  doesn't hold. The *Run commands without a
+  sandbox* switch and the **Not sandboxed** badge now appear only where no sandbox is
+  available. Models are told what they can't reach and ask you to grant a folder instead of
+  probing for it.
+- **Tools**: On Windows 11 24H2 and later, `run_command` runs in a BaseContainer, Windows'
+  kernel-enforced process sandbox (through Microsoft's MXC SDK), with no opt-in needed and
+  the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
+  that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
+  *Settings* says why there is no sandbox and the opt-in remains.
 
 ### Changed
 
+- **Tools**: On Windows, `run_command` starts PowerShell with its execution policy set to
+  *Bypass* for that process, so script shims such as `npm.ps1` run whatever the machine's
+  policy.
 - **Chat**: The cut-off notice now names both causes — the model's output limit or the
   server's context window — and points to the provider's *Context window* setting.
 - **Platform**: `opengent run` also exits with code `4` when the reply was cut off by a token

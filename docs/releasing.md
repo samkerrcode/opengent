@@ -169,7 +169,20 @@ The run ends with a draft pre-release. Open it from the Releases page (drafts ar
 maintainers only), download the assets and check:
 
 - [ ] macOS: installs from the `.dmg` and launches on Apple Silicon and, if available, Intel
+- [ ] macOS: on each macOS major version released since the last release (and the oldest
+  supported, macOS 12), *Settings → Native tools → Sandbox* shows *On* and
+  `cargo test -p agent-core seatbelt` passes. Seatbelt is undocumented and `sandbox-exec` is
+  deprecated, so a new macOS can change what the profile in
+  `crates/agent-core/src/sandbox/seatbelt.rs` allows or breaks
 - [ ] Windows: both the `.exe` and the `.msi` install, launch and uninstall
+- [ ] Windows: on Windows 11 24H2 or later (after a `mxc-sdk` bump, and on each Windows 11
+  feature update released since the last release), *Settings → Native tools → Sandbox*
+  shows *On* and `cargo test -p agent-core --lib sandbox::mxc -- --ignored` and
+  `cargo test -p agent-core --test launcher -- --ignored sandboxed` pass, with no
+  `sandbox.*` folders left in `%LOCALAPPDATA%\Packages` afterwards. On Windows 10, *Sandbox*
+  shows *Unavailable* with a reason and *Run commands without a sandbox* is offered. The
+  BaseContainer API is undocumented, so a Windows or SDK update can change what
+  `crates/agent-core/src/sandbox/mxc.rs` allows or breaks
 - [ ] the app reports the expected version; existing `~/.opengent` data opens
 - [ ] `SHA256SUMS.txt` matches the downloaded files
 - [ ] the generated notes read correctly
