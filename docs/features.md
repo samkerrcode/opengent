@@ -676,8 +676,11 @@ program you run can; it can see the size and dates of some files it can't read; 
 list folder and file names — not contents — on the drives of the workspace and granted
 folders. In your home folder and the app's data folder it sees only the names of the
 folders along the way to the workspace and granted folders (your home folder's top-level
-folders, for instance, but nothing inside them); with more than about 500 such folders (many
-chats), the names inside some other chats' workspaces become listable too.
+folders, OneDrive included, for instance, but nothing inside them; a link such as a junction
+is hidden only as well as the folder it points to). About 500 folders are hidden at most,
+those in your home folder and the app's data folder first: past that (with very many chats,
+or a granted folder that sits beside hundreds of others) the names in the rest become
+listable.
 
 **Limits.**
 

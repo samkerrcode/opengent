@@ -72,7 +72,8 @@ matter:
   `Program Files (x86)` and `ProgramData`; reading (not writing) the registry; seeing the
   size and dates of some files it can't read; and listing names, not contents, on the drives
   of the workspace and granted folders — in the home folder and the app's data folder only
-  the folders along the way to a grant, up to about 500 hidden folders (see [the Windows
+  the folders along the way to a grant, up to about 500 hidden folders, those two folders'
+  first (see [the Windows
   sandbox](docs/features.md#the-windows-sandbox)). The BaseContainer API it relies on
   (`CreateProcessSecurityEnvironment`, through Microsoft's MXC SDK) is undocumented; an SDK
   or Windows update is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)),

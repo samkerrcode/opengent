@@ -11,8 +11,8 @@
 //!   are "enumerable" (Node's `realpath` and PowerShell look them up), which the SDK applies
 //!   to everything below them. So that the names in the user's home folder and the app's
 //!   data root stay private too, each folder beside the way to a granted folder (the home
-//!   folder's other children, other chats' workspaces) is denied outright, up to
-//!   [`MAX_HIDDEN`];
+//!   folder's other children, OneDrive's among them, and other chats' workspaces) is denied
+//!   outright, up to [`MAX_HIDDEN`], the home folder's and the data root's first;
 //! - no network, in or out, the host's loopback included;
 //! - no clipboard and no input into other windows.
 //!
@@ -317,27 +317,32 @@ impl Paths {
         // A grant or above one: looked up on the way to it.
         let on_the_way = |p: &Path| grants.iter().any(|g| g.starts_with(p));
 
+        let denied: Vec<PathBuf> = policy.deny.iter().map(|d| plain(d)).collect();
         let mut deny: Vec<PathBuf> = Vec::new();
-        for d in &policy.deny {
-            let d = plain(d);
-            if within(&d) {
+        for d in &denied {
+            // Nothing to keep out (and denying a missing path fails the container's start).
+            if !disk.is_dir(d) {
+                continue;
+            }
+            if within(d) {
                 if !support.deny {
                     return Err(format!(
                         "this version of Windows can't keep `{}` out of a granted folder",
                         d.display()
                     ));
                 }
-                deny.push(d);
-            } else if support.deny && !on_the_way(&d) && disk.is_dir(&d) {
-                deny.push(d);
+                deny.push(d.clone());
+            } else if support.deny && !on_the_way(d) {
+                deny.push(d.clone());
             }
         }
 
         if support.deny {
             // The folders whose other children are hidden: the home folder, and every folder
             // between a grant and its drive root that isn't readable itself.
+            let home = home.filter(|h| !within(h));
             let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
-            if let Some(home) = home.filter(|h| !within(h)) {
+            if let Some(home) = home {
                 parents.insert(home.to_path_buf());
             }
             for g in &grants {
@@ -350,18 +355,39 @@ impl Paths {
                     }
                 }
             }
-            // Shallow first: the home folder's children matter more than the hundredth
-            // other chat's workspace.
+            // What the cap must not reach first: the home folder's children, then the data
+            // root's (other chats' workspaces); then the rest, shallow first, so a granted
+            // folder beside thousands of others can't crowd them out.
+            let rank = |p: &Path| {
+                let tier = if Some(p) == home {
+                    0
+                } else if denied.iter().any(|d| p.starts_with(d)) {
+                    1
+                } else {
+                    2
+                };
+                (tier, p.components().count())
+            };
             let mut parents: Vec<PathBuf> = parents.into_iter().collect();
-            parents.sort_by_key(|p| p.components().count());
+            parents.sort_by_key(|p| rank(p));
+            // Listed lazily and opened one by one, so a command never reads more than the
+            // cap's worth of folders, however many chats there are.
             'hide: for parent in parents {
+                if deny.len() >= MAX_HIDDEN {
+                    break;
+                }
                 for child in disk.subfolders(&parent) {
+                    if on_the_way(&child)
+                        || within(&child)
+                        || deny.contains(&child)
+                        || !disk.can_deny(&child)
+                    {
+                        continue;
+                    }
+                    deny.push(child);
                     if deny.len() >= MAX_HIDDEN {
                         tracing::debug!(max = MAX_HIDDEN, "command sandbox: hidden-folder cap");
                         break 'hide;
-                    }
-                    if !on_the_way(&child) && !within(&child) && !deny.contains(&child) {
-                        deny.push(child);
                     }
                 }
             }
@@ -389,10 +415,13 @@ impl Paths {
 /// What planning reads from the disk.
 trait Disk {
     fn is_dir(&self, path: &Path) -> bool;
-    /// The folders directly in `path` that a request can deny: real folders (no links or
-    /// other reparse points) this process can open. Denying anything else fails the
+    /// The folders directly in `path`, as the listing is read: real folders, cloud-sync
+    /// folders such as OneDrive (reparse points that aren't links) included, but never links
+    /// (symbolic links, junctions), whose targets are hidden or granted where they are.
+    fn subfolders<'a>(&'a self, path: &Path) -> Box<dyn Iterator<Item = PathBuf> + 'a>;
+    /// Whether a request can deny `path`: this process can open it, or denying it fails the
     /// container's start.
-    fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
+    fn can_deny(&self, path: &Path) -> bool;
 }
 
 struct RealDisk;
@@ -402,23 +431,30 @@ impl Disk for RealDisk {
         std::fs::metadata(path).is_ok_and(|m| m.is_dir())
     }
 
-    fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fn subfolders<'a>(&'a self, path: &Path) -> Box<dyn Iterator<Item = PathBuf> + 'a> {
         let Ok(entries) = std::fs::read_dir(path) else {
-            return Vec::new();
+            return Box::new(std::iter::empty());
         };
-        entries
-            .flatten()
-            // On Windows, an entry's metadata comes with the listing and isn't followed.
-            .filter(|e| {
-                e.metadata().is_ok_and(|m| {
-                    m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                })
-            })
-            .map(|e| e.path())
-            .filter(|p| std::fs::read_dir(p).is_ok())
-            .collect()
+        // On Windows an entry's type comes with the listing, reparse tag included: `is_dir`
+        // is false for links (name-surrogate tags) and true for OneDrive's cloud folders.
+        Box::new(
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path()),
+        )
+    }
+
+    fn can_deny(&self, path: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Needed to open a folder.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // Opening (not listing) it: listing a cloud folder can make it download its contents.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .is_ok()
     }
 }
 
@@ -508,8 +544,12 @@ mod tests {
         enumerate: true,
     };
 
-    /// An in-memory folder tree: each folder and the subfolders a request could deny.
-    struct FakeDisk(HashMap<PathBuf, Vec<PathBuf>>);
+    /// An in-memory folder tree, counting the folders planning reads.
+    struct FakeDisk {
+        tree: HashMap<PathBuf, Vec<PathBuf>>,
+        listed: std::cell::Cell<usize>,
+        opened: std::cell::Cell<usize>,
+    }
 
     impl FakeDisk {
         /// `dirs` are full paths; every ancestor exists too.
@@ -526,18 +566,32 @@ mod tests {
                     child = parent.to_path_buf();
                 }
             }
-            Self(tree)
+            for kids in tree.values_mut() {
+                kids.sort();
+            }
+            Self {
+                tree,
+                listed: Default::default(),
+                opened: Default::default(),
+            }
         }
     }
 
     impl Disk for FakeDisk {
         fn is_dir(&self, path: &Path) -> bool {
-            self.0.contains_key(path)
+            self.tree.contains_key(path)
         }
-        fn subfolders(&self, path: &Path) -> Vec<PathBuf> {
-            let mut kids = self.0.get(path).cloned().unwrap_or_default();
-            kids.sort();
-            kids
+        fn subfolders<'a>(&'a self, path: &Path) -> Box<dyn Iterator<Item = PathBuf> + 'a> {
+            let kids = self.tree.get(path).map_or(&[][..], Vec::as_slice);
+            Box::new(
+                kids.iter()
+                    .inspect(|_| self.listed.set(self.listed.get() + 1))
+                    .cloned(),
+            )
+        }
+        fn can_deny(&self, _: &Path) -> bool {
+            self.opened.set(self.opened.get() + 1);
+            true
         }
     }
 
@@ -600,18 +654,19 @@ mod tests {
             paths(&[r"D:\work\proj", r"C:\Program Files", r"C:\ProgramData"])
         );
         // The data root itself isn't denied (the workspace is looked up through it); what's
-        // beside the way to the workspace and the project is, shallowest first.
+        // beside the way to the workspace and the project is: the home folder's children,
+        // the data root's, then the rest shallowest first.
         assert_eq!(
             plan.deny,
             paths(&[
-                r"C:\Users\Public",
-                r"D:\work\secret",
                 r"C:\Users\u\.ssh",
                 r"C:\Users\u\AppData",
                 r"C:\Users\u\Documents",
                 r"C:\Users\u\.og\logs",
                 r"C:\Users\u\.og\workspaces\b",
                 r"C:\Users\u\.og\workspaces\c",
+                r"C:\Users\Public",
+                r"D:\work\secret",
             ])
         );
         // Drive roots are never denied, and nothing on the way to a grant is.
@@ -669,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_folders_are_capped_shallowest_first() {
+    fn hidden_folders_are_capped_home_folder_first() {
         let mut dirs: Vec<String> = (0..MAX_HIDDEN + 50)
             .map(|i| format!(r"C:\Users\u\.og\workspaces\w{i:04}"))
             .collect();
@@ -687,6 +742,69 @@ mod tests {
         .unwrap();
         assert_eq!(plan.deny.len(), MAX_HIDDEN);
         assert_eq!(plan.deny[0], PathBuf::from(r"C:\Users\u\Documents"));
+        // Listing stops at the cap: the workspaces past it are never read or opened.
+        assert!(disk.listed.get() <= MAX_HIDDEN + 3, "{}", disk.listed.get());
+        assert_eq!(disk.opened.get(), MAX_HIDDEN);
+    }
+
+    #[test]
+    fn a_crowded_granted_folder_cant_crowd_out_the_home_folder_or_data_root() {
+        // A project beside 600 others, as shallow as the home folder's children.
+        let mut dirs: Vec<String> = (0..600).map(|i| format!(r"D:\repos\p{i:03}")).collect();
+        dirs.extend(
+            [
+                r"C:\Users\u\.ssh",
+                r"C:\Users\u\Documents",
+                r"C:\Users\u\OneDrive\Desktop",
+                r"C:\Users\u\.og\workspaces\a",
+                r"C:\Users\u\.og\workspaces\b",
+            ]
+            .map(String::from),
+        );
+        let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let policy = SandboxPolicy::for_run(
+            Path::new(r"C:\Users\u\.og\workspaces\a"),
+            [(PathBuf::from(r"D:\repos\p000"), false)],
+            vec![PathBuf::from(r"C:\Users\u\.og")],
+        );
+        let plan = Paths::plan(
+            &policy,
+            &[],
+            Some(Path::new(r"C:\Users\u")),
+            BOTH,
+            &FakeDisk::new(&dirs),
+        )
+        .unwrap();
+        assert_eq!(plan.deny.len(), MAX_HIDDEN);
+        assert_eq!(
+            plan.deny[..4],
+            paths(&[
+                r"C:\Users\u\.ssh",
+                r"C:\Users\u\Documents",
+                r"C:\Users\u\OneDrive",
+                r"C:\Users\u\.og\workspaces\b",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_denied_path_that_doesnt_exist_is_left_out_even_inside_a_grant() {
+        let policy = SandboxPolicy::for_run(
+            Path::new(r"C:\Users\u\.og\workspaces\a"),
+            [],
+            paths(&[r"C:\Users\u\.og\workspaces\a\missing"]),
+        );
+        let none = Support {
+            deny: false,
+            enumerate: false,
+        };
+        for support in [none, BOTH] {
+            let plan = Paths::plan(&policy, &[], None, support, &machine()).unwrap();
+            assert!(
+                plan.deny.iter().all(|d| !d.ends_with("missing")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]
@@ -977,6 +1095,73 @@ mod tests {
         }
         for written in [r"ro\new.txt", r"outside\new.txt", r"data\new.txt"] {
             assert!(!h.base.join(written).exists(), "{written}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_links_are_skipped_but_real_folders_are_not() {
+        let h = Host::new();
+        let base = h.base.join("outside");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(base.join("link"))
+            .arg(h.base.join("ro"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let found: Vec<PathBuf> = RealDisk.subfolders(&base).collect();
+        assert_eq!(found, vec![base.join("real")]);
+        assert!(RealDisk.can_deny(&base.join("real")));
+    }
+
+    /// Cloud-sync folders such as OneDrive are reparse points; with folder backup on, the
+    /// Desktop and Documents are inside one. Checks those in this machine's home folder.
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_cloud_folders_in_the_home_folder_are_hidden() {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let home = plain(&std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap());
+        let cloud: Vec<(PathBuf, Vec<String>)> = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.metadata()
+                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            })
+            .map(|e| {
+                let names = std::fs::read_dir(e.path())
+                    .map(|r| {
+                        r.flatten()
+                            .map(|c| c.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (e.path(), names)
+            })
+            .collect();
+        if cloud.is_empty() {
+            eprintln!("skipped: no cloud-sync folder in {}", home.display());
+            return;
+        }
+        let h = Host::new();
+        for (folder, names) in cloud {
+            let (exit, out) = h
+                .run(
+                    &format!(
+                        "Get-ChildItem -LiteralPath '{}' -Name -ErrorAction Stop",
+                        folder.display()
+                    ),
+                    MINUTE,
+                )
+                .await;
+            assert_ne!(exit, Exit::Code(0), "{}: {out}", folder.display());
+            for name in names.iter().filter(|n| n.len() > 3) {
+                assert!(!out.contains(name.as_str()), "{}: {out}", folder.display());
+            }
         }
     }
 

@@ -335,14 +335,9 @@ pub(super) async fn run(
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let capture = capture.clone();
         let read = move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => capture.lock().expect("capture lock").push(&buf[..n]),
-                }
-            }
+            read_chars(reader, |bytes| {
+                capture.lock().expect("capture lock").push(bytes)
+            });
             let _ = done_tx.send(());
         };
         if let Err(e) = std::thread::Builder::new()
@@ -470,6 +465,50 @@ fn trim_partial_end(bytes: &[u8]) -> &[u8] {
         Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
         _ => bytes,
     }
+}
+
+/// Reads `reader` to its end, passing on whole UTF-8 characters only: a character split
+/// across reads is held back until it is complete, so it can't be cut by output from another
+/// stream (stdout and stderr are read separately) landing in between.
+fn read_chars(mut reader: impl Read, mut push: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 8192];
+    let mut held = 0;
+    loop {
+        match reader.read(&mut buf[held..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let end = held + n;
+                let keep = partial_char_len(&buf[..end]);
+                if end > keep {
+                    push(&buf[..end - keep]);
+                }
+                buf.copy_within(end - keep..end, 0);
+                held = keep;
+            }
+        }
+    }
+    if held > 0 {
+        push(&buf[..held]);
+    }
+}
+
+/// How many bytes at the end of `bytes` start a UTF-8 character that isn't complete yet (at
+/// most 3; 0 for anything else, invalid UTF-8 included).
+fn partial_char_len(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let b = bytes[bytes.len() - back];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let len = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if len > back { back } else { 0 };
+    }
+    0
 }
 
 /// Drops the continuation bytes of a multi-byte character cut off at the start.
@@ -871,5 +910,38 @@ mod tests {
         c.push("ü-ü-ü-ü".as_bytes());
         let (text, _) = c.text();
         assert!(!text.contains('\u{FFFD}'), "{text}");
+    }
+
+    /// Gives back one byte per read, as a pipe can split anything.
+    struct ByteByByte<'a>(&'a [u8]);
+
+    impl Read for ByteByByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buf[0] = *first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn output_is_passed_on_in_whole_characters() {
+        let text = "a é € 😀 b";
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        read_chars(ByteByByte(text.as_bytes()), |b| chunks.push(b.to_vec()));
+        for chunk in &chunks {
+            assert!(std::str::from_utf8(chunk).is_ok(), "{chunk:?}");
+        }
+        assert_eq!(chunks.concat(), text.as_bytes());
+        // Invalid or cut-off bytes still all arrive.
+        let bad = [b'x', 0xFF, 0x80, 0xE2, 0x82];
+        let mut got = Vec::new();
+        read_chars(ByteByByte(&bad), |b| got.extend_from_slice(b));
+        assert_eq!(got, bad);
+        assert_eq!(partial_char_len("😀".as_bytes()), 0);
+        assert_eq!(partial_char_len(&"😀".as_bytes()[..3]), 3);
+        assert_eq!(partial_char_len(&[b'a', 0xC3]), 1);
     }
 }
