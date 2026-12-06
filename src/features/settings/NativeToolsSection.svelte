@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { describeError, type SettingsPatch, type ToolPolicy } from "$lib/ipc/commands";
+  import { describeError, type CommandNetwork, type SettingsPatch, type ToolPolicy } from "$lib/ipc/commands";
   import Switch from "$lib/components/Switch.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
   import { commandsUnavailable, commandsUnsandboxed, displayPath, globalPolicy, RUN_COMMAND, withToolPolicy } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
+  import DomainList from "$features/native/DomainList.svelte";
   import { settingsStore } from "./settings-store.svelte";
   import { isMac } from "$lib/platform";
   import SettingsGroup from "./SettingsGroup.svelte";
@@ -15,6 +16,7 @@
   let enableError = $state<string | null>(null);
   let policyError = $state<string | null>(null);
   let commandsError = $state<string | null>(null);
+  let networkError = $state<string | null>(null);
   const sandbox = $derived(nativeStore.status?.sandbox);
   const native = $derived(settingsStore.settings?.native_tools);
   const overrides = $derived(native ? Object.keys(native.tool_policies).length : 0);
@@ -46,6 +48,16 @@
     }
     await nativeStore.settingsChanged();
   }
+
+  // Rust stores each list canonical and refuses entries it can't allow; DomainList shows why.
+  type DomainField = "allowed_domains" | "blocked_domains";
+  async function setDomains(field: DomainField, list: string[]) {
+    await settingsStore.update({ native_tools: { [field]: list } });
+    await nativeStore.settingsChanged();
+  }
+  const addDomain = (field: DomainField) => (entry: string) => setDomains(field, [...(native?.[field] ?? []), entry]);
+  const removeDomain = (field: DomainField) => (domain: string) =>
+    setDomains(field, (native?.[field] ?? []).filter((d) => d !== domain));
 
   function setTool(name: string, policy: ToolPolicy | null) {
     if (native) void setPolicies(withToolPolicy(native.tool_policies, name, policy));
@@ -85,7 +97,7 @@
     <SettingRow
       label="Sandbox"
       description={sandbox.enforced
-        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and can't use the network."
+        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and reach the network only as set below."
         : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}
     >
       <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : "Unavailable"}</span>
@@ -103,6 +115,56 @@
           label="Run commands without a sandbox"
         />
       </SettingRow>
+    {/if}
+    {#if sandbox.enforced}
+      <SettingRow
+        label="Network"
+        description={sandbox.network
+          ? `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain on a public address. With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.${isMac ? "" : " On Windows, a command with network access can also reach services on this computer, and possibly on your local network."}`
+          : "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."}
+        error={networkError}
+        controlId="native-network"
+      >
+        <select
+          id="native-network"
+          value={sandbox.network ? native.network : "off"}
+          disabled={!sandbox.network}
+          onchange={(e) =>
+            update({ native_tools: { network: e.currentTarget.value as CommandNetwork } }, (err) => (networkError = err))}
+        >
+          <option value="off">Off</option>
+          <option value="allowed">Allowed domains only</option>
+          <option value="ask">Allowed domains, ask about others</option>
+        </select>
+      </SettingRow>
+      {#if sandbox.network}
+        <SettingRow
+          label="Allowed domains"
+          description="Every chat's and agent's commands may reach these, besides a chat's or agent's own (⚒ Tools menu → Native tools → Network). example.com is that host only; *.example.com is its subdomains. Ports 80 and 443 unless you add one (example.com:8443)."
+          stacked
+        >
+          <DomainList
+            domains={native.allowed_domains}
+            label="Allowed domains for every chat"
+            empty="None: only a chat's or agent's own domains are allowed."
+            onadd={addDomain("allowed_domains")}
+            onremove={removeDomain("allowed_domains")}
+          />
+        </SettingRow>
+        <SettingRow
+          label="Blocked domains"
+          description="No command may reach these, whatever any allowed list says, and you're never asked about them."
+          stacked
+        >
+          <DomainList
+            domains={native.blocked_domains}
+            label="Blocked domains"
+            empty="None."
+            onadd={addDomain("blocked_domains")}
+            onremove={removeDomain("blocked_domains")}
+          />
+        </SettingRow>
+      {/if}
     {/if}
   </SettingsGroup>
 {/if}

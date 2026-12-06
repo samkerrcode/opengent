@@ -17,7 +17,10 @@
 //! - nothing in the denied paths (the app's data root) except a granted path inside one
 //!   (the workspace);
 //! - no network, no services but user/group lookup, no setuid programs (refused by the
-//!   kernel under any sandbox), and signals and process inspection only within the sandbox.
+//!   kernel under any sandbox), and signals and process inspection only within the sandbox;
+//! - with a proxy ([`Network::Proxy`]): connections to that one port on loopback and
+//!   nowhere else (no DNS: the proxy resolves names), plus what TLS needs, macOS's
+//!   certificate trust services and Homebrew OpenSSL's certificate bundles.
 //!
 //! Seatbelt is undocumented and `sandbox-exec` is marked deprecated, so the profile is
 //! re-tested on every macOS release (docs/releasing.md); `probe` refuses to report
@@ -131,6 +134,25 @@ const BASE: &str = r#"(version 1)
 (allow ipc-posix-sem)
 "#;
 
+/// Added for a command with a proxy (`{PORT}` is the proxy's port, a number). Its own
+/// connections may go only to that port on loopback. TLS certificate checks of programs
+/// built on macOS's own TLS go through its trust services (`TrustEvaluationAgent` for
+/// SecureTransport, as `/usr/bin/curl` and Apple's git use it; `trustd.agent` for the
+/// current API, as Go and Swift programs use it), and Homebrew's OpenSSL reads its
+/// certificate bundles (public certificates) from its otherwise unreadable `etc`.
+const PROXY: &str = r#"
+; The command's network proxy, and no other address or port.
+(allow network-outbound (remote ip "localhost:{PORT}"))
+
+; TLS certificate checks.
+(allow mach-lookup
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.trustd.agent"))
+(allow file-read*
+  (regex #"^/(opt/homebrew|usr/local)/etc/ca-certificates(/|$)")
+  (regex #"^/(opt/homebrew|usr/local)/etc/openssl(@[0-9.]+)?/(cert\.pem$|certs(/|$))"))
+"#;
+
 /// Seatbelt through `/usr/bin/sandbox-exec`.
 pub struct Seatbelt;
 
@@ -166,12 +188,67 @@ impl SandboxBackend for Seatbelt {
         rewrite(&mut launch, policy)?;
         Ok(Confined::Launch(launch))
     }
+
+    /// A command given a proxy port must reach it and not another port on loopback: a macOS
+    /// release that reads `remote ip` differently leaves commands without network rather
+    /// than with more of it.
+    fn probe_network(&self) -> bool {
+        match network_canary() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the macOS sandbox's network check failed");
+                false
+            }
+        }
+    }
+}
+
+/// Run with `$1` = the proxy's port and `$2` = another listening port.
+const NETWORK_CANARY: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 30
+(exec 4<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null && exit 31
+exit 0
+"#;
+
+fn network_canary() -> Result<(), String> {
+    let listen = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| Ok((l.local_addr()?.port(), l)))
+            .map_err(|e| format!("couldn't listen on loopback ({e})"))
+    };
+    // Kept open for the check: connections complete in the backlog, nothing is accepted.
+    let (proxy, _proxy) = listen()?;
+    let (other, _other) = listen()?;
+    let policy = SandboxPolicy {
+        read: vec![],
+        read_write: vec![],
+        deny: vec![],
+        network: Network::Proxy { port: proxy },
+    };
+    let mut launch = Launch {
+        program: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            NETWORK_CANARY.into(),
+            "bash".into(),
+            proxy.to_string().into(),
+            other.to_string().into(),
+        ],
+        cwd: "/".into(),
+        env: Default::default(),
+    };
+    rewrite(&mut launch, &policy)?;
+    match attempt(&launch.program, &launch.args, &launch.cwd)? {
+        Ran::Succeeded => Ok(()),
+        Ran::Failed { code: Some(30), .. } => Err("the proxy's port couldn't be reached".into()),
+        Ran::Failed { code: Some(31), .. } => Err("another loopback port could be reached".into()),
+        Ran::Failed { detail, .. } => Err(format!("its test command failed ({detail})")),
+    }
 }
 
 /// Rewrites `launch` to run under `sandbox-exec` with `policy`'s profile.
 fn rewrite(launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
-    if policy.network != Network::Blocked {
-        return Err("this sandbox can't allow network access yet".into());
+    if policy.network == Network::Unrestricted {
+        return Err("this sandbox doesn't allow unrestricted network access".into());
     }
     // Rules match the paths the kernel resolves, so they must be canonical (`/var` is
     // `/private/var`). Policy paths already are (resolved when the run started) and are
@@ -286,6 +363,10 @@ impl Profile {
             "literal",
             &above,
         );
+        if let Network::Proxy { port } = policy.network {
+            // A number: nothing a policy holds is ever parsed as SBPL.
+            p.text.push_str(&PROXY.replace("{PORT}", &port.to_string()));
+        }
         p
     }
 
@@ -663,6 +744,7 @@ mod tests {
             let limits = Limits {
                 timeout: Duration::from_secs(60),
                 max_output: 20_000,
+                pause: None,
             };
             let ran = sandbox
                 .run(launch, policy, false, limits, &CancellationToken::new())
@@ -888,5 +970,128 @@ mod tests {
     fn probe_reports_enforced() {
         assert_eq!(Seatbelt.probe(), Probe::Enforced);
         assert_eq!(Seatbelt.name(), "seatbelt");
+        assert!(Seatbelt.probe_network());
+    }
+
+    #[test]
+    fn a_proxy_opens_one_loopback_port_and_the_tls_services() {
+        let mut policy = SandboxPolicy {
+            read: vec![],
+            read_write: vec![],
+            deny: vec![],
+            network: Network::Proxy { port: 4567 },
+        };
+        let proxied = Profile::build(&policy);
+        assert!(
+            proxied
+                .text
+                .contains(r#"(allow network-outbound (remote ip "localhost:4567"))"#),
+            "{}",
+            proxied.text
+        );
+        assert_eq!(
+            proxied.text.matches("(allow network").count(),
+            1,
+            "{}",
+            proxied.text
+        );
+        assert!(proxied.text.contains("com.apple.trustd.agent"));
+        policy.network = Network::Blocked;
+        let blocked = Profile::build(&policy);
+        assert!(!blocked.text.contains("network-outbound") && !blocked.text.contains("trustd"));
+    }
+
+    mod network {
+        use super::*;
+        use crate::sandbox::proxy::tests::{origin, FakeUpstream, TableGate};
+        use crate::sandbox::proxy::{Proxy, SystemUpstream};
+        use std::collections::HashMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        async fn proxied(h: &Host, gate: TableGate) -> (Proxy, SandboxPolicy) {
+            let upstream = FakeUpstream(HashMap::from([(
+                "allowed.test",
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            )]));
+            let proxy = Proxy::start(Arc::new(gate), Arc::new(upstream))
+                .await
+                .unwrap();
+            let mut policy = h.policy();
+            policy.network = Network::Proxy { port: proxy.port() };
+            (proxy, policy)
+        }
+
+        #[tokio::test]
+        async fn commands_reach_the_network_only_through_the_proxy() {
+            let h = Host::new();
+            let http = origin(true).await;
+            let echo = origin(false).await;
+            let (proxy, policy) = proxied(&h, TableGate::new(vec![("allowed.test", Ok(()))])).await;
+            // Through the proxy: curl reads the proxy from the environment.
+            let (exit, out) = h
+                .run_with(
+                    &format!("curl -sS http://allowed.test:{http}/hello"),
+                    &policy,
+                )
+                .await;
+            assert_eq!(exit, Exit::Code(0), "{out}");
+            assert!(out.contains("GET /hello HTTP/1.1"), "{out}");
+            // Through a tunnel, as HTTPS goes.
+            let (exit, out) = h
+                .run_with(
+                    &format!("curl -sS --proxytunnel http://allowed.test:{http}/tunnel"),
+                    &policy,
+                )
+                .await;
+            assert_eq!(exit, Exit::Code(0), "{out}");
+            assert!(out.contains("GET /tunnel HTTP/1.1"), "{out}");
+            // Not allowed: the proxy says why.
+            let (_, out) = h.run_with("curl -sS -i http://denied.test/", &policy).await;
+            assert!(
+                out.contains("403") && out.contains("isn't on the allowed domains"),
+                "{out}"
+            );
+            let (exit, out) = h.run_with("curl -sS https://denied.test/", &policy).await;
+            assert_ne!(exit, Exit::Code(0), "{out}");
+            assert!(out.contains("403"), "{out}");
+            // Around the proxy, the sandbox refuses: another loopback port, the internet.
+            h.denied_with(&format!("exec 3<>/dev/tcp/127.0.0.1/{echo}"), &policy)
+                .await;
+            h.denied_with("exec 3<>/dev/tcp/1.1.1.1/443", &policy).await;
+            // No DNS either: names reach the proxy, not a resolver.
+            let (exit, _) = h.run_with("exec 3<>/dev/tcp/example.com/80", &policy).await;
+            assert_ne!(exit, Exit::Code(0));
+            let report = proxy.stop().await;
+            let refused: Vec<String> = report.refused.iter().map(|(t, _)| t.to_string()).collect();
+            assert_eq!(refused, ["denied.test:80", "denied.test:443"]);
+            assert_eq!(report.reached.len(), 1, "{report:?}");
+        }
+
+        /// TLS through the proxy with macOS's curl (SecureTransport) and certificate checks.
+        #[tokio::test]
+        #[ignore = "needs the internet"]
+        async fn live_https_works_through_the_proxy() {
+            let h = Host::new();
+            let proxy = Proxy::start(
+                Arc::new(TableGate::new(vec![("example.com", Ok(()))])),
+                Arc::new(SystemUpstream),
+            )
+            .await
+            .unwrap();
+            let mut policy = h.policy();
+            policy.network = Network::Proxy { port: proxy.port() };
+            let (exit, out) = h
+                .run_with(
+                    "/usr/bin/curl -sS -o /dev/null -w '%{http_code}' https://example.com/",
+                    &policy,
+                )
+                .await;
+            assert_eq!((exit, out.trim()), (Exit::Code(0), "200"));
+            let (exit, out) = h
+                .run_with("/usr/bin/curl -sS https://www.example.com/", &policy)
+                .await;
+            assert_ne!(exit, Exit::Code(0), "{out}");
+            drop(proxy);
+        }
     }
 }

@@ -641,6 +641,10 @@ fn mock_arguments(tool: &str) -> String {
         ] })
         .to_string(),
         "show_canvas" => serde_json::json!({ "title": "Counter", "html": CANVAS_HTML }).to_string(),
+        "run_command" => serde_json::json!({
+            "command": "curl -s -o /dev/null -w '%{http_code}' http://asked.example/"
+        })
+        .to_string(),
         _ => r#"{"text":"hi"}"#.to_owned(),
     }
 }
@@ -1182,6 +1186,44 @@ async fn native_tools_run_under_the_stored_settings() {
     assert!(offered.iter().any(|t| t == "write_file"), "{offered:?}");
     let chat = chat_of(&o);
     assert!(app.r.root.workspaces_dir().join(chat.to_string()).is_dir());
+}
+
+/// macOS (Seatbelt holds commands to their proxy): without a terminal nobody can answer, so
+/// a command asks nothing and a domain no rule allows is refused at once, with the reason
+/// (and where to allow it) in its result.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn network_questions_are_refused_without_a_terminal() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call run_command"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let events = events(&o);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(&e.payload, RunEventPayload::NetworkAsk { .. })));
+    let result = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            RunEventPayload::ToolResult { content, .. } => Some(content.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        result.contains("403")
+            && result.contains("asked.example:80 (it isn't on the allowed domains)")
+            && result.contains("Native tools → Network"),
+        "{result}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

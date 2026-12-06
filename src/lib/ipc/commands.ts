@@ -56,6 +56,7 @@ import type { NativeFileLocation } from "$lib/generated/bindings/NativeFileLocat
 import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
 import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSettings";
+import type { CommandNetwork } from "$lib/generated/bindings/CommandNetwork";
 import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
@@ -69,6 +70,7 @@ import type { ChartType } from "$lib/generated/bindings/ChartType";
 import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
+  CommandNetwork,
   NativeFileLocation,
   NativeFolder,
   NativeToolsSettings,
@@ -237,6 +239,9 @@ export const commands = {
   setToolSettings: (settings: ToolSettings) => invoke<void>("set_tool_settings", { settings }),
   resolveToolApproval: (runId: RunId, callId: string, decision: ApprovalDecision) =>
     invoke<boolean>("resolve_tool_approval", { runId, callId, decision }),
+  /** Answers a question a running call asked (`network_ask`); false if it's no longer open. */
+  resolveToolAsk: (runId: RunId, askId: string, decision: ApprovalDecision) =>
+    invoke<boolean>("resolve_tool_ask", { runId, askId, decision }),
 
   // Built-in native tools. Folders are picked natively and named by alias, never by path.
   getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
@@ -250,6 +255,13 @@ export const commands = {
   removeNativeFolder: (scope: PermissionScope, name: string) =>
     invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
   openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
+  /** A scope's allowed network domains, as Rust stores them (canonical). */
+  listNativeDomains: (scope: PermissionScope) => invoke<string[]>("list_native_domains", { scope }),
+  /** Rust checks and normalizes the entry; rejects with the reason when it can't be allowed. */
+  addNativeDomain: (scope: PermissionScope, domain: string) =>
+    invoke<string[]>("add_native_domain", { scope, domain }),
+  removeNativeDomain: (scope: PermissionScope, domain: string) =>
+    invoke<string[]>("remove_native_domain", { scope, domain }),
   /** Where a native tool call's relative `path` is now (resolved in Rust); `null` if gone. */
   nativeFileLocation: (chatId: ChatId, path: string) =>
     invoke<NativeFileLocation | null>("native_file_location", { chatId, path }),

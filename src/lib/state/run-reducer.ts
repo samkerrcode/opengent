@@ -9,6 +9,13 @@ import type { Usage } from "$lib/generated/bindings/Usage";
 
 export const RUN_EVENT_SCHEMA = 2;
 
+/** A question the running call put to the user: may its command reach `host` on `port`? */
+export interface NetworkAsk {
+  id: string;
+  host: string;
+  port: number;
+}
+
 export interface ToolSegment {
   kind: "tool";
   call: ToolCallInfo;
@@ -16,6 +23,8 @@ export interface ToolSegment {
   /** MCP-style result parts; null until the call finishes. */
   content: unknown;
   isError: boolean;
+  /** Questions open while the call runs, oldest first. */
+  asks: NetworkAsk[];
 }
 export type TurnSegment = { kind: "text"; text: string } | { kind: "thinking"; text: string } | ToolSegment;
 
@@ -67,6 +76,11 @@ function patchToolSegment(turn: AssistantTurn, callId: string, patch: Partial<To
   turn.segments = [...turn.segments.slice(0, idx), { ...seg, ...patch }, ...turn.segments.slice(idx + 1)];
 }
 
+function askList(turn: AssistantTurn, callId: string): NetworkAsk[] {
+  const seg = turn.segments.find((s) => s.kind === "tool" && s.call.id === callId);
+  return seg?.kind === "tool" ? seg.asks : [];
+}
+
 export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTurn {
   if (event.schema !== RUN_EVENT_SCHEMA) {
     return { ...turn, phase: "failed", error: `unsupported event schema ${event.schema}` };
@@ -97,13 +111,22 @@ export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTu
       next.notices = [...turn.notices, `The default model failed (${p.reason}). Continued with the fallback model ${p.model}.`];
       break;
     case "tool_call":
-      next.segments = [...turn.segments, { kind: "tool", call: p.call, status: "running", content: null, isError: false }];
+      next.segments = [...turn.segments, { kind: "tool", call: p.call, status: "running", content: null, isError: false, asks: [] }];
       break;
     case "tool_status":
       patchToolSegment(next, p.call_id, { status: p.status });
       break;
     case "tool_result":
-      patchToolSegment(next, p.call_id, { status: p.status, content: p.content, isError: p.is_error });
+      // Rust closes every question before the result; cleared here all the same.
+      patchToolSegment(next, p.call_id, { status: p.status, content: p.content, isError: p.is_error, asks: [] });
+      break;
+    case "network_ask": {
+      const ask = { id: p.id, host: p.host, port: p.port };
+      patchToolSegment(next, p.call_id, { asks: [...askList(next, p.call_id), ask] });
+      break;
+    }
+    case "ask_closed":
+      patchToolSegment(next, p.call_id, { asks: askList(next, p.call_id).filter((a) => a.id !== p.id) });
       break;
     case "completed":
       next.phase = "completed";

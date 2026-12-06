@@ -47,6 +47,14 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d).
   Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
+  Network: `network` (domain rules `DomainRule`/`normalize_domains`, `is_public`) and `proxy` (one loopback HTTP
+  proxy per command: CONNECT + absolute-form HTTP, a `Gate` decides each target before any DNS lookup, connects only
+  to `is_public` addresses, 403/502 otherwise, a `Report` for the result; a pending decision `Pause`s the timeout).
+  A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
+  proxy mode, which can't be narrowed to one port). `native::network` builds the gate from settings
+  (`CommandNetwork`, allowed/blocked domains), the scope's `NativeToolsConfig::domains` and the run's answers;
+  questions go through `agent::asks` (`RunAsks` to the host, `AskInbox` to the coordinator, `NetworkAsk`/`AskClosed`
+  run events, `RunCoordinator::resolve_ask`). Unattended runs get `RunAsks::unattended()` and never ask.
 - `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a

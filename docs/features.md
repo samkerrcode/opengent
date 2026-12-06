@@ -29,6 +29,7 @@ Each feature is described the same way:
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
 | | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
+| | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
@@ -537,8 +538,9 @@ on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the 
 output. It is one more native tool, with the *Destructive* badge.
 
 > **Sandbox on macOS and Windows 11 24H2 or later.** There, commands run in a sandbox that
-> keeps them to the workspace and the folders you grant, with no network (see [The macOS
-> sandbox](#the-macos-sandbox) and [The Windows sandbox](#the-windows-sandbox)). Windows 10
+> keeps them to the workspace and the folders you grant, and lets them reach only the
+> domains you allow (see [The macOS sandbox](#the-macos-sandbox), [The Windows
+> sandbox](#the-windows-sandbox) and [Network for commands](#network-for-commands)). Windows 10
 > and earlier versions of Windows 11 have no sandbox, so there commands can only run
 > **unsandboxed**, with your account's full permissions, and only after you turn that on.
 > An unsandboxed command can read, change or delete any of your files and reach the
@@ -597,8 +599,8 @@ and allow only:
 | Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
 | Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
-| Network | None: no internet, no local servers, no DNS |
-| Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes |
+| Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers, no DNS. With network access *Off*, nothing |
+| Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes; with network access, the system's certificate trust services and Homebrew's certificate bundles, for HTTPS |
 
 Everything else is refused with *Operation not permitted*: your home folder and other
 users' folders, `/Volumes`, shared temporary folders, other apps' services (no Finder,
@@ -620,14 +622,16 @@ ask you to grant that folder in the ⚒ Tools menu rather than try command after
 Before the first command, the app checks once that the sandbox works: that it blocks a
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
-read-only folder can't be read or written). If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
+read-only folder can't be read or written), and that a command can connect to its proxy's
+port and to no other. If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
 *Unavailable* with the reason, and commands fall back to the opt-in above. A command is
 never run unsandboxed while the sandbox is on.
 
 What this means in practice: tools that come with macOS, the Xcode command line tools and
 Homebrew work, but programs installed in your home folder (nvm, pyenv, rustup, `~/.local`)
 can't be read — grant their folder read-only if a command needs one. Downloads and package
-installs (`pip install`, `npm install`, `brew`) fail. Apple's tool shims (`/usr/bin/git`,
+installs (`pip install`, `npm install`) work only once their domains are allowed (see
+[Network for commands](#network-for-commands)); `brew` can't write its own folders. Apple's tool shims (`/usr/bin/git`,
 `cc`) keep a small lookup cache in the workspace's `.tmp`, so their first call in a chat
 takes a second or two longer.
 
@@ -644,7 +648,7 @@ everything" and allow only:
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
-| Network | None: no internet, no local servers (`localhost` included), no DNS |
+| Network | Only through the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no direct internet, no DNS. With network access *Off*, nothing: no local servers (`localhost` included) either |
 | Other | No clipboard, no typing or clicking into other windows |
 
 Everything else is refused with *Access is denied* (or the program's own words for it, such
@@ -659,7 +663,8 @@ Before the first command, the app checks once that Windows has the BaseContainer
 test command in it, which must be able to write its own folder and must be refused reading
 the folder beside it. If that fails — on Windows 10 and Windows 11 before 24H2, for example
 — *Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in
-above. Each command is checked again before it starts: Windows can also run sandboxed
+above. It also checks that a sandboxed command can reach a proxy on this computer and
+can't reach the internet directly; if not, commands get no network. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while
 they run, and the app never allows that — such a command is refused, not run another way.
 The SDK's telemetry is turned off for every command.
@@ -670,8 +675,8 @@ you can't run: those under `AppData` (per-user Python, `AppData\Roaming\npm` glo
 packages, Scoop) or in your home folder (`.cargo`, `.rustup`), and the Microsoft Store's
 `python` alias. Grant their folder read-only if a command needs one — keeping in mind that
 such folders can also hold credentials (for example `.cargo\credentials.toml`), which
-commands can then read. Downloads and package installs fail. A command takes about half a
-second longer to start than unsandboxed.
+commands can then read. Downloads and package installs work only once their domains are
+allowed. A command takes about half a second longer to start than unsandboxed.
 
 What the Windows sandbox can't hide: a command can read (not change) the registry, as any
 program you run can; it can see the size and dates of some files it can't read; and it can
@@ -702,6 +707,100 @@ existing one *Operation not permitted*), though not what it contains, and `launc
 gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
+
+### Network for commands
+
+**What.** Sandboxed commands can't reach the network on their own. Each command gets a
+small proxy, started by the app for that command and stopped with it, and the sandbox lets
+the command connect to that proxy and nothing else. The proxy lets a request through only
+to a domain you allow: `curl https://api.github.com`, `git clone` or `pip install` work
+once their domains are on a list; anything else gets *403 Forbidden* with the reason. In a
+chat, you can be asked about a domain while the command waits, and allow it without
+changing any setting or sending the prompt again.
+
+**How to use.**
+
+1. In *Settings → Native tools → Commands*, choose **Network**:
+   - **Allowed domains, ask about others** (the default): allowed domains are reached; for
+     any other, a chat asks you.
+   - **Allowed domains only**: any other domain is refused at once.
+   - **Off**: commands get no network at all.
+2. Below it, **Allowed domains** apply to every chat and agent, and **Blocked domains** are
+   never reached, whatever any list says, and never asked about.
+3. For one chat or agent, open the ⚒ Tools menu → *Native tools* → **Network** and add
+   domains there. In a plain chat the list belongs to that chat; in an agent's chat it
+   belongs to the agent, so its scheduled runs use it too.
+4. When a command in a chat tries a domain no list covers, its card shows **Let this
+   command reach example.com?**:
+   - **Allow**: for the rest of this reply.
+   - **Always allow in this chat** / **Always allow for this agent**: also added to that
+     chat's or agent's list in the ⚒ Tools menu.
+   - **Deny**: refused for the rest of this reply, without asking again.
+
+   The command waits for your answer, with its time limit paused. A question you don't
+   answer within 15 minutes, or that is still open when the command ends, is refused.
+
+Scheduled agents and other runs nobody watches never ask: the lists decide, and anything
+else is refused at once. The [command line](#command-line-opengent) asks in a terminal
+(*y* allows for this reply) and refuses when it can't ask (`--json`, or no terminal).
+
+How to write an entry:
+
+| Entry | Allows |
+|---|---|
+| `example.com` | That host only |
+| `*.example.com` | Every subdomain of `example.com`, at any depth — not `example.com` itself (add both for both) |
+| `example.com:8443` | That port; without one, a rule allows ports 80 and 443 |
+| `203.0.113.7` | A public IP address |
+
+A pasted URL is reduced to its domain (`https://Example.com/docs` becomes `example.com`).
+`localhost`, private addresses, `*` alone and a wildcard over a whole top-level domain
+(`*.com`) are refused. A change applies from the next command, including one later in the
+same reply.
+
+**How it works.** Programs find the proxy through the standard variables (`HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY`, and their lowercase forms on macOS); Node's own `fetch` is told to
+use them too, and on Windows so are PowerShell's `Invoke-WebRequest` and
+`Invoke-RestMethod`. A program that ignores these variables gets no network.
+
+For each request, the proxy decides the domain before it looks up its address — a DNS
+lookup can itself carry data out. Blocked domains come first, then Settings' and the chat's
+or agent's allowed domains, then your answers in this reply. An allowed name is then
+resolved, and the proxy connects only to a public address: a name that resolves to this
+computer, your local network (`10.x`, `192.168.x`, …), a cloud provider's metadata address
+or another special-purpose range is refused even when the domain is allowed. HTTPS is
+passed through still encrypted, so the proxy sees the domain and port, never the content.
+
+A command's result tells the model which domains it reached and which were refused and
+why, and the model is told up front which domains are allowed and whether you'll be asked,
+so it can name a domain for you to allow rather than try other ways. Models can't change
+the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a question.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Domains per list | 200 |
+| Questions per command | 8; after that, other domains are refused without asking |
+| Connections at once, per command | 128 |
+| Waiting for an answer | 15 minutes, then refused |
+
+- An allowed domain is trusted with whatever a command sends it. `*.example.com` also
+  covers subdomains you don't control on a site that hosts other people's content (such as
+  `*.github.io`); prefer exact domains.
+- The proxy checks the domain the command asked for. It doesn't look inside encrypted
+  traffic, so it can't stop a server on an allowed domain from passing requests on
+  elsewhere (as some content delivery networks can).
+- Only TCP through the proxy: no UDP, `ping` or direct DNS lookups.
+- On macOS, HTTPS certificate checks go through the system's trust services, which run
+  outside the sandbox and can contact Apple to check a certificate.
+- On Windows, the sandbox can't limit a command with network access to the proxy's port:
+  such a command can also connect to services running on this computer, and possibly to
+  devices on your local network. With network *Off* it reaches neither.
+- Other programs on this computer can connect to a command's proxy while it runs; they are
+  held to the same rules, and their requests can show questions in the chat.
+- Commands run [without a sandbox](#commands) don't go through the proxy: they reach the
+  network like any program you run.
 
 ### Charts
 
@@ -1092,7 +1191,9 @@ agent is told the run is unattended and not to wait for answers. If you have the
 you see the run live and can answer its approval prompts.
 
 **Limits.** Schedules fire only while the app is open. A tool that needs approval is denied
-after 15 minutes if nobody answers. No OS notifications yet.
+after 15 minutes if nobody answers. Commands in a scheduled run never ask about a domain:
+they reach only the allowed domains (see [Network for commands](#network-for-commands)).
+No OS notifications yet.
 
 ---
 
@@ -1149,6 +1250,10 @@ example `debug`) adds diagnostics on stderr; without it only warnings are shown.
   when stdin and stderr are both terminals and `--json` isn't used; otherwise the call is
   denied immediately and named on stderr. There is no *Always allow* on the command line.
   A prompt whose arguments are too long to show in full says how much is hidden.
+- **Network.** A command that tries a domain no list covers (with *Network* set to ask)
+  prompts on the same terminal, **y** allowing it for the rest of the reply; without a
+  terminal, or with `--json`, it is refused at once and named on stderr (see [Network for
+  commands](#network-for-commands)).
 - **Configuration is read-only.** `providers.json`, `mcp.json` and `settings.json` are never
   written, so the command line can't undo a change made in the app meanwhile; servers,
   permissions and settings are edited in the app. App settings such as *Share environment

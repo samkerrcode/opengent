@@ -393,3 +393,18 @@ pub fn resolve_tool_approval(
         .coordinator
         .resolve_approval(run_id, &call_id, decision)
 }
+
+/// The user's answer to a question a running tool call asked (may a command reach a
+/// domain). Returns false if it is no longer open (answered, timed out, the call ended).
+#[tauri::command]
+pub fn resolve_tool_ask(
+    state: State<'_, AppState>,
+    run_id: RunId,
+    ask_id: String,
+    decision: ApprovalDecision,
+) -> bool {
+    state
+        .services
+        .coordinator
+        .resolve_ask(run_id, &ask_id, decision)
+}

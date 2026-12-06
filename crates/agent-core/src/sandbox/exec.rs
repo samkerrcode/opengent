@@ -20,11 +20,82 @@ use tokio_util::sync::CancellationToken;
 use super::{Confined, Launch, Started};
 
 /// How long a command may run and how much of its output is kept.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub timeout: Duration,
     /// Bytes of output kept: the first ~40% and the last ~60%; the middle is dropped.
     pub max_output: usize,
+    /// Time that doesn't count toward `timeout` (the command waits on the user).
+    pub pause: Option<Arc<Pause>>,
+}
+
+/// While anything holds it, a command's timeout stands still: the network proxy holds it
+/// while the user decides whether the command may reach a domain, so a slow answer doesn't
+/// time the command out.
+#[derive(Debug, Default)]
+pub struct Pause(Mutex<PauseState>);
+
+#[derive(Debug, Default)]
+struct PauseState {
+    holders: usize,
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl Pause {
+    /// Pauses the clock until the guard is dropped (holds nest).
+    pub fn hold(self: &Arc<Self>) -> PauseGuard {
+        let mut s = self.0.lock().expect("pause lock");
+        if s.holders == 0 {
+            s.since = Some(Instant::now());
+        }
+        s.holders += 1;
+        PauseGuard(self.clone())
+    }
+
+    /// Time paused so far, and whether the clock is paused now.
+    pub(crate) fn paused(&self) -> (Duration, bool) {
+        let s = self.0.lock().expect("pause lock");
+        let current = s.since.map_or(Duration::ZERO, |t| t.elapsed());
+        (s.total + current, s.holders > 0)
+    }
+}
+
+/// Keeps a [`Pause`] held.
+pub struct PauseGuard(Arc<Pause>);
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        let mut s = self.0 .0.lock().expect("pause lock");
+        s.holders -= 1;
+        if s.holders == 0 {
+            if let Some(since) = s.since.take() {
+                s.total += since.elapsed();
+            }
+        }
+    }
+}
+
+/// How often a paused clock is looked at again.
+const PAUSED_POLL: Duration = Duration::from_millis(200);
+
+/// Resolves once `limits.timeout` has passed since `started`, not counting paused time.
+async fn expired(started: Instant, limits: &Limits) {
+    let Some(pause) = &limits.pause else {
+        return tokio::time::sleep_until((started + limits.timeout).into()).await;
+    };
+    loop {
+        let (paused, now) = pause.paused();
+        if now {
+            tokio::time::sleep(PAUSED_POLL).await;
+            continue;
+        }
+        let deadline = started + limits.timeout + paused;
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline.into()).await;
+    }
 }
 
 /// How a command ended.
@@ -87,12 +158,15 @@ const PASS_THROUGH: &[&str] = &[
     "ALLUSERSPROFILE",
 ];
 
-/// Lines PowerShell runs before the command: no progress records on the error stream, and
-/// UTF-8 both ways through the pipe.
+/// Lines PowerShell runs before the command: no progress records on the error stream,
+/// UTF-8 both ways through the pipe, and the command's proxy (if it has one) for .NET's web
+/// requests (`Invoke-WebRequest` and the like), which don't read `HTTPS_PROXY` in Windows
+/// PowerShell.
 #[cfg(windows)]
 const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
     [Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
-    $OutputEncoding = [Text.Encoding]::UTF8\n";
+    $OutputEncoding = [Text.Encoding]::UTF8\n\
+    if ($env:HTTPS_PROXY) { [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY) }\n";
 /// Exit with the failing native program's code (or 1) when the last statement failed, as
 /// `bash -c` would.
 #[cfg(windows)]
@@ -357,7 +431,7 @@ pub(super) async fn run(
             Ok(exit) => Ended::Exit(exit),
             Err(e) => Ended::Failed(e),
         },
-        _ = tokio::time::sleep(limits.timeout) => Ended::Exit(Exit::TimedOut),
+        _ = expired(started, &limits) => Ended::Exit(Exit::TimedOut),
     };
     // Stop whatever is left: everything on a timeout or cancellation, background processes
     // otherwise.
@@ -545,6 +619,7 @@ mod tests {
         Limits {
             timeout: Duration::from_secs(secs),
             max_output: 20_000,
+            pause: None,
         }
     }
 
@@ -844,6 +919,58 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn a_paused_clock_holds_the_timeout_off() {
+        // The command outlasts its timeout only by the time the clock was paused.
+        let pause = Arc::new(Pause::default());
+        let guard = pause.hold();
+        let held = pause.hold();
+        drop(held);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            drop(guard);
+        });
+        let out = sh(
+            pick(
+                "sleep 3; echo done",
+                "Start-Sleep -Seconds 3; Write-Output done",
+            ),
+            Limits {
+                timeout: Duration::from_secs(2),
+                max_output: 1_000,
+                pause: Some(pause.clone()),
+            },
+        )
+        .await;
+        if cfg!(windows) && out.exit == Exit::TimedOut {
+            // A cold PowerShell can take longer than the pause to start; nothing to learn.
+            return;
+        }
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(
+            pause.paused().1,
+            "the guard is held for longer than the command"
+        );
+        release.await.unwrap();
+        let (total, held) = pause.paused();
+        assert!(total >= Duration::from_secs(4) && !held, "{total:?} {held}");
+
+        // Without a pause, the same command times out.
+        let out = sh(
+            pick(
+                "sleep 3; echo done",
+                "Start-Sleep -Seconds 3; Write-Output done",
+            ),
+            Limits {
+                timeout: Duration::from_millis(500),
+                max_output: 1_000,
+                pause: Some(Arc::new(Pause::default())),
+            },
+        )
+        .await;
+        assert_eq!(out.exit, Exit::TimedOut, "{}", report(&out));
     }
 
     #[tokio::test]

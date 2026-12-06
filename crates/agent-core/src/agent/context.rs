@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::environment::EnvContext;
 use crate::config::product;
 use crate::domain::{ContentBlock, Message, Role};
-use crate::native::{ArtifactsBrief, BuiltinBrief, NativeBrief};
+use crate::native::{ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 use crate::providers::CompletionRequest;
 
 /// Bump whenever the system prompt text changes; it is part of the cache key.
@@ -213,23 +213,60 @@ pub fn tools_prompt(
     s
 }
 
-/// What sandboxed commands can reach, and how a refusal reads on this platform.
+/// What sandboxed commands can reach on disk, and how a refusal reads on this platform.
 #[cfg(not(windows))]
 const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
     `workdir`) in a sandbox: they can read system programs and libraries, the workspace and \
-    granted folders, write only to the workspace and read-write folders, and have no network \
-    access (downloads and package installs fail). `~` and `$HOME` are a private folder in the \
-    workspace, not the user's home. Anything else fails with \"Operation not permitted\"; \
-    don't retry it another way. Prefer the file tools for reading and editing files.";
+    granted folders, and write only to the workspace and read-write folders. `~` and `$HOME` \
+    are a private folder in the workspace, not the user's home. Anything else fails with \
+    \"Operation not permitted\"; don't retry it another way. Prefer the file tools for \
+    reading and editing files.";
 #[cfg(windows)]
 const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
     `workdir`) in a sandbox: they can read Windows and the programs installed for all users, \
-    the workspace and granted folders, write only to the workspace and read-write folders, and \
-    have no network access (downloads and package installs fail). Programs installed only for \
-    the user (under their AppData or home folder) can't run. `~`, `$HOME` and \
-    `$env:USERPROFILE` are a private folder in the workspace, not the user's home. Anything \
-    else fails with \"Access is denied\" or a similar access error; don't retry it another \
-    way. Prefer the file tools for reading and editing files.";
+    the workspace and granted folders, and write only to the workspace and read-write folders. \
+    Programs installed only for the user (under their AppData or home folder) can't run. `~`, \
+    `$HOME` and `$env:USERPROFILE` are a private folder in the workspace, not the user's home. \
+    Anything else fails with \"Access is denied\" or a similar access error; don't retry it \
+    another way. Prefer the file tools for reading and editing files.";
+
+/// Allowed domains listed in the system prompt; the rest are counted.
+const PROMPT_DOMAINS: usize = 30;
+
+/// What sandboxed commands can reach on the network.
+fn network_sentence(network: Option<&NetworkBrief>) -> String {
+    let Some(n) = network else {
+        return " Commands have no network access: downloads and package installs fail.".into();
+    };
+    let mut s = String::from(
+        " Commands reach the network only through a proxy (already set in `HTTP_PROXY` and \
+         `HTTPS_PROXY`), for HTTP and HTTPS to allowed domains; no DNS lookups, SSH or other \
+         protocols, and never local or private network addresses.",
+    );
+    if n.allowed.is_empty() {
+        s.push_str(" No domains are allowed yet.");
+    } else {
+        let shown: Vec<&str> = n
+            .allowed
+            .iter()
+            .take(PROMPT_DOMAINS)
+            .map(String::as_str)
+            .collect();
+        s.push_str(&format!(" Allowed domains: {}", shown.join(", ")));
+        if n.allowed.len() > PROMPT_DOMAINS {
+            s.push_str(&format!(", +{} more", n.allowed.len() - PROMPT_DOMAINS));
+        }
+        s.push('.');
+    }
+    s.push_str(if n.asks {
+        " For any other domain the user is asked while the command waits; if they deny it, \
+         don't try it again."
+    } else {
+        " Other domains are refused; if the task needs one, ask the user to allow it (⚒ Tools \
+         menu → Native tools → Network)."
+    });
+    s
+}
 
 /// How the built-in file tools address files, and which folders this run may use.
 fn builtin_section(b: &NativeBrief) -> String {
@@ -264,7 +301,10 @@ fn builtin_section(b: &NativeBrief) -> String {
          files.",
     );
     match b.commands {
-        Some(true) => s.push_str(SANDBOXED_COMMANDS),
+        Some(true) => {
+            s.push_str(SANDBOXED_COMMANDS);
+            s.push_str(&network_sentence(b.network.as_ref()));
+        }
         Some(false) => s.push_str(
             "\n`run_command` runs shell commands in the workspace (or `workdir`) with the \
              user's own permissions: it is not sandboxed, so the folder limits above don't \
@@ -1342,6 +1382,7 @@ mod tests {
                 tool_count: 4,
                 disabled: vec!["write_file".into()],
                 commands: None,
+                network: None,
             }),
             artifacts: None,
         };
@@ -1394,6 +1435,40 @@ mod tests {
             "Operation not permitted"
         };
         assert!(confined.contains("not the user's home") && confined.contains(denial));
+        assert!(confined.contains("no network access"), "{confined}");
+        let networked = |allowed: Vec<String>, asks| BuiltinBrief {
+            native: Some(NativeBrief {
+                commands: Some(true),
+                network: Some(NetworkBrief { allowed, asks }),
+                ..NativeBrief::default()
+            }),
+            artifacts: None,
+        };
+        let asking = tools_prompt(
+            &[],
+            Some(&networked(
+                vec!["github.com".into(), "*.npmjs.org".into()],
+                true,
+            )),
+            false,
+        );
+        assert!(!asking.contains("no network access"), "{asking}");
+        assert!(
+            asking.contains("Allowed domains: github.com, *.npmjs.org."),
+            "{asking}"
+        );
+        assert!(
+            asking.contains("the user is asked while the command waits"),
+            "{asking}"
+        );
+        let many: Vec<String> = (0..35).map(|i| format!("d{i}.example.com")).collect();
+        let listed = tools_prompt(&[], Some(&networked(many, false)), false);
+        assert!(listed.contains("d29.example.com, +5 more.") && !listed.contains("d30."));
+        assert!(listed.contains("Other domains are refused"), "{listed}");
+        assert!(tools_prompt(&[], Some(&networked(vec![], false)), false)
+            .contains("No domains are allowed yet."));
+        // Unsandboxed commands aren't held to a proxy: nothing is said about one.
+        assert!(!open.contains("proxy"));
         // Every variant says how to get access to another folder.
         let files_only = tools_prompt(
             &[],

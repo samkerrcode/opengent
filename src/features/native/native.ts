@@ -1,6 +1,14 @@
 // Built-in native tools as the UI sees them. Rust (`agent-core/src/native`) owns them and
 // enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
-import type { NativeToolsSettings, NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+import type {
+  CommandNetwork,
+  NativeToolsSettings,
+  NativeToolsStatus,
+  ScopedServerView,
+  ToolCallInfo,
+  ToolInfo,
+  ToolPolicy,
+} from "$lib/ipc/commands";
 
 /** Reserved server id of the built-in tools in chat overrides and agent access. */
 export const NATIVE_SERVER_ID = "builtin:native";
@@ -31,6 +39,24 @@ export function unsandboxedCall(
   status: Pick<NativeToolsStatus, "name" | "sandbox"> | null,
 ): boolean {
   return isBuiltinCall(call, status) && call.tool === RUN_COMMAND && commandsUnsandboxed(status);
+}
+
+/** What commands may reach on the network here: `unsandboxed` (no sandbox: nothing holds
+ * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one:
+ * no network), else the mode from Settings. `null` until the status is known. */
+export type NetworkState = "unsandboxed" | "unavailable" | CommandNetwork;
+
+export function networkState(status: Pick<NativeToolsStatus, "sandbox"> | null, mode: CommandNetwork | undefined): NetworkState | null {
+  if (!status || !mode) return null;
+  if (!status.sandbox.enforced) return "unsandboxed";
+  if (!status.sandbox.network) return "unavailable";
+  return mode;
+}
+
+/** A host as a question names it: the port only when it isn't HTTP's or HTTPS's (an IPv6
+ * address already comes in brackets). */
+export function hostLabel(host: string, port: number): string {
+  return port === 80 || port === 443 ? host : `${host}:${port}`;
 }
 
 /** What the permission helpers need from a tool server (an MCP server view or the built-ins). */

@@ -43,7 +43,8 @@ matter:
 | **Secrets** | Any path that leaks an API key, token, or secret env/header value to the webview, logs, SQLite, `mcp.json`, or an unintended endpoint. Secrets should only ever exist in the OS keychain and in Rust memory. |
 | **Tool permissions** | Bypassing *Always allow / Ask / Block* enforcement: a tool running without the approval it requires, a blocked tool reaching the model, or an *Always allow* grant surviving a change to the tool's definition. |
 | **Process spawning** | Starting or changing a stdio MCP server without the native confirmation dialog, environment leakage beyond the allow-list, or child processes outliving their connection. |
-| **Commands** | `run_command` offered or run while native tools are off, while it is disabled in Settings, the chat or the agent, or while no sandbox enforces it and *Run commands without a sandbox* is off; that switch turned on without the native confirmation dialog (from the webview, a settings write or the command line); a command running without the approval its permission requires; an enforcing sandbox silently falling back to an unsandboxed launch; a sandboxed command reading or writing outside what [the macOS sandbox](docs/features.md#the-macos-sandbox) or [the Windows sandbox](docs/features.md#the-windows-sandbox) allows — your home folder, the app's data folder outside its own workspace, a folder that isn't granted, a read-only folder's contents (writes), or the network — or escaping it through a process it starts, a link, or a system service; on Windows, a command run with the SDK's ACL-changing fallback (any change to a host folder's permissions) instead of being refused; app environment variables (API keys, tokens, anything beyond the documented allow-list) reaching a command; or a command's processes outliving its timeout, cancellation or end — except one that detaches itself from its process group. |
+| **Commands** | `run_command` offered or run while native tools are off, while it is disabled in Settings, the chat or the agent, or while no sandbox enforces it and *Run commands without a sandbox* is off; that switch turned on without the native confirmation dialog (from the webview, a settings write or the command line); a command running without the approval its permission requires; an enforcing sandbox silently falling back to an unsandboxed launch; a sandboxed command reading or writing outside what [the macOS sandbox](docs/features.md#the-macos-sandbox) or [the Windows sandbox](docs/features.md#the-windows-sandbox) allows — your home folder, the app's data folder outside its own workspace, a folder that isn't granted, a read-only folder's contents (writes), or the network other than through its own proxy — or escaping it through a process it starts, a link, or a system service; on Windows, a command run with the SDK's ACL-changing fallback (any change to a host folder's permissions) instead of being refused; app environment variables (API keys, tokens, anything beyond the documented allow-list) reaching a command; or a command's processes outliving its timeout, cancellation or end — except one that detaches itself from its process group. |
+| **Command network** | A sandboxed command reaching a host its [network rules](docs/features.md#network-for-commands) don't allow: a domain on no allowed list or answered *Deny*, a blocked domain (whatever any list says), any domain while network access is *Off*; a DNS lookup made for a domain before it was allowed; the proxy connecting to a non-public address (loopback, private, link-local or cloud metadata, other special-purpose ranges, or an IPv6 form embedding one) even for an allowed name; a question shown or answered for a run nobody watches (scheduled, piped or `--json`) instead of a refusal; an answer reaching another run, call or question; a domain saved to a list without the user adding it or choosing *Always allow*; or a model or webview changing a list or the mode other than through the user's own action in Settings or the ⚒ Tools menu. |
 | **Webview** | Escaping the CSP or capability set to get shell, filesystem, or network access from the UI. |
 | **Network** | Plain HTTP accepted for a non-loopback host, redirects followed on provider or remote MCP connections, or TLS verification bypassed without the user choosing it. |
 | **Dependencies** | A known vulnerability in a pinned dependency that is reachable from OpenGent. |
@@ -83,6 +84,21 @@ matter:
   not apply to it; a prompt-injected command is the main risk, and approval (*Ask*, the
   default for this tool) is the safeguard. A process that detaches from its process group
   (Unix `setsid`, for example) can outlive the command.
+- What an allowed domain receives. The proxy checks the domain and port a command asks for,
+  not what it sends: anything a command can read can go to an allowed domain, including,
+  with a wildcard, to subdomains someone else controls. It doesn't inspect TLS (the SNI or
+  the HTTP `Host` inside it), so a server or CDN on an allowed domain forwarding requests
+  elsewhere is out of its view. Answers in a chat cover the rest of that reply.
+- What else can reach a command's proxy: it listens on `127.0.0.1` for as long as the
+  command runs, so another local program can use it, under the same rules, and cause
+  questions in the chat (it needs code already running as you).
+- What the platform does on a command's behalf: on macOS, HTTPS certificate checks run in
+  the system's trust services outside the sandbox, which may contact Apple (revocation, for
+  example). On Windows, the BaseContainer can't be limited to one loopback port: a command
+  with network access can reach any service listening on this computer and possibly the
+  local network (Windows' private-network capability), though not the internet directly; with
+  network access *Off* it reaches nothing. Limiting it to the proxy needs the proxy to run
+  under an AppContainer identity, which is planned hardening.
 - Native tools inside what you granted: a read-write folder (and the workspace) can be
   changed or overwritten by the model as permitted, and file contents tools read go to the
   model provider. Another local program swapping a granted folder's contents for a symlink

@@ -1,0 +1,958 @@
+//! The HTTP proxy a sandboxed command reaches the network through, one per command.
+//!
+//! It listens on `127.0.0.1` on a port of its own; the sandbox lets the command connect to
+//! that port and nothing else, and the command's environment points `HTTP_PROXY` /
+//! `HTTPS_PROXY` at it. It takes one request per connection:
+//! - `CONNECT host:port` (HTTPS and any other TLS): checked, connected, then the bytes are
+//!   relayed both ways untouched;
+//! - an absolute-form request (`GET http://host/path HTTP/1.1`): checked, connected, sent on
+//!   in origin form with the hop-by-hop headers dropped, `Host` set to the target and
+//!   `Connection: close`, then relayed.
+//!
+//! Every target is decided by the [`Gate`] before anything is resolved, since a DNS lookup
+//! of a name can itself carry data out. The answer is kept for the rest of the command, and
+//! requests for a target being decided wait for that one answer (and the command's timeout
+//! stands still meanwhile: the gate may be asking the user). An allowed name is then
+//! resolved and only its public addresses ([`super::network::is_public`]) are tried; the
+//! connection goes to the address that was checked, so a name that resolves differently a
+//! moment later can't redirect it. Refusals are answered with `403` (`502` when the target
+//! can't be reached) and a plain-text reason, and recorded in a [`Report`] for the
+//! command's result. Stopping the proxy closes every connection it holds.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use super::exec::Pause;
+use super::network::{is_public, Host, Target};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Longest request head (request line and headers) accepted.
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADERS: usize = 100;
+/// How long a client has to send its request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Addresses tried for one name.
+const MAX_ADDRESSES: usize = 4;
+/// Connections one proxy holds at once; more are closed straight away.
+const MAX_CONNECTIONS: usize = 128;
+/// Targets one proxy keeps a decision for; past this, new targets are refused.
+const MAX_TARGETS: usize = 256;
+/// Entries kept in each list of a [`Report`].
+const MAX_REPORTED: usize = 50;
+
+/// Why a request wasn't let through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// On the blocked domains in Settings.
+    Blocked,
+    /// Not on the allowed domains, and nobody was asked.
+    NotAllowed,
+    /// The user was asked and said no.
+    UserDenied,
+    /// The user was asked and didn't answer before the command or reply ended or the
+    /// question timed out.
+    NoAnswer,
+    /// The command asked for more domains than one command may ask about.
+    TooMany,
+    /// Allowed, but the name resolves only to local or private addresses.
+    PrivateAddress,
+    /// Allowed, but it doesn't resolve or no address took the connection.
+    Unreachable,
+}
+
+impl Refusal {
+    /// Why, as the end of a sentence ("… was blocked: <reason>").
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Blocked => "it is on the blocked domains in Settings",
+            Self::NotAllowed => "it isn't on the allowed domains",
+            Self::UserDenied => "the user denied it",
+            Self::NoAnswer => "the user didn't answer when asked to allow it",
+            Self::TooMany => "the command asked for too many domains",
+            Self::PrivateAddress => {
+                "it resolves only to local or private network addresses, which commands \
+                 can never reach"
+            }
+            Self::Unreachable => "it couldn't be resolved or connected to",
+        }
+    }
+
+    /// The `X-Proxy-Error` value.
+    fn code(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::NotAllowed => "not-allowed",
+            Self::UserDenied => "denied",
+            Self::NoAnswer => "no-answer",
+            Self::TooMany => "too-many",
+            Self::PrivateAddress => "private-address",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// Decides whether a command may reach a target. Asked once per target per proxy, before
+/// any DNS lookup; it may take its time (ask the user).
+pub trait Gate: Send + Sync {
+    fn check<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<(), Refusal>>;
+}
+
+/// Where the proxy connects: name resolution and which addresses may be used. Tests swap it
+/// for one that resolves made-up names to local servers.
+pub trait Upstream: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>>;
+
+    fn permitted(&self, ip: IpAddr) -> bool {
+        is_public(ip)
+    }
+}
+
+/// The system resolver, and public addresses only.
+pub struct SystemUpstream;
+
+impl Upstream for SystemUpstream {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+        Box::pin(async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) })
+    }
+}
+
+/// What a command's requests met, for its result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Targets connected to, each once.
+    pub reached: Vec<Target>,
+    /// Targets refused, each once with its first refusal.
+    pub refused: Vec<(Target, Refusal)>,
+    /// Requests that weren't valid proxy requests.
+    pub malformed: u32,
+}
+
+/// A running proxy. Dropping it stops it too, without waiting.
+pub struct Proxy {
+    port: u16,
+    stop: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+    shared: Arc<Shared>,
+}
+
+/// A target's decision, made once and shared by the requests waiting for it.
+type Decision = Arc<OnceCell<Result<(), Refusal>>>;
+
+struct Shared {
+    gate: Arc<dyn Gate>,
+    upstream: Arc<dyn Upstream>,
+    pause: Arc<Pause>,
+    decisions: Mutex<HashMap<Target, Decision>>,
+    report: Mutex<Report>,
+}
+
+impl Proxy {
+    /// Listens on `127.0.0.1` on a free port.
+    pub async fn start(gate: Arc<dyn Gate>, upstream: Arc<dyn Upstream>) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            gate,
+            upstream,
+            pause: Arc::new(Pause::default()),
+            decisions: Mutex::new(HashMap::new()),
+            report: Mutex::new(Report::default()),
+        });
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, shared.clone(), stop.clone()));
+        Ok(Self {
+            port,
+            stop,
+            task: Some(task),
+            shared,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The URL commands are given (`HTTP_PROXY` and the like).
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Held while a target is being decided: the command's timeout stands still.
+    pub fn pause(&self) -> Arc<Pause> {
+        self.shared.pause.clone()
+    }
+
+    /// Stops listening, closes every connection, and returns what the requests met.
+    pub async fn stop(mut self) -> Report {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        self.shared.report.lock().expect("report lock").clone()
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+async fn serve(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
+    let mut connections = JoinSet::new();
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let shared = shared.clone();
+                    connections.spawn(async move {
+                        let _permit = permit;
+                        handle(stream, &shared).await;
+                    });
+                }
+                // Out of file descriptors and the like: don't spin.
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            },
+        }
+    }
+    connections.shutdown().await;
+}
+
+async fn handle(mut client: TcpStream, shared: &Shared) {
+    let _ = client.set_nodelay(true);
+    let head = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(HeadError::TooLarge)) => {
+            shared.malformed();
+            return reply(
+                &mut client,
+                431,
+                "Request Header Fields Too Large",
+                "bad-request",
+                "The request head is too large.",
+            )
+            .await;
+        }
+        // Closed, failed or too slow: nothing worth answering.
+        _ => return,
+    };
+    let request = match parse(&head.bytes) {
+        Ok(r) => r,
+        Err(message) => {
+            shared.malformed();
+            return reply(&mut client, 400, "Bad Request", "bad-request", &message).await;
+        }
+    };
+    let target = request.target.clone();
+    let result = match shared.decide(&target).await {
+        Ok(()) => shared.connect(&target).await,
+        Err(refusal) => Err(refusal),
+    };
+    let mut upstream = match result {
+        Ok(upstream) => upstream,
+        Err(refusal) => {
+            shared.refused(&target, refusal);
+            let (status, phrase) = if refusal == Refusal::Unreachable {
+                (502, "Bad Gateway")
+            } else {
+                (403, "Forbidden")
+            };
+            let message = format!(
+                "The command sandbox's network rules blocked {target}: {}.",
+                refusal.reason()
+            );
+            return reply(&mut client, status, phrase, refusal.code(), &message).await;
+        }
+    };
+    shared.reached(&target);
+    let _ = upstream.set_nodelay(true);
+    let sent = match &request.forward {
+        None => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+        }
+        Some(head) => upstream.write_all(head).await,
+    };
+    // Whatever the client sent after its head (a TLS hello, a request body) goes on first.
+    if sent.is_err() || upstream.write_all(&head.rest).await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+}
+
+impl Shared {
+    /// The gate's answer for `target`, asked once; requests for a target being decided wait
+    /// for the same answer, with the command's clock paused.
+    async fn decide(&self, target: &Target) -> Result<(), Refusal> {
+        let cell = {
+            let mut decisions = self.decisions.lock().expect("decisions lock");
+            if !decisions.contains_key(target) && decisions.len() >= MAX_TARGETS {
+                return Err(Refusal::TooMany);
+            }
+            decisions.entry(target.clone()).or_default().clone()
+        };
+        if let Some(decided) = cell.get() {
+            return *decided;
+        }
+        let _paused = self.pause.hold();
+        *cell.get_or_init(|| self.gate.check(target)).await
+    }
+
+    /// A connection to one of `target`'s permitted addresses.
+    async fn connect(&self, target: &Target) -> Result<TcpStream, Refusal> {
+        let addresses = match &target.host {
+            Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
+            Host::Name(name) => {
+                match tokio::time::timeout(
+                    RESOLVE_TIMEOUT,
+                    self.upstream.resolve(name, target.port),
+                )
+                .await
+                {
+                    Ok(Ok(addresses)) => addresses,
+                    _ => return Err(Refusal::Unreachable),
+                }
+            }
+        };
+        if addresses.is_empty() {
+            return Err(Refusal::Unreachable);
+        }
+        let permitted: Vec<SocketAddr> = addresses
+            .into_iter()
+            .filter(|a| self.upstream.permitted(a.ip()))
+            .collect();
+        if permitted.is_empty() {
+            return Err(Refusal::PrivateAddress);
+        }
+        for address in permitted.iter().take(MAX_ADDRESSES) {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
+            {
+                return Ok(stream);
+            }
+        }
+        Err(Refusal::Unreachable)
+    }
+
+    fn refused(&self, target: &Target, refusal: Refusal) {
+        let mut report = self.report.lock().expect("report lock");
+        if report.refused.len() < MAX_REPORTED && !report.refused.iter().any(|(t, _)| t == target) {
+            report.refused.push((target.clone(), refusal));
+        }
+    }
+
+    fn reached(&self, target: &Target) {
+        let mut report = self.report.lock().expect("report lock");
+        if report.reached.len() < MAX_REPORTED && !report.reached.contains(target) {
+            report.reached.push(target.clone());
+        }
+    }
+
+    fn malformed(&self) {
+        let mut report = self.report.lock().expect("report lock");
+        report.malformed = report.malformed.saturating_add(1);
+    }
+}
+
+/// A plain-text answer, then the connection is closed.
+async fn reply(client: &mut TcpStream, status: u16, phrase: &str, code: &str, message: &str) {
+    let body = format!("{message}\n");
+    let response = format!(
+        "HTTP/1.1 {status} {phrase}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\nX-Proxy-Error: {code}\r\n\r\n{body}",
+        body.len()
+    );
+    if client.write_all(response.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = client.shutdown().await;
+    // Closing with unread input resets the connection, which can discard the answer
+    // before the client reads it: take what's left (a body, an oversized head) first.
+    let mut sink = [0u8; 4096];
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut left: usize = 256 * 1024;
+        while left > 0 {
+            match client.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => left = left.saturating_sub(n),
+            }
+        }
+    })
+    .await;
+}
+
+/// A request head and whatever arrived after it.
+struct Head {
+    bytes: Vec<u8>,
+    rest: Vec<u8>,
+}
+
+enum HeadError {
+    TooLarge,
+    Closed,
+}
+
+impl From<io::Error> for HeadError {
+    fn from(_: io::Error) -> Self {
+        Self::Closed
+    }
+}
+
+async fn read_head(stream: &mut TcpStream) -> Result<Head, HeadError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(HeadError::Closed);
+        }
+        let from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(at) = find(&buf[from..], b"\r\n\r\n") {
+            let end = from + at + 4;
+            if end > MAX_HEAD {
+                return Err(HeadError::TooLarge);
+            }
+            let rest = buf.split_off(end);
+            return Ok(Head { bytes: buf, rest });
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(HeadError::TooLarge);
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A parsed proxy request.
+#[derive(Debug)]
+struct Request {
+    target: Target,
+    /// The head to send on (absolute-form requests); `None` for `CONNECT`.
+    forward: Option<Vec<u8>>,
+}
+
+/// Headers that belong to one connection, not the request (plus `Host`, which is set from
+/// the target). `Transfer-Encoding` stays: the body is relayed as it is.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+    "host",
+];
+
+/// Parses a request head (ending in an empty line). Strict: lines end in CRLF, no line
+/// folding, no control characters, token header names, HTTP/1.0 or 1.1 only.
+fn parse(head: &[u8]) -> Result<Request, String> {
+    // Without the empty line's CRLF and the last line's LF: every line then ends in CR.
+    let head = head
+        .strip_suffix(b"\n\r\n")
+        .ok_or("the request head doesn't end with an empty line")?;
+    let mut lines = head.split(|&b| b == b'\n').map(|l| {
+        l.strip_suffix(b"\r")
+            .filter(|l| !l.contains(&b'\r'))
+            .ok_or_else(|| "lines must end with CRLF".to_owned())
+    });
+    let request_line = lines.next().ok_or("the request is empty")??;
+    let request_line =
+        std::str::from_utf8(request_line).map_err(|_| "the request line isn't text")?;
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    let &[method, uri, version] = parts.as_slice() else {
+        return Err("the request line must be `METHOD target HTTP/1.1`".into());
+    };
+    if method.is_empty() || !method.bytes().all(is_token) {
+        return Err("the method isn't valid".into());
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err("only HTTP/1.0 and HTTP/1.1 are supported".into());
+    }
+    let mut headers: Vec<(&str, &[u8])> = Vec::new();
+    for line in lines {
+        let line = line?;
+        if headers.len() >= MAX_HEADERS {
+            return Err("too many headers".into());
+        }
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or("a header line has no `:`")?;
+        let name = std::str::from_utf8(&line[..colon]).map_err(|_| "a header name isn't text")?;
+        if name.is_empty() || !name.bytes().all(is_token) {
+            return Err("a header name isn't valid (folded lines aren't accepted)".into());
+        }
+        let value = trim_ows(&line[colon + 1..]);
+        if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(format!("the `{name}` header has control characters"));
+        }
+        headers.push((name, value));
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let target = Target::parse_authority(uri, None)?;
+        return Ok(Request {
+            target,
+            forward: None,
+        });
+    }
+    let lower = uri.get(..8).unwrap_or(uri).to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Err("send https:// requests through CONNECT".into());
+    }
+    let Some(rest) = uri.get(7..).filter(|_| lower.starts_with("http://")) else {
+        return Err(
+            "this is a proxy: send absolute http:// URLs, or CONNECT for anything else".into(),
+        );
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if authority.contains('@') {
+        return Err("URLs with a user name aren't accepted".into());
+    }
+    let target = Target::parse_authority(authority, Some(80))?;
+    let path = path.split('#').next().unwrap_or_default();
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err("the URL has spaces or control characters".into());
+    }
+
+    // Names listed in `Connection` are hop-by-hop too.
+    let mut listed: Vec<String> = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+    {
+        for name in String::from_utf8_lossy(value).split(',') {
+            listed.push(name.trim().to_ascii_lowercase());
+        }
+    }
+    let mut out = format!("{method} {path} {version}\r\n").into_bytes();
+    let host = if target.port == 80 {
+        target.host.to_string()
+    } else {
+        target.to_string()
+    };
+    out.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) || listed.contains(&lower) {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    Ok(Request {
+        target,
+        forward: Some(out),
+    })
+}
+
+fn is_token(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn trim_ows(mut v: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = v {
+        v = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = v {
+        v = rest;
+    }
+    v
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncBufReadExt;
+
+    /// Decides from a table; anything else is `NotAllowed`. Counts the checks it got.
+    pub(crate) struct TableGate {
+        pub table: Vec<(&'static str, Result<(), Refusal>)>,
+        pub delay: Duration,
+        pub checks: AtomicUsize,
+    }
+
+    impl TableGate {
+        pub(crate) fn new(table: Vec<(&'static str, Result<(), Refusal>)>) -> Self {
+            Self {
+                table,
+                delay: Duration::ZERO,
+                checks: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Gate for TableGate {
+        fn check<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<(), Refusal>> {
+            Box::pin(async move {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                let host = match &target.host {
+                    Host::Name(n) => n.clone(),
+                    Host::Ip(ip) => ip.to_string(),
+                };
+                self.table
+                    .iter()
+                    .find(|(h, _)| *h == host)
+                    .map_or(Err(Refusal::NotAllowed), |(_, r)| *r)
+            })
+        }
+    }
+
+    /// Resolves made-up names; loopback counts as permitted so tests can use local servers.
+    pub(crate) struct FakeUpstream(pub HashMap<&'static str, Vec<IpAddr>>);
+
+    impl Upstream for FakeUpstream {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<Vec<SocketAddr>>> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .get(host)
+                    .map(|ips| ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+                    .unwrap_or_default())
+            })
+        }
+
+        fn permitted(&self, ip: IpAddr) -> bool {
+            ip.is_loopback() || is_public(ip)
+        }
+    }
+
+    /// A server on loopback that answers each connection with what it received: a plain
+    /// HTTP response whose body is the request head (HTTP mode), or an echo of every byte.
+    pub(crate) async fn origin(http: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    if http {
+                        let Ok(head) = read_head(&mut s).await else {
+                            return;
+                        };
+                        let body = head.bytes;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&body).await;
+                    } else {
+                        let (mut r, mut w) = s.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn loopback() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+
+    async fn proxy(gate: TableGate) -> (Proxy, Arc<TableGate>) {
+        let gate = Arc::new(gate);
+        let upstream = FakeUpstream(HashMap::from([
+            ("allowed.test", vec![loopback()]),
+            ("private.test", vec!["10.0.0.1".parse().unwrap()]),
+            ("mixed.test", vec!["10.0.0.1".parse().unwrap(), loopback()]),
+            ("nowhere.test", vec![]),
+        ]));
+        let p = Proxy::start(gate.clone(), Arc::new(upstream))
+            .await
+            .unwrap();
+        (p, gate)
+    }
+
+    /// Sends `request` to the proxy; the status line, the headers and the rest.
+    async fn send(port: u16, request: &[u8]) -> (String, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (head.to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn connect_tunnels_to_an_allowed_host() {
+        let echo = origin(false).await;
+        let (p, _) = proxy(TableGate::new(vec![("allowed.test", Ok(()))])).await;
+        let mut s = TcpStream::connect(("127.0.0.1", p.port())).await.unwrap();
+        // The first bytes of the tunnel arrive with the request, as TLS clients send them.
+        s.write_all(
+            format!("CONNECT allowed.test:{echo} HTTP/1.1\r\nHost: allowed.test\r\n\r\nping")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let Ok(head) = read_head(&mut s).await else {
+            panic!("no answer")
+        };
+        assert_eq!(head.bytes, b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let mut got = head.rest;
+        while got.len() < 4 {
+            let mut more = [0u8; 4];
+            let n = s.read(&mut more).await.unwrap();
+            assert!(n > 0, "the tunnel closed");
+            got.extend_from_slice(&more[..n]);
+        }
+        assert_eq!(got, b"ping");
+        let mut got = [0u8; 4];
+        s.write_all(b"pong").await.unwrap();
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong");
+        // Stopping closes the tunnel.
+        let report = p.stop().await;
+        let mut rest = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest))
+            .await
+            .expect("the tunnel stayed open")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert_eq!(
+            report.reached,
+            vec![Target::parse_authority(&format!("allowed.test:{echo}"), None).unwrap()]
+        );
+        assert!(report.refused.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_sent_on_in_origin_form() {
+        let http = origin(true).await;
+        let (p, _) = proxy(TableGate::new(vec![("allowed.test", Ok(()))])).await;
+        let (status, body) = send(
+            p.port(),
+            format!(
+                "POST http://Allowed.Test:{http}/a/b?c=1#frag HTTP/1.1\r\nHost: evil.test\r\n\
+                 Proxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\n\
+                 Connection: keep-alive, X-Secret\r\nX-Secret: 1\r\nX-Kept:  v \r\n\
+                 Content-Length: 4\r\n\r\nbody"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let lines: Vec<&str> = body.split("\r\n").collect();
+        assert_eq!(lines[0], "POST /a/b?c=1 HTTP/1.1");
+        assert_eq!(lines[1], format!("Host: allowed.test:{http}"));
+        assert!(lines.contains(&"X-Kept: v"), "{body}");
+        assert!(lines.contains(&"Content-Length: 4"), "{body}");
+        assert!(lines.contains(&"Connection: close"), "{body}");
+        for gone in ["Proxy-", "X-Secret", "keep-alive", "evil"] {
+            assert!(!body.contains(gone), "{gone} in {body}");
+        }
+        drop(p);
+    }
+
+    #[tokio::test]
+    async fn refusals_are_403s_with_a_reason_and_reported() {
+        let echo = origin(false).await;
+        let (p, _) = proxy(TableGate::new(vec![
+            ("allowed.test", Ok(())),
+            ("private.test", Ok(())),
+            ("mixed.test", Ok(())),
+            ("nowhere.test", Ok(())),
+            ("blocked.test", Err(Refusal::Blocked)),
+            ("127.0.0.1", Ok(())),
+        ]))
+        .await;
+        let (status, body) = send(p.port(), b"CONNECT denied.test:443 HTTP/1.1\r\n\r\n").await;
+        assert!(status.starts_with("HTTP/1.1 403 Forbidden"), "{status}");
+        assert!(status.contains("X-Proxy-Error: not-allowed"), "{status}");
+        assert!(
+            body.contains("denied.test:443") && body.contains("isn't on the allowed domains"),
+            "{body}"
+        );
+
+        let (status, _) = send(p.port(), b"GET http://blocked.test/ HTTP/1.1\r\n\r\n").await;
+        assert!(status.contains("X-Proxy-Error: blocked"), "{status}");
+
+        // Allowed by name, but every address is private.
+        let (status, body) = send(p.port(), b"CONNECT private.test:443 HTTP/1.1\r\n\r\n").await;
+        assert!(
+            status.contains("403") && status.contains("private-address"),
+            "{status}"
+        );
+        assert!(body.contains("local or private"), "{body}");
+        // An address literal is checked the same way, whatever the gate says.
+        let (status, _) = send(p.port(), b"CONNECT 10.1.2.3:443 HTTP/1.1\r\n\r\n").await;
+        assert!(status.contains("not-allowed"), "{status}");
+        let proxy_public = Proxy::start(
+            Arc::new(TableGate::new(vec![("127.0.0.1", Ok(()))])),
+            Arc::new(SystemUpstream),
+        )
+        .await
+        .unwrap();
+        let (status, _) = send(
+            proxy_public.port(),
+            format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(status.contains("private-address"), "{status}");
+        let (status, _) = send(
+            proxy_public.port(),
+            format!("CONNECT [::ffff:127.0.0.1]:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(
+            status.contains("private-address"),
+            "IPv4-mapped loopback is loopback: {status}"
+        );
+        drop(proxy_public);
+
+        // Only the permitted address of a mixed answer is used.
+        let (status, _) = send(
+            p.port(),
+            format!("CONNECT mixed.test:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, _) = send(p.port(), b"CONNECT nowhere.test:443 HTTP/1.1\r\n\r\n").await;
+        assert!(
+            status.starts_with("HTTP/1.1 502") && status.contains("unreachable"),
+            "{status}"
+        );
+
+        let report = p.stop().await;
+        let refused: Vec<String> = report
+            .refused
+            .iter()
+            .map(|(t, r)| format!("{t} {}", r.code()))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                "denied.test:443 not-allowed",
+                "blocked.test:80 blocked",
+                "private.test:443 private-address",
+                "10.1.2.3:443 not-allowed",
+                "nowhere.test:443 unreachable",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_are_400s() {
+        let (p, gate) = proxy(TableGate::new(vec![("allowed.test", Ok(()))])).await;
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: allowed.test\r\n\r\n"[..],
+            b"GET https://allowed.test/ HTTP/1.1\r\n\r\n",
+            b"GET http://user@allowed.test/ HTTP/1.1\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/2\r\n\r\n",
+            b"GET  http://allowed.test/ HTTP/1.1\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\nX: y\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\r\nX: a\rb\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\r\n folded\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\r\nX y: z\r\n\r\n",
+            b"GET http://allowed.test/ HTTP/1.1\r\nX: \x01\r\n\r\n",
+            b"CONNECT allowed.test HTTP/1.1\r\n\r\n",
+            b"CONNECT allowed.test:443:1 HTTP/1.1\r\n\r\n",
+            b"G(T http://allowed.test/ HTTP/1.1\r\n\r\n",
+        ] {
+            let (status, _) = send(p.port(), bad).await;
+            assert!(
+                status.starts_with("HTTP/1.1 400"),
+                "{}: {status}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let huge = format!(
+            "GET http://allowed.test/ HTTP/1.1\r\nX: {}\r\n\r\n",
+            "a".repeat(MAX_HEAD)
+        );
+        let (status, _) = send(p.port(), huge.as_bytes()).await;
+        assert!(status.starts_with("HTTP/1.1 431"), "{status}");
+        // Nothing malformed ever reached the gate.
+        assert_eq!(gate.checks.load(Ordering::SeqCst), 0);
+        assert_eq!(p.stop().await.malformed, 14);
+    }
+
+    #[tokio::test]
+    async fn a_target_is_decided_once_with_the_clock_paused() {
+        let echo = origin(false).await;
+        let mut gate = TableGate::new(vec![("allowed.test", Ok(()))]);
+        gate.delay = Duration::from_millis(600);
+        let (p, gate) = proxy(gate).await;
+        let pause = p.pause();
+        let port = p.port();
+        let request = format!("CONNECT allowed.test:{echo} HTTP/1.1\r\n\r\n");
+        let requests: Vec<_> = (0..4)
+            .map(|_| {
+                let request = request.clone();
+                tokio::spawn(async move {
+                    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    s.write_all(request.as_bytes()).await.unwrap();
+                    let mut line = String::new();
+                    tokio::io::BufReader::new(&mut s)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap();
+                    line
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pause.paused().1, "the clock runs while a target is decided");
+        for r in requests {
+            assert!(r.await.unwrap().starts_with("HTTP/1.1 200"));
+        }
+        assert!(!pause.paused().1);
+        assert_eq!(gate.checks.load(Ordering::SeqCst), 1);
+        drop(p);
+    }
+}

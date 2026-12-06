@@ -15,6 +15,7 @@ pub(crate) mod files;
 mod folders;
 mod host;
 mod location;
+pub mod network;
 pub(crate) mod paths;
 pub mod preview;
 mod workspace;
@@ -37,7 +38,7 @@ use crate::Result;
 
 pub use folders::MAX_FOLDERS;
 pub(crate) use host::BuiltinHost;
-pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief};
+pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 pub use location::NativeFileLocation;
 
 /// Reserved server id of the built-in file tools in permission scopes.
@@ -79,12 +80,17 @@ pub fn is_reserved_server(id: &str) -> bool {
     id == NATIVE_SERVER_ID || id == ARTIFACTS_SERVER_ID
 }
 
-/// Folders a chat's or agent's native tools may use besides the workspace.
+/// Folders a chat's or agent's native tools may use besides the workspace, and the domains
+/// its commands may reach besides Settings' allowed domains.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NativeToolsConfig {
     #[serde(default)]
     pub folders: Vec<NativeFolder>,
+    /// Canonical `crate::sandbox::network` rules, changed only through `network`'s
+    /// `add_domain`/`remove_domain` (and an "Always allow" answer).
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 /// A user-granted folder. Picked natively, so `path` never comes from the webview; the
@@ -206,7 +212,8 @@ impl NativeTools {
     pub fn warm_sandbox(self: &Arc<Self>) {
         let native = self.clone();
         std::thread::spawn(move || {
-            native.sandbox.probe();
+            // Probes the sandbox, then whether it can hold commands to a proxy.
+            native.sandbox.network_available();
         });
     }
 

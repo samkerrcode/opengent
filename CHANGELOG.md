@@ -51,6 +51,17 @@ under *Unreleased*.
   the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
   that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
   *Settings* says why there is no sandbox and the opt-in remains.
+- **Tools**: Sandboxed commands can reach the domains you allow. Each command gets its own
+  proxy, and the sandbox lets it connect to nothing else. Set *Network* in *Settings →
+  Native tools → Commands* (*Off*, *Allowed domains only*, or the default *Allowed domains,
+  ask about others*) along with allowed and blocked domains for every chat. Each chat or agent
+  has its own list in the ⚒ Tools menu → *Native tools* → *Network*.
+- **Chat**: When a command tries a domain no list allows, its card asks **Let this command
+  reach …?** while the command waits, its time limit paused: *Allow* for the rest of the
+  reply, *Always allow* in this chat or for this agent, or *Deny*. Scheduled runs never
+  ask; they reach only the allowed domains.
+- **Platform**: `opengent run` asks about such a domain on the terminal and refuses it
+  without one or with `--json`.
 
 ### Changed
 
@@ -77,6 +88,12 @@ under *Unreleased*.
 
 ### Security
 
+- **Tools**: A command's proxy decides each domain before looking up its address, and
+  connects only to public addresses. A name that points at this computer, the local network
+  or a cloud metadata address is refused even when its domain is allowed. Blocked domains
+  win over every allowed list. A command's result names what it reached and what was refused.
+  On Windows, a command with network access can also reach services on this computer and
+  possibly the local network (see SECURITY.md).
 - **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
   longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
   DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content

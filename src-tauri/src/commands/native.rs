@@ -1,8 +1,10 @@
-//! Built-in native tools: status, granted folders and the chat workspace. Folder paths only
-//! ever come from the native folder picker; the webview names folders by alias.
+//! Built-in native tools: status, granted folders, allowed network domains and the chat
+//! workspace. Folder paths only ever come from the native folder picker; the webview names
+//! folders by alias.
 
 use agent_core::domain::ChatId;
 use agent_core::mcp::PermissionScope;
+use agent_core::native::network;
 use agent_core::native::{
     config_for_chat, load_config as load, store_config as store, NativeFileLocation, NativeFolder,
     NativeToolsConfig, NativeToolsStatus, MAX_FOLDERS,
@@ -16,12 +18,14 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use crate::state::AGENTS_CHANGED_EVENT;
 use crate::AppState;
 
+/// Off the main thread: the first call may wait for the sandbox probes (test commands).
 #[tauri::command]
-pub fn get_native_tools_status(state: State<'_, AppState>) -> NativeToolsStatus {
-    state
-        .services
-        .native
-        .status(&state.services.settings.get().native_tools)
+pub async fn get_native_tools_status(
+    state: State<'_, AppState>,
+) -> Result<NativeToolsStatus, Error> {
+    let native = state.services.native.clone();
+    let settings = state.services.settings.get().native_tools;
+    super::blocking(move || Ok(native.status(&settings))).await
 }
 
 /// Turns running commands without a sandbox on or off (Settings → Native tools). Turning it
@@ -91,6 +95,60 @@ async fn update(
         let _ = app.emit(AGENTS_CHANGED_EVENT, ());
     }
     Ok(folders)
+}
+
+/// After a scope's allowed domains changed: an agent's are part of the agent. Commands read
+/// the list when they start.
+fn domains_changed(app: &AppHandle, scope: PermissionScope) {
+    if matches!(scope, PermissionScope::Agent(_)) {
+        let _ = app.emit(AGENTS_CHANGED_EVENT, ());
+    }
+}
+
+#[tauri::command]
+pub async fn list_native_domains(
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+) -> Result<Vec<String>, Error> {
+    state
+        .services
+        .db
+        .call(move |c| network::domains(c, scope))
+        .await
+}
+
+/// Adds a domain in any spelling a user might paste (`https://Example.com/x` is stored as
+/// `example.com`); a bad entry is refused with the reason.
+#[tauri::command]
+pub async fn add_native_domain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+    domain: String,
+) -> Result<Vec<String>, Error> {
+    let domains = state
+        .services
+        .db
+        .call(move |c| network::add_domain(c, scope, &domain))
+        .await?;
+    domains_changed(&app, scope);
+    Ok(domains)
+}
+
+#[tauri::command]
+pub async fn remove_native_domain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+    domain: String,
+) -> Result<Vec<String>, Error> {
+    let domains = state
+        .services
+        .db
+        .call(move |c| network::remove_domain(c, scope, &domain))
+        .await?;
+    domains_changed(&app, scope);
+    Ok(domains)
 }
 
 #[tauri::command]

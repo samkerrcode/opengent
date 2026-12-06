@@ -5,10 +5,12 @@ import {
   commandsUnavailable,
   displayPath,
   globalPolicy,
+  hostLabel,
   isBuiltinCall,
   nativeSource,
   nativeView,
   NATIVE_SERVER_ID,
+  networkState,
   unsandboxedCall,
   withToolPolicy,
   writtenPath,
@@ -21,7 +23,7 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet" },
+  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet", network: false },
   commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
@@ -102,7 +104,7 @@ describe("run_command", () => {
   it("badges command calls only while no sandbox enforces them", () => {
     const call = { name: "run_command", tool: "run_command", server: "Native tools" };
     expect(unsandboxedCall(call, status)).toBe(true);
-    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null } })).toBe(false);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null, network: true } })).toBe(false);
     expect(unsandboxedCall({ ...call, tool: "read_file", name: "read_file" }, status)).toBe(false);
     expect(unsandboxedCall({ name: "sh__run_command", tool: "run_command", server: "sh" }, status)).toBe(false);
     expect(unsandboxedCall(call, null)).toBe(false);
@@ -134,5 +136,24 @@ describe("writtenPath", () => {
     expect(writtenPath(call("write_file", { path: 3 }), status, true)).toBeNull();
     expect(writtenPath(call("write_file", null), status, true)).toBeNull();
     expect(writtenPath(call("write_file", { path: "a.py" }), null, true)).toBeNull();
+  });
+});
+
+describe("network", () => {
+  const sandbox = (enforced: boolean, network: boolean) => ({ sandbox: { backend: "test", enforced, reason: null, network } });
+
+  it("follows Settings only where the sandbox can hold commands to a proxy", () => {
+    expect(networkState(null, "ask")).toBeNull();
+    expect(networkState(sandbox(true, true), undefined)).toBeNull();
+    expect(networkState(sandbox(false, false), "ask")).toBe("unsandboxed");
+    expect(networkState(sandbox(true, false), "ask")).toBe("unavailable");
+    for (const mode of ["off", "allowed", "ask"] as const) expect(networkState(sandbox(true, true), mode)).toBe(mode);
+  });
+
+  it("names a host with its port only when it isn't HTTP's or HTTPS's", () => {
+    expect(hostLabel("example.com", 443)).toBe("example.com");
+    expect(hostLabel("example.com", 80)).toBe("example.com");
+    expect(hostLabel("example.com", 8080)).toBe("example.com:8080");
+    expect(hostLabel("[2606:4700::1111]", 8443)).toBe("[2606:4700::1111]:8443");
   });
 });

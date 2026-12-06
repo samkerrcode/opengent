@@ -88,6 +88,7 @@ function fromStored(m: StoredMessage): TurnItem {
         status: "completed",
         content: null,
         isError: false,
+        asks: [],
       });
     } else if (b.type === "tool_result") {
       const seg = segments.find(

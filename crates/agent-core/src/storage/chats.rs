@@ -438,9 +438,10 @@ pub fn get_native_tools(conn: &Connection, id: ChatId) -> Result<Option<NativeTo
     .transpose()
 }
 
-/// Stores a plain chat's native tool folders; an empty config is stored as unset.
+/// Stores a plain chat's native tool folders and allowed domains; an empty config is stored
+/// as unset.
 pub fn set_native_tools(conn: &Connection, id: ChatId, config: &NativeToolsConfig) -> Result<()> {
-    let value = if config.folders.is_empty() {
+    let value = if *config == NativeToolsConfig::default() {
         None
     } else {
         Some(json(config)?)
@@ -877,6 +878,7 @@ mod tests {
                 path: "/tmp/src".into(),
                 writable: false,
             }],
+            domains: vec!["example.com".into()],
         };
         set_native_tools(&c, chat.id, &config).unwrap();
         assert_eq!(get_native_tools(&c, chat.id).unwrap(), Some(config));

@@ -214,10 +214,24 @@ the chat has them.
 native tools are on and either the sandbox is available (macOS, Windows 11 24H2 or later)
 or *Run commands without a sandbox* is turned on in the app's *Settings → Native tools*, and it asks before each
 command unless its permission is *Allow*. Sandboxed commands get the same limits as in the
-app (no network, no home folder). The command line can't turn that switch on — it needs the
+app (no home folder; network only to the domains you allow, see below). The command line can't turn that switch on — it needs the
 app's confirmation dialog — and has no options for it. Commands run in the chat's
 workspace, and every process a command starts is stopped when it finishes, times out, or
 the run is interrupted (Ctrl-C).
+
+**Network.** A sandboxed command reaches only the domains allowed in the app: in *Settings →
+Native tools → Commands* for every chat, and in the chat's or agent's ⚒ Tools menu →
+*Native tools* → *Network*. When *Network* is set to ask and a command tries a domain no list
+covers, the command line asks on the terminal while the command waits:
+
+```text
+[network] a command wants to reach example.com. Allow it for this reply? [y/N]
+```
+
+`y` allows that domain for the rest of the reply; anything else refuses it for the rest of
+the reply. There is no "always allow" here: add the domain in the app to keep it. Piped,
+scripted and `--json` runs never ask: a domain no list covers is refused at once, and the
+command's result says why (agent runs on a schedule behave the same).
 
 **Charts.** The built-in `show_chart` tool (*Settings → Artifacts*, on by default) follows
 the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
@@ -286,7 +300,9 @@ incompatibly. `payload.type` is one of:
 | `cancelled` | — | Last event of a cancelled run |
 | `failed` | `message` | Last event of a failed run |
 
-Exactly one of the last three ends every stream. With [`jq`](https://jqlang.org):
+Exactly one of the last three ends every stream. The app's `network_ask` and `ask_closed`
+events (a command asking whether it may reach a domain) never appear: with `--json` nobody
+can answer, so commands don't ask. With [`jq`](https://jqlang.org):
 
 ```sh
 # The reply text
@@ -362,6 +378,7 @@ The command line and the app can run at the same time, and so can several comman
 | `the database is in use by an older version` | The running app (or another `opengent`) is older than this binary. Close it, or update it |
 | `denied run_command: its arguments are … characters, too long to review in full here` | The command is longer than a terminal prompt shows in full (20,000 characters), so it can't be approved from the command line |
 | `denied <server>/<tool>: it needs approval and nobody can answer here` | The tool is set to *Ask* and the run isn't on a terminal. Set it to *Allow* in the app, or run it in a terminal without `--json` |
+| A command's result says `refused <domain>:<port> (it isn't on the allowed domains)` | Allow the domain in the app (*Settings → Native tools → Commands*, or the chat's or agent's ⚒ Tools menu → *Native tools* → *Network*), or run in a terminal without `--json` to be asked |
 | `<tool> is set to Allow, but its definition changed or was never reviewed in the app` | Open Connections in the app and review the tool; the command line can't approve a changed definition |
 | `warning: <server> isn't connected (…)` | The reason is in the parentheses. For `sign in to it in the app`, sign in there — the command line can't open a browser sign-in |
 | `<server> is turned off in Connections` | `--mcp` and `--tool` can't turn a connection on; do that in the app |

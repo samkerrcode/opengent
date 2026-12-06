@@ -116,6 +116,7 @@ pub async fn fire(
             attachment_ids: Vec::new(),
             replace_from: None,
             unattended: true,
+            can_ask: false,
         },
         AppEventSink(app.clone()),
         move |started| {

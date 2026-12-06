@@ -16,4 +16,9 @@ enforced: boolean,
 /**
  * Why enforcement is unavailable; `None` when enforced.
  */
-reason: string | null, };
+reason: string | null, 
+/**
+ * Commands can be given network access to allowed domains through a proxy (the
+ * sandbox lets them reach the proxy and nothing else). False when not enforced.
+ */
+network: boolean, };

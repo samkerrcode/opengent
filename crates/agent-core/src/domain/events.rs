@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{ChatId, RunId, ToolCallInfo, ToolCallStatus};
+use super::{ApprovalDecision, ChatId, RunId, ToolCallInfo, ToolCallStatus};
 
 /// Bump when the wire shape of `RunEvent` changes incompatibly.
 pub const RUN_EVENT_SCHEMA_VERSION: u16 = 2;
@@ -140,6 +140,22 @@ pub enum RunEventPayload {
         content: serde_json::Value,
         is_error: bool,
         status: ToolCallStatus,
+    },
+    /// The running call `call_id` asks whether its command may reach `host` on `port`, which
+    /// its allowed domains don't cover; the command waits (its timeout paused) for
+    /// `resolve_ask` with `id`. Closed by `AskClosed`.
+    NetworkAsk {
+        call_id: String,
+        id: String,
+        host: String,
+        port: u16,
+    },
+    /// Question `id` is closed: answered (`decision`), or unanswered (`None`: it timed out,
+    /// or the call ended first).
+    AskClosed {
+        call_id: String,
+        id: String,
+        decision: Option<ApprovalDecision>,
     },
     Completed {
         stop_reason: StopReason,

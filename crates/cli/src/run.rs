@@ -401,6 +401,7 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             replace_from: None,
             // Nobody can answer the agent: it must finish on its own.
             unattended: agent.is_some() && !interactive,
+            can_ask: interactive,
         },
         sink,
         |_| {},
@@ -895,6 +896,9 @@ impl Writer {
                 call_id,
                 status: ToolCallStatus::PendingApproval,
             } => self.approve(event.run_id, &call_id),
+            RunEventPayload::NetworkAsk { id, host, port, .. } => {
+                self.answer_network(event.run_id, &id, &host, port)
+            }
             RunEventPayload::ToolResult {
                 call_id, status, ..
             } if text_mode && status != ToolCallStatus::Completed => {
@@ -934,6 +938,50 @@ impl Writer {
                 note(&format!("error: {message}"));
             }
             _ => {}
+        }
+    }
+
+    /// A command asks to reach a domain no allowed list covers: asked on a terminal (yes
+    /// allows it for the rest of this reply), denied when nobody can answer.
+    fn answer_network(
+        &mut self,
+        run_id: agent_core::domain::RunId,
+        id: &str,
+        host: &str,
+        port: u16,
+    ) {
+        // A canonical host name or address; sanitized all the same.
+        let host = term::sanitize(host, false);
+        let target = if port == 80 || port == 443 {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        let decision = if self.interactive {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(
+                err,
+                "[network] a command wants to reach {target}. Allow it for this reply? [y/N] "
+            );
+            let _ = err.flush();
+            drop(err);
+            let mut answer = String::new();
+            match std::io::stdin().read_line(&mut answer) {
+                Ok(n) if n > 0 && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") => {
+                    ApprovalDecision::AllowOnce
+                }
+                _ => ApprovalDecision::Deny,
+            }
+        } else {
+            note(&format!(
+                "[network] refused {target}: it isn't on the allowed domains and nobody can \
+                 answer here (run in a terminal without --json to be asked, or allow it in the \
+                 app)"
+            ));
+            ApprovalDecision::Deny
+        };
+        if !self.coordinator.resolve_ask(run_id, id, decision) && self.interactive {
+            note("the question was no longer open");
         }
     }
 

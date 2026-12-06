@@ -7,7 +7,8 @@
 //! one is moved aside and defaults are used, so the app still starts.
 //!
 //! Adding a setting: add the field (with its default) to its section, check its range in
-//! the section's `validate`, run `npm run gen:types`. Don't use `skip_serializing_if` on
+//! the section's `validate` (and bring it to canonical form in `normalize`, if it has one),
+//! run `npm run gen:types`. Don't use `skip_serializing_if` on
 //! fields: a partial update only accepts keys that appear in the serialized settings.
 //! Secrets never go here; use `SecretRef` + `SecretStore`.
 
@@ -23,6 +24,7 @@ use ts_rs::TS;
 use crate::config::{write_private, DataRoot};
 use crate::domain::ToolPolicy;
 use crate::mcp::permissions::{clean_tool_name, MAX_SCOPE_TOOLS};
+use crate::sandbox::network::normalize_domains;
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -57,6 +59,13 @@ pub struct NativeToolsSettings {
     /// available. Off by default; only the app turns it on, after a native confirmation
     /// dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
     pub allow_unsandboxed_commands: bool,
+    /// What sandboxed commands may reach on the network.
+    pub network: CommandNetwork,
+    /// Domains every chat's and agent's commands may reach (`crate::sandbox::network`'s
+    /// rules, canonical), besides the chat's or agent's own.
+    pub allowed_domains: Vec<String>,
+    /// Domains no command may reach, whatever any list says; never asked about.
+    pub blocked_domains: Vec<String>,
 }
 
 impl Default for NativeToolsSettings {
@@ -66,8 +75,28 @@ impl Default for NativeToolsSettings {
             default_policy: ToolPolicy::AlwaysAllow,
             tool_policies: BTreeMap::new(),
             allow_unsandboxed_commands: false,
+            network: CommandNetwork::default(),
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
         }
     }
+}
+
+/// What `run_command`'s sandboxed commands may reach on the network. They reach it only
+/// through a proxy of their own, which lets through only allowed domains (and never a
+/// private address). Unsandboxed commands aren't held to any of this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CommandNetwork {
+    /// No network.
+    Off,
+    /// Only the allowed domains: Settings' and the chat's or agent's own.
+    Allowed,
+    /// The allowed domains, and the user is asked about any other while the command waits.
+    /// Runs nobody is watching (schedules, piped CLI runs) can't ask: they get `Allowed`.
+    #[default]
+    Ask,
 }
 
 /// The built-in tool that runs shell commands. Without its own entry in `tool_policies` it
@@ -203,6 +232,11 @@ pub enum Theme {
 /// every update and on load; a stored value that fails it counts as a corrupt file.
 trait Validate {
     fn validate(&self) -> Result<()>;
+    /// Brings values with more than one spelling to their canonical one, before `validate`
+    /// (on update and on load); an `Err` says why a value can't be.
+    fn normalize(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Validate for Settings {
@@ -211,6 +245,10 @@ impl Validate for Settings {
         self.appearance.validate()?;
         self.native_tools.validate()?;
         self.artifacts.validate()
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        self.native_tools.normalize()
     }
 }
 
@@ -238,7 +276,35 @@ fn validate_tool_policies(
 
 impl Validate for NativeToolsSettings {
     fn validate(&self) -> Result<()> {
-        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)
+        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)?;
+        for (what, list) in self.domain_lists() {
+            if normalize_domains(list).as_ref() != Ok(list) {
+                return Err(Error::InvalidInput(format!(
+                    "the {what} domains aren't in canonical form"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        for (what, list) in [
+            ("allowed", &mut self.allowed_domains),
+            ("blocked", &mut self.blocked_domains),
+        ] {
+            *list = normalize_domains(list)
+                .map_err(|e| Error::InvalidInput(format!("{what} domains: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl NativeToolsSettings {
+    fn domain_lists(&self) -> [(&'static str, &Vec<String>); 2] {
+        [
+            ("allowed", &self.allowed_domains),
+            ("blocked", &self.blocked_domains),
+        ]
     }
 }
 
@@ -383,7 +449,8 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 fn decode<T: DeserializeOwned + Validate>(bytes: &[u8]) -> Result<(T, Map<String, Value>)> {
     let invalid = |e: serde_json::Error| Error::InvalidInput(e.to_string());
     let raw: Map<String, Value> = serde_json::from_slice(bytes).map_err(invalid)?;
-    let value: T = serde_json::from_value(Value::Object(raw.clone())).map_err(invalid)?;
+    let mut value: T = serde_json::from_value(Value::Object(raw.clone())).map_err(invalid)?;
+    value.normalize()?;
     value.validate()?;
     Ok((value, raw))
 }
@@ -428,8 +495,9 @@ fn apply_patch<T: Serialize + DeserializeOwned + Validate>(
             *slot = value.clone();
         }
     }
-    let next: T = serde_json::from_value(Value::Object(doc))
+    let mut next: T = serde_json::from_value(Value::Object(doc))
         .map_err(|e| invalid(format!("invalid setting: {e}")))?;
+    next.normalize()?;
     next.validate()?;
     Ok(next)
 }
@@ -566,7 +634,10 @@ mod tests {
             "enabled": false,
             "default_policy": "always_allow",
             "tool_policies": {},
-            "allow_unsandboxed_commands": false
+            "allow_unsandboxed_commands": false,
+            "network": "ask",
+            "allowed_domains": [],
+            "blocked_domains": []
         });
         expected["artifacts"] =
             json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
@@ -640,6 +711,67 @@ mod tests {
         assert!(
             ro.set_unsandboxed_commands(true).is_err(),
             "the CLI can't flip it"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn domain_lists_are_stored_canonical_and_bad_entries_refused() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        assert_eq!(store.get().native_tools.network, CommandNetwork::Ask);
+        let next = store
+            .update(&json!({ "native_tools": {
+                "network": "allowed",
+                "allowed_domains": ["https://Example.com/path", "*.npmjs.org", "example.com"],
+                "blocked_domains": ["evil.example.com"]
+            } }))
+            .unwrap();
+        assert_eq!(next.native_tools.network, CommandNetwork::Allowed);
+        assert_eq!(
+            next.native_tools.allowed_domains,
+            ["example.com", "*.npmjs.org"]
+        );
+        assert_eq!(
+            SettingsStore::load(&root).unwrap().get().native_tools,
+            next.native_tools,
+            "persisted"
+        );
+        for bad in [
+            json!(["*"]),
+            json!(["localhost"]),
+            json!(["10.0.0.1"]),
+            json!([1]),
+        ] {
+            let e = store
+                .update(&json!({ "native_tools": { "allowed_domains": bad } }))
+                .unwrap_err();
+            assert!(matches!(e, Error::InvalidInput(_)), "{bad}");
+        }
+        let many: Vec<String> = (0..=crate::sandbox::network::MAX_DOMAINS)
+            .map(|i| format!("d{i}.example.com"))
+            .collect();
+        assert!(store
+            .update(&json!({ "native_tools": { "blocked_domains": many } }))
+            .is_err());
+        assert_eq!(store.get().native_tools, next.native_tools, "unchanged");
+        assert!(store
+            .update(&json!({ "native_tools": { "network": "everything" } }))
+            .is_err());
+
+        // A hand-edited file loads in canonical form.
+        std::fs::write(
+            tmp.join(FILE_NAME),
+            json!({ "native_tools": { "allowed_domains": ["API.github.com."] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allowed_domains,
+            ["api.github.com"]
         );
         std::fs::remove_dir_all(tmp).unwrap();
     }

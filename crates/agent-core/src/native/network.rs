@@ -1,0 +1,471 @@
+//! What a run's commands may reach on the network. Each sandboxed command gets its own
+//! proxy (`crate::sandbox::proxy`), whose gate is a [`CommandGate`]: Settings' blocked and
+//! allowed domains and the chat's or agent's own list, as they were when the command
+//! started, plus the user's answers in this run ([`RunNetwork`]). In `Ask` mode a domain no
+//! rule covers is put to the user while the command waits (its timeout paused): allowed for
+//! the rest of the run, saved to the chat's or agent's list, or denied for the rest of the
+//! run. A run nobody watches never asks: it gets only what the rules allow.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::agent::{Question, RunAsks};
+use crate::domain::ApprovalDecision;
+use crate::mcp::PermissionScope;
+use crate::sandbox::network::{normalize_domains, parse_rules, DomainRule, Target, MAX_DOMAINS};
+use crate::sandbox::proxy::{BoxFuture, Gate, Refusal};
+use crate::settings::{CommandNetwork, NativeToolsSettings, SettingsStore};
+use crate::storage::Db;
+use crate::{Error, Result};
+
+use super::host::NetworkBrief;
+use super::{load_config, store_config};
+
+/// Questions one command may put to the user; past this, unlisted domains are refused
+/// without asking (a command fetching from many hosts would otherwise flood the chat).
+pub const MAX_ASKS_PER_COMMAND: usize = 8;
+
+/// A run's network state, shared by all its commands.
+pub(crate) struct RunNetwork {
+    settings: Arc<SettingsStore>,
+    db: Db,
+    scope: PermissionScope,
+    asks: RunAsks,
+    /// The scope's allowed domains when the run started (for the system prompt; each
+    /// command reads the list anew).
+    start_domains: Vec<String>,
+    /// The user's answers in this run.
+    answered: Mutex<Answers>,
+}
+
+#[derive(Default)]
+struct Answers {
+    allowed: Vec<DomainRule>,
+    denied: Vec<DomainRule>,
+}
+
+impl RunNetwork {
+    /// `domains`: the scope's allowed domains as loaded at run start.
+    pub fn new(
+        settings: Arc<SettingsStore>,
+        db: Db,
+        scope: PermissionScope,
+        asks: RunAsks,
+        domains: Vec<String>,
+    ) -> Self {
+        Self {
+            settings,
+            db,
+            scope,
+            asks,
+            start_domains: domains,
+            answered: Mutex::default(),
+        }
+    }
+
+    /// What the system prompt says about the network, from `settings` and the scope's list
+    /// at run start; `None` when it's off.
+    pub fn brief(&self, settings: &NativeToolsSettings) -> Option<NetworkBrief> {
+        if settings.network == CommandNetwork::Off {
+            return None;
+        }
+        let mut allowed = settings.allowed_domains.clone();
+        for d in &self.start_domains {
+            if !allowed.contains(d) {
+                allowed.push(d.clone());
+            }
+        }
+        Some(NetworkBrief {
+            allowed,
+            asks: settings.network == CommandNetwork::Ask && self.asks.can_ask(),
+        })
+    }
+
+    /// The gate for one command, or `None` when commands get no network (`Off`). Reads
+    /// Settings and the scope's list now; call it on a blocking thread.
+    pub fn command_gate(self: &Arc<Self>) -> Option<CommandGate> {
+        let settings = self.settings.get().native_tools;
+        if settings.network == CommandNetwork::Off {
+            return None;
+        }
+        let scope = self.scope;
+        let own = self
+            .db
+            .call_blocking(move |c| Ok(load_config(c, scope)?.domains))
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "a chat's or agent's allowed domains couldn't be read");
+                Vec::new()
+            });
+        let mut allowed = parse_rules(&settings.allowed_domains);
+        allowed.extend(parse_rules(&own));
+        Some(CommandGate {
+            run: self.clone(),
+            ask: settings.network == CommandNetwork::Ask && self.asks.can_ask(),
+            blocked: parse_rules(&settings.blocked_domains),
+            allowed,
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    /// Saves `rule` to the scope's list. A full list leaves it allowed for this run only.
+    async fn save(&self, rule: &DomainRule) {
+        let (scope, entry) = (self.scope, rule.to_string());
+        let saved = self
+            .db
+            .call(move |c| add_domain(c, scope, &entry).map(|_| ()))
+            .await;
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "an allowed domain couldn't be saved");
+        }
+    }
+}
+
+/// One command's gate.
+pub(crate) struct CommandGate {
+    run: Arc<RunNetwork>,
+    /// Domains no rule covers are put to the user.
+    ask: bool,
+    blocked: Vec<DomainRule>,
+    /// Settings' and the scope's.
+    allowed: Vec<DomainRule>,
+    asked: AtomicUsize,
+}
+
+impl CommandGate {
+    /// Without asking: `Some` when a rule or an earlier answer decides `target`.
+    fn decided(&self, target: &Target) -> Option<Result<(), Refusal>> {
+        if self.blocked.iter().any(|r| r.matches(target)) {
+            return Some(Err(Refusal::Blocked));
+        }
+        if self.allowed.iter().any(|r| r.matches(target)) {
+            return Some(Ok(()));
+        }
+        let answered = self.run.answered.lock().expect("answers lock");
+        if answered.allowed.iter().any(|r| r.matches(target)) {
+            return Some(Ok(()));
+        }
+        if answered.denied.iter().any(|r| r.matches(target)) {
+            return Some(Err(Refusal::UserDenied));
+        }
+        None
+    }
+
+    async fn decide(&self, target: &Target) -> Result<(), Refusal> {
+        if let Some(decided) = self.decided(target) {
+            return decided;
+        }
+        if !self.ask {
+            return Err(Refusal::NotAllowed);
+        }
+        if self.asked.fetch_add(1, Ordering::Relaxed) >= MAX_ASKS_PER_COMMAND {
+            return Err(Refusal::TooMany);
+        }
+        let question = Question::Network {
+            host: target.host.to_string(),
+            port: target.port,
+        };
+        let Some(decision) = self.run.asks.ask(question).await else {
+            return Err(Refusal::NoAnswer);
+        };
+        // The answer covers the host on its default ports, or this one port.
+        let rule = DomainRule::exact(target);
+        {
+            let mut answered = self.run.answered.lock().expect("answers lock");
+            match decision {
+                ApprovalDecision::Deny => answered.denied.push(rule.clone()),
+                ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllow => {
+                    answered.allowed.push(rule.clone())
+                }
+            }
+        }
+        match decision {
+            ApprovalDecision::Deny => Err(Refusal::UserDenied),
+            ApprovalDecision::AllowOnce => Ok(()),
+            ApprovalDecision::AlwaysAllow => {
+                self.run.save(&rule).await;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Gate for CommandGate {
+    fn check<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<(), Refusal>> {
+        Box::pin(self.decide(target))
+    }
+}
+
+/// A scope's allowed domains (an agent's, or a plain chat's).
+pub fn domains(conn: &rusqlite::Connection, scope: PermissionScope) -> Result<Vec<String>> {
+    Ok(load_config(conn, scope)?.domains)
+}
+
+/// Adds `entry`, in any spelling a user might paste, to a scope's allowed domains in its
+/// canonical form; the scope's list after. Already there: unchanged.
+pub fn add_domain(
+    conn: &rusqlite::Connection,
+    scope: PermissionScope,
+    entry: &str,
+) -> Result<Vec<String>> {
+    let mut config = load_config(conn, scope)?;
+    let mut next = config.domains.clone();
+    next.push(entry.to_owned());
+    let next = normalize_domains(&next).map_err(Error::InvalidInput)?;
+    if next.len() > MAX_DOMAINS {
+        return Err(Error::InvalidInput(format!(
+            "a list holds at most {MAX_DOMAINS} domains"
+        )));
+    }
+    if next != config.domains {
+        config.domains = next;
+        store_config(conn, scope, config.clone())?;
+    }
+    Ok(config.domains)
+}
+
+/// Removes `entry` (in its canonical form, as listed) from a scope's allowed domains; the
+/// scope's list after.
+pub fn remove_domain(
+    conn: &rusqlite::Connection,
+    scope: PermissionScope,
+    entry: &str,
+) -> Result<Vec<String>> {
+    let mut config = load_config(conn, scope)?;
+    let before = config.domains.len();
+    config.domains.retain(|d| d != entry);
+    if config.domains.len() != before {
+        store_config(conn, scope, config.clone())?;
+    }
+    Ok(config.domains)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AskInbox;
+    use crate::config::resolve_data_root;
+    use crate::storage::chats as chats_repo;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    struct Fixture {
+        tmp: PathBuf,
+        settings: Arc<SettingsStore>,
+        db: Db,
+        scope: PermissionScope,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    fn fixture(native: serde_json::Value) -> Fixture {
+        let tmp = std::env::temp_dir().join(format!("opengent-net-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp)).unwrap();
+        let settings = Arc::new(SettingsStore::load(&root).unwrap());
+        settings.update(&json!({ "native_tools": native })).unwrap();
+        let db = Db::in_memory().unwrap();
+        let chat = db
+            .call_blocking(|c| chats_repo::create_chat(c, "x"))
+            .unwrap();
+        Fixture {
+            tmp,
+            settings,
+            db,
+            scope: PermissionScope::Chat(chat.id),
+        }
+    }
+
+    impl Fixture {
+        fn run(&self, asks: RunAsks) -> Arc<RunNetwork> {
+            Arc::new(RunNetwork::new(
+                self.settings.clone(),
+                self.db.clone(),
+                self.scope,
+                asks,
+                Vec::new(),
+            ))
+        }
+
+        fn add(&self, entry: &str) -> Vec<String> {
+            let (scope, entry) = (self.scope, entry.to_owned());
+            self.db
+                .call_blocking(move |c| add_domain(c, scope, &entry))
+                .unwrap()
+        }
+
+        fn listed(&self) -> Vec<String> {
+            let scope = self.scope;
+            self.db.call_blocking(move |c| domains(c, scope)).unwrap()
+        }
+    }
+
+    fn target(s: &str) -> Target {
+        Target::parse_authority(s, None).unwrap()
+    }
+
+    /// How many questions `answer` answered, once every asker is gone.
+    async fn asked(answering: tokio::task::JoinHandle<usize>) -> usize {
+        tokio::time::timeout(std::time::Duration::from_secs(10), answering)
+            .await
+            .expect("a run's asks are still alive")
+            .unwrap()
+    }
+
+    /// Answers each question by its host's first label; counts them.
+    fn answer(mut inbox: AskInbox) -> tokio::task::JoinHandle<usize> {
+        tokio::spawn(async move {
+            let mut asked = 0;
+            while let Some(ask) = inbox.0.recv().await {
+                asked += 1;
+                let Question::Network { host, .. } = &ask.question;
+                let decision = match host.split('.').next().unwrap() {
+                    "once" => ApprovalDecision::AllowOnce,
+                    "always" => ApprovalDecision::AlwaysAllow,
+                    "silent" => continue,
+                    _ => ApprovalDecision::Deny,
+                };
+                let _ = ask.reply.send(decision);
+            }
+            asked
+        })
+    }
+
+    #[tokio::test]
+    async fn rules_decide_blocked_first_then_allowed() {
+        let f = fixture(json!({
+            "network": "allowed",
+            "allowed_domains": ["*.example.com", "plain.test"],
+            "blocked_domains": ["bad.example.com"]
+        }));
+        f.add("https://Own.test/path");
+        assert_eq!(f.listed(), ["own.test"]);
+        let gate = f.run(RunAsks::unattended()).command_gate().unwrap();
+        for (t, want) in [
+            ("bad.example.com:443", Err(Refusal::Blocked)),
+            ("api.example.com:443", Ok(())),
+            ("example.com:443", Err(Refusal::NotAllowed)),
+            ("plain.test:80", Ok(())),
+            ("plain.test:8080", Err(Refusal::NotAllowed)),
+            ("own.test:443", Ok(())),
+            ("other.test:443", Err(Refusal::NotAllowed)),
+        ] {
+            assert_eq!(gate.check(&target(t)).await, want, "{t}");
+        }
+        // Off: no gate, no proxy.
+        f.settings
+            .update(&json!({ "native_tools": { "network": "off" } }))
+            .unwrap();
+        assert!(f.run(RunAsks::unattended()).command_gate().is_none());
+    }
+
+    #[tokio::test]
+    async fn answers_last_the_run_and_always_allow_is_saved() {
+        let f = fixture(json!({ "network": "ask", "blocked_domains": ["blocked.test"] }));
+        let (asks, inbox) = RunAsks::interactive();
+        let answering = answer(inbox);
+        let run = f.run(asks);
+        let first = run.command_gate().unwrap();
+        for (t, want) in [
+            ("once.test:443", Ok(())),
+            ("always.test:443", Ok(())),
+            ("no.test:443", Err(Refusal::UserDenied)),
+            ("blocked.test:443", Err(Refusal::Blocked)),
+        ] {
+            assert_eq!(first.check(&target(t)).await, want, "{t}");
+        }
+        assert_eq!(f.listed(), ["always.test"], "saved to the chat's list");
+
+        // The next command in the run asks nothing again: answers cover the host's default
+        // ports, not others.
+        let gate = run.command_gate().unwrap();
+        for (t, want) in [
+            ("once.test:80", Ok(())),
+            ("always.test:443", Ok(())),
+            ("no.test:80", Err(Refusal::UserDenied)),
+        ] {
+            assert_eq!(gate.check(&target(t)).await, want, "{t}");
+        }
+        assert_eq!(gate.check(&target("once.test:8443")).await, Ok(()));
+
+        // A new run remembers only what was saved.
+        let next = f.run(RunAsks::unattended()).command_gate().unwrap();
+        assert_eq!(next.check(&target("always.test:443")).await, Ok(()));
+        assert_eq!(
+            next.check(&target("once.test:443")).await,
+            Err(Refusal::NotAllowed)
+        );
+        drop((run, first, gate));
+        // once, always, no, then once:8443.
+        assert_eq!(asked(answering).await, 4);
+    }
+
+    #[tokio::test]
+    async fn asking_has_limits() {
+        // Allowed mode never asks, even with someone watching.
+        let f = fixture(json!({ "network": "allowed" }));
+        let (asks, inbox) = RunAsks::interactive();
+        let gate = f.run(asks).command_gate().unwrap();
+        assert_eq!(
+            gate.check(&target("once.test:443")).await,
+            Err(Refusal::NotAllowed)
+        );
+        drop(gate);
+        assert_eq!(asked(answer(inbox)).await, 0);
+
+        // Ask mode: an unanswered question is `NoAnswer`; past the cap, nothing is asked.
+        let f = fixture(json!({ "network": "ask" }));
+        let (asks, inbox) = RunAsks::interactive();
+        let answering = answer(inbox);
+        let run = f.run(asks);
+        let first = run.command_gate().unwrap();
+        assert_eq!(
+            first.check(&target("silent.test:443")).await,
+            Err(Refusal::NoAnswer)
+        );
+        for i in 1..MAX_ASKS_PER_COMMAND {
+            assert_eq!(
+                first.check(&target(&format!("no{i}.test:443"))).await,
+                Err(Refusal::UserDenied)
+            );
+        }
+        assert_eq!(
+            first.check(&target("once.test:443")).await,
+            Err(Refusal::TooMany)
+        );
+        // The cap is per command.
+        let second = run.command_gate().unwrap();
+        assert_eq!(second.check(&target("once.test:443")).await, Ok(()));
+        drop((run, first, second));
+        assert_eq!(asked(answering).await, MAX_ASKS_PER_COMMAND + 1);
+
+        // Unattended runs in Ask mode get only the rules.
+        let gate = f.run(RunAsks::unattended()).command_gate().unwrap();
+        assert_eq!(
+            gate.check(&target("once.test:443")).await,
+            Err(Refusal::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn scope_lists_are_canonical_and_bounded() {
+        let f = fixture(json!({}));
+        assert_eq!(f.add("Example.com"), ["example.com"]);
+        assert_eq!(f.add("example.com."), ["example.com"], "already there");
+        let (scope, db) = (f.scope, f.db.clone());
+        let bad = db.call_blocking(move |c| add_domain(c, scope, "*"));
+        assert!(matches!(bad, Err(Error::InvalidInput(_))));
+        for i in 1..MAX_DOMAINS {
+            f.add(&format!("d{i}.example.com"));
+        }
+        let full = db.call_blocking(move |c| add_domain(c, scope, "one-more.example.com"));
+        assert!(matches!(full, Err(Error::InvalidInput(_))));
+        let left = db
+            .call_blocking(move |c| remove_domain(c, scope, "example.com"))
+            .unwrap();
+        assert_eq!(left.len(), MAX_DOMAINS - 1);
+        assert!(!left.contains(&"example.com".to_owned()));
+    }
+}

@@ -114,6 +114,7 @@ pub async fn start_run(
             attachment_ids,
             replace_from,
             unattended: false,
+            can_ask: true,
         },
         ChannelSink(on_event),
         |_| {},
