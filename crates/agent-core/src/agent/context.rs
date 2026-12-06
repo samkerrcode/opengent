@@ -282,7 +282,8 @@ fn builtin_section(b: &NativeBrief) -> String {
     s
 }
 
-/// When to draw a chart, and how to chart data that is in a file.
+/// When to draw a chart, and how to chart data that is in a file; when to make a canvas, and
+/// what works in one.
 fn artifacts_section(a: &ArtifactsBrief) -> String {
     let mut s = String::new();
     if a.chart {
@@ -304,6 +305,32 @@ fn artifacts_section(a: &ArtifactsBrief) -> String {
             " The chart is shown to the user automatically: don't repeat its data, but state \
              the takeaway in your reply.",
         );
+    }
+    if a.canvas {
+        s.push_str(
+            "\n\nCanvases: `show_canvas` shows the user an interactive HTML page below its \
+             call. Use a canvas only when interaction is part of the request (a calculator, \
+             simulation, game or widget the user operates);",
+        );
+        s.push_str(if a.chart {
+            " to show data, use a chart, and otherwise answer in text."
+        } else {
+            " otherwise answer in text."
+        });
+        s.push_str(&format!(
+            " A canvas must work in a locked-down sandbox:\n\
+             - One self-contained HTML file of at most {} KB: no external scripts, \
+             stylesheets, fonts or images (no CDN libraries such as Chart.js, D3, Tailwind or \
+             Google Fonts). Write the code inline; embed images and fonts as `data:` URIs.\n\
+             - No network and no storage: its state is lost when the user stops it or reopens \
+             the chat. It can't read workspace files: embed any data it needs in the HTML.\n\
+             - `alert`, `confirm` and `prompt`, form submission, opening links and downloads \
+             don't work, and the clipboard can't be relied on: use event handlers and in-page \
+             UI instead.\n\
+             The user starts the canvas themselves, and you can't see it run: in your reply, \
+             say briefly what it does and how to use it.",
+            crate::artifacts::canvas::MAX_HTML_BYTES / 1024
+        ));
     }
     if !a.disabled.is_empty() {
         s.push_str(&format!(
@@ -1392,6 +1419,7 @@ mod tests {
             artifacts: Some(ArtifactsBrief {
                 chart: disabled.is_empty(),
                 data_file,
+                canvas: false,
                 disabled,
             }),
         };
@@ -1405,6 +1433,48 @@ mod tests {
         let off = tools_prompt(&[], Some(&charts(false, vec!["show_chart".into()])), false);
         assert!(off.contains("Disabled artifact tools: show_chart."));
         assert!(!off.contains("Charts:"));
+        assert!(!inline.contains("Canvases:") && !inline.contains("show_canvas"));
+    }
+
+    #[test]
+    fn tools_prompt_describes_canvases_and_their_limits_only_when_offered() {
+        let brief = |chart, canvas, disabled: Vec<String>| BuiltinBrief {
+            native: None,
+            artifacts: Some(ArtifactsBrief {
+                chart,
+                data_file: false,
+                canvas,
+                disabled,
+            }),
+        };
+        let both = tools_prompt(&[], Some(&brief(true, true, vec![])), false);
+        assert!(both.contains("`show_canvas`"));
+        assert!(both.contains("only when interaction is part of the request"));
+        assert!(both.contains("to show data, use a chart"));
+        for limit in [
+            "at most 512 KB",
+            "no external scripts",
+            "Chart.js, D3, Tailwind",
+            "`data:` URIs",
+            "No network and no storage",
+            "can't read workspace files",
+            "`alert`, `confirm` and `prompt`",
+            "form submission, opening links and downloads",
+            "clipboard",
+        ] {
+            assert!(both.contains(limit), "{limit}: {both}");
+        }
+        // Without charts the canvas text doesn't point at one.
+        let alone = tools_prompt(&[], Some(&brief(false, true, vec![])), false);
+        assert!(alone.contains("`show_canvas`") && !alone.contains("use a chart"));
+        assert!(!alone.contains("Charts:"));
+        let off = tools_prompt(
+            &[],
+            Some(&brief(true, false, vec!["show_canvas".into()])),
+            false,
+        );
+        assert!(!off.contains("Canvases:"));
+        assert!(off.contains("Disabled artifact tools: show_canvas."));
     }
 
     #[test]

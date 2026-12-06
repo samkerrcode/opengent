@@ -27,6 +27,11 @@ under *Unreleased*.
 - **Chat**: A reply cut off by a token limit now says what was lost: a tool call that was cut
   off and not run, or reasoning with no answer. The notice is saved with the reply, so it's
   still there after a reload.
+- **Tools**: Models can make canvases, interactive pages such as calculators and
+  simulations, with the built-in `show_canvas` tool (*Show canvas*). A canvas is saved with
+  the chat and turned on and off with charts in *Settings → Artifacts*; the chat shows its
+  title, and running it there comes in a later version. `opengent run` reports one as a
+  `[canvas]` line.
 - **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
   commands read only system locations (not the machine's data among them, such as
   `/Library/Preferences` or Homebrew's `var` and `etc`), the workspace and granted folders,
@@ -56,6 +61,8 @@ under *Unreleased*.
 - **Tools**: The chart tool is renamed from `create_chart` to `show_chart` (*Show chart*),
   since it only shows the user a chart and changes nothing. Permissions you set for it in
   Settings, a chat or an agent carry over, and older chats keep showing their charts.
+- **Tools**: *Settings → Artifacts* hides the tool permissions while artifacts are off,
+  since they have no effect then.
 
 ### Fixed
 
@@ -71,6 +78,12 @@ under *Unreleased*.
   process crashes, the app page reloads instead of staying blank (up to three times a
   minute, so a page that crashes on load doesn't reload forever). Nothing changes in normal
   use: the window makes no network requests of its own.
+- **Platform**: Canvases are served only to an isolated frame, from the app's own
+  `artifact` scheme, at a link that opens one chat's canvas and is revoked when the frame
+  stops, closes or its chat is deleted, with a policy that blocks every network request.
+  The window may frame only that scheme, in the platform's own form, and on Windows the app
+  page and its frames are now guarded separately: the page can't load a canvas and a frame
+  can't load the app.
 - **Chat**: The bundled DOMPurify sanitizer is updated to 3.5.0 for CVE-2026-140391 and
   CVE-2026-144292 (`SAFE_FOR_TEMPLATES` bypasses). OpenGent was not affected: it doesn't
   use that option, and it sanitizes HTML strings with `<form>` removed.

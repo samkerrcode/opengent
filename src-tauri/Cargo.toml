@@ -24,6 +24,9 @@ tokio = { workspace = true, features = ["sync", "rt-multi-thread", "time"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 tracing.workspace = true
 ts-rs.workspace = true
+# Canvas tokens (`canvas::tokens`): v4 ids are drawn from the OS generator. Already a
+# workspace dependency (agent-core), so it adds nothing to the build.
+uuid = { workspace = true, features = ["v4"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "std"] }
 
 # Webview hardening for isolated frames (`src/isolation`). Pinned to the versions wry already

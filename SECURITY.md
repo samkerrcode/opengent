@@ -195,6 +195,12 @@ In every case:
   WebRTC is off; engine preconnects and DNS prefetching are off on macOS, and on Windows
   all WebView2 traffic goes to a dead-end loopback proxy. These are checked at startup;
   if any can't be confirmed, model-authored HTML won't run on that machine.
+- Model-authored HTML (a canvas) is stored with its chat and served only by the app's
+  `artifact` scheme, to a sandboxed frame, under a CSP that blocks every network request.
+  Each URL carries a token minted when the user starts that canvas: it opens only that
+  chat's canvas, lives in memory only, and is revoked when the frame stops or unmounts,
+  when the chat is deleted, after a few hours at most, and whenever isolation is revoked.
+  Tokens are never logged.
 - Provider traffic originates in Rust, never the webview. API keys live in the OS keychain.
   HTTPS is required for non-loopback endpoints unless the user explicitly opts out, and
   redirects are never followed.

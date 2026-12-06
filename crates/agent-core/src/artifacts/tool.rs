@@ -1,10 +1,12 @@
-//! `show_chart`: validates a chart from inline series or a table file and returns the spec
-//! to store. The tool plumbing (policies, storage, the result parts) is in `native::host`.
+//! The artifact tools' definitions, and `show_chart`'s input: a chart from inline series or
+//! a table file. `show_canvas`'s input is checked in `canvas`. The tool plumbing (policies,
+//! storage, the result parts) is in `native::host`.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
+use super::canvas::MAX_HTML_BYTES;
 use super::chart::{
     self, ChartPoint, ChartSeries, ChartSource, ChartSpec, ChartX, MAX_FILE_ROWS, MAX_SERIES,
 };
@@ -14,6 +16,7 @@ use crate::native::paths::{Access, Roots};
 use crate::native::preview::{self, ColumnsError, Format, XCell};
 
 pub const SHOW_CHART: &str = "show_chart";
+pub const SHOW_CANVAS: &str = "show_canvas";
 
 /// Names artifact tools shipped under before, with their current names. Policies stored by
 /// tool name (Settings, a chat's overrides, an agent's permissions) are read under the
@@ -44,23 +47,54 @@ pub(crate) fn migrate_renamed_names(names: &mut Vec<String>) {
     }
 }
 
-pub(crate) const TOOLS: [ToolDef; 1] = [ToolDef {
-    name: SHOW_CHART,
-    title: "Show chart",
-    description: "Show the user a chart (line, bar, area, scatter or pie) below this call. \
-        Pass the values inline as `series`, or, when offered, name a CSV/TSV/JSON/JSON Lines \
-        file with `data_file`, `x_column` and `y_columns` so the data never has to pass \
-        through the conversation. Returns the row count and each series' min and max.",
-    access: ToolAccess::ReadOnly,
-    parameters: || parameters(false),
-}];
+pub(crate) const TOOLS: [ToolDef; 2] = [
+    ToolDef {
+        name: SHOW_CHART,
+        title: "Show chart",
+        description: "Show the user a chart (line, bar, area, scatter or pie) below this call. \
+            Pass the values inline as `series`, or, when offered, name a CSV/TSV/JSON/JSON \
+            Lines file with `data_file`, `x_column` and `y_columns` so the data never has to \
+            pass through the conversation. Returns the row count and each series' min and max.",
+        access: ToolAccess::ReadOnly,
+        parameters: || parameters(false),
+    },
+    ToolDef {
+        name: SHOW_CANVAS,
+        title: "Show canvas",
+        description: "Show the user an interactive HTML page (a calculator, simulation, game \
+            or small widget) below this call. Pass one self-contained HTML document of at most \
+            512 KB as `html`: inline scripts and styles only, images and fonts as data: URIs, \
+            and any data it needs embedded. It runs sandboxed, without network, storage or \
+            files, and only when the user starts it.",
+        access: ToolAccess::ReadOnly,
+        parameters: canvas_parameters,
+    },
+];
 
 pub(crate) fn def(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// The tool's schema; the file fields are offered only when native tools are on for the run
-/// and `preview_data` runs without asking.
+fn canvas_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string", "description": "Short canvas title." },
+            "html": {
+                "type": "string",
+                "description": format!(
+                    "The complete HTML document, at most {} KB. Nothing external: no \
+                     `<script src>`, stylesheet links, web fonts or remote images.",
+                    MAX_HTML_BYTES / 1024
+                )
+            }
+        },
+        "required": ["title", "html"]
+    })
+}
+
+/// `show_chart`'s schema; the file fields are offered only when native tools are on for the
+/// run and `preview_data` runs without asking.
 pub(crate) fn parameters(file_allowed: bool) -> Value {
     let mut props = json!({
         "type": { "type": "string", "enum": ["line", "bar", "area", "scatter", "pie"] },
@@ -221,6 +255,17 @@ mod tests {
     use super::*;
     use crate::native::paths::tests::tree;
     use serde_json::json;
+
+    #[test]
+    fn canvas_schema_requires_title_and_html() {
+        let schema = (def(SHOW_CANVAS).unwrap().parameters)();
+        assert_eq!(schema["required"], json!(["title", "html"]));
+        let html = schema["properties"]["html"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(html.contains("512 KB"), "{html}");
+        assert_eq!(def(SHOW_CANVAS).unwrap().access, ToolAccess::ReadOnly);
+    }
 
     #[test]
     fn schema_offers_file_fields_only_when_allowed() {

@@ -59,6 +59,8 @@ import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSet
 import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
+import type { CanvasFrame } from "$lib/generated/bindings/CanvasFrame";
+import type { CanvasSpec } from "$lib/generated/bindings/CanvasSpec";
 import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
 import type { ChartSeries } from "$lib/generated/bindings/ChartSeries";
 import type { ChartPoint } from "$lib/generated/bindings/ChartPoint";
@@ -73,6 +75,8 @@ export type {
   SandboxStatus,
   Artifact,
   ArtifactToolsStatus,
+  CanvasFrame,
+  CanvasSpec,
   ChartSpec,
   ChartSeries,
   ChartPoint,
@@ -250,9 +254,15 @@ export const commands = {
   /** Reveals that file in the OS file manager; Rust re-resolves the path. */
   revealNativeFile: (chatId: ChatId, path: string) => invoke<void>("reveal_native_file", { chatId, path }),
 
-  // Artifacts (charts) created by built-in tools, rendered from storage.
+  // Artifacts (charts, canvases) created by built-in tools, rendered from storage.
   getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),
   getArtifact: (chatId: ChatId, id: string) => invoke<Artifact>("get_artifact", { chatId, id }),
+  /** Starts a canvas: a sandboxed frame URL whose token loads only this chat's canvas.
+   *  Refused unless webview isolation is enforced on this computer. */
+  mintCanvasToken: (chatId: ChatId, artifactId: string) =>
+    invoke<CanvasFrame>("mint_canvas_token", { chatId, artifactId }),
+  /** Ends a frame's access (Stop, or its card unmounting); the token never works again. */
+  revokeCanvasToken: (token: string) => invoke<void>("revoke_canvas_token", { token }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

@@ -373,6 +373,18 @@ const CHART_FILE_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+const CANVAS_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_v","type":"function","function":{"name":"show_canvas","arguments":"{\"title\":\"Counter\",\"html\":\"<button id=b>0</button><script>b.onclick=()=>b.textContent++</script>\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+const EMPTY_CANVAS_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_e","type":"function","function":{"name":"show_canvas","arguments":"{\"title\":\"Blank\",\"html\":\" \"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 /// Works the same in bash and PowerShell.
 const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo ran; echo hi > made.txt\"}"}}]},"finish_reason":null}]}"#,
@@ -540,7 +552,10 @@ async fn native_tools_are_offered_only_where_allowed() {
     let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["show_chart"]);
+    assert_eq!(
+        offered_tools(&requests.await.unwrap()[0]),
+        ["show_chart", "show_canvas"]
+    );
 
     // On in Settings, but turned off in this chat.
     enable_native(&h);
@@ -555,7 +570,10 @@ async fn native_tools_are_offered_only_where_allowed() {
     .unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["show_chart"]);
+    assert_eq!(
+        offered_tools(&requests.await.unwrap()[0]),
+        ["show_chart", "show_canvas"]
+    );
 
     // An agent without a `builtin:native` entry.
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
@@ -819,15 +837,112 @@ async fn tool_result(db: &Db, chat_id: ChatId) -> (serde_json::Value, bool) {
 }
 
 fn artifact_id(content: &serde_json::Value) -> ArtifactId {
+    artifact_of_kind(content, "chart")
+}
+
+fn artifact_of_kind(content: &serde_json::Value, kind: &str) -> ArtifactId {
     let part = content
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["type"] == "artifact")
         .unwrap_or_else(|| panic!("no artifact part: {content}"));
-    assert_eq!(part["kind"], "chart");
+    assert_eq!(part["kind"], kind);
     assert_eq!(part["version"], 1);
     part["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canvases_are_stored_and_summarized_without_their_html() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![CANVAS_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "make a counter"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let first = common::request_json(&requests[0]);
+    let tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "show_canvas")
+        .expect("show_canvas offered");
+    assert_eq!(
+        tool["function"]["parameters"]["required"],
+        serde_json::json!(["title", "html"])
+    );
+    let system = first["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("Canvases:") && system.contains("No network and no storage"),
+        "{system}"
+    );
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("Saved the canvas \"Counter\""), "{text}");
+    assert!(
+        !text.contains("<button"),
+        "the result never repeats the html: {text}"
+    );
+    let id = artifact_of_kind(&content, "canvas");
+    let stored = db
+        .call(move |c| artifacts_repo::get(c, chat.id, id))
+        .await
+        .unwrap();
+    let ArtifactPayload::Canvas(spec) = stored.payload else {
+        panic!("a canvas")
+    };
+    assert_eq!(spec.title, "Counter");
+    assert!(spec.html.starts_with("<button id=b>0</button><script>"));
+    assert!(
+        !h.services.native.workspace_path(chat.id).exists(),
+        "a canvas needs no workspace"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_canvas_is_a_tool_error_and_stores_nothing() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _requests) = scripted(&h, vec![EMPTY_CANVAS_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "make nothing"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(is_error, "{content}");
+    assert!(content.to_string().contains("`html` is empty"), "{content}");
+    let stored: i64 = db
+        .call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE chat_id = ?1",
+                [chat.id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -866,7 +981,9 @@ async fn inline_charts_work_without_native_tools() {
         .call(move |c| artifacts_repo::get(c, chat.id, id))
         .await
         .unwrap();
-    let ArtifactPayload::Chart(spec) = stored.payload;
+    let ArtifactPayload::Chart(spec) = stored.payload else {
+        panic!("a chart")
+    };
     assert_eq!(spec.title, "Sales");
     assert_eq!(spec.series[0].points.len(), 2);
     // The model gets the summary, never the artifact reference.
@@ -927,7 +1044,9 @@ async fn charts_from_a_file_are_snapshots() {
     std::fs::write(ws.join("d.csv"), "day,visits\nMon,999\n").unwrap();
     let after = get().await;
     assert_eq!(before, after, "editing the file doesn't change the chart");
-    let ArtifactPayload::Chart(spec) = after.payload;
+    let ArtifactPayload::Chart(spec) = after.payload else {
+        panic!("a chart")
+    };
     assert_eq!(spec.series[0].points.len(), 3);
     assert!(requests[1].contains("3 rows"), "{}", requests[1]);
 }
@@ -1044,7 +1163,7 @@ async fn chats_with_calls_under_the_old_chart_name_replay_and_keep_their_chart()
     sink.wait().await;
 
     let raw = requests.await.unwrap().remove(0);
-    assert_eq!(offered_tools(&raw), ["show_chart"]);
+    assert_eq!(offered_tools(&raw), ["show_chart", "show_canvas"]);
     let request = common::request_json(&raw);
     let history = request["messages"].as_array().unwrap();
     let call = history
@@ -1069,7 +1188,9 @@ async fn chats_with_calls_under_the_old_chart_name_replay_and_keep_their_chart()
         .call(move |c| artifacts_repo::get(c, id, artifact))
         .await
         .unwrap();
-    let ArtifactPayload::Chart(spec) = chart.payload;
+    let ArtifactPayload::Chart(spec) = chart.payload else {
+        panic!("a chart")
+    };
     assert_eq!(spec.title, "Sales");
 }
 

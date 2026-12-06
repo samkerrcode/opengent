@@ -30,6 +30,7 @@ Each feature is described the same way:
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
 | | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
+| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations, saved with the chat |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
@@ -438,7 +439,8 @@ information. It costs roughly 20 tokens per request plus about 10 per user messa
 
 ## Tools (MCP connections)
 
-Tools are built in ([native tools](#native-tools--workspace), [charts](#charts)) or come from
+Tools are built in ([native tools](#native-tools--workspace), [charts](#charts),
+[canvases](#canvases)) or come from
 [MCP](https://modelcontextprotocol.io) servers you connect. The model proposes a call; your
 permissions decide whether it runs.
 
@@ -721,7 +723,8 @@ when it asks turns file charts on for that chat's later turns.
    keys (Home and End jump to the ends). **View data** opens a table of every value.
    A value that's missing from the file shows as *no value*.
 3. *Settings → Artifacts* turns charts off app-wide and sets the `show_chart`
-   permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
+   permission (*Allow* by default, or *Ask*, or *Disable*); the permissions are shown
+   only while artifacts are on. In a chat, ⚒ **Tools** lists
    *Artifacts* below *Native tools*: turn it off for the chat or change the permission
    there. Agents can make charts once you tick **Artifacts** in the agent editor's *Tools*
    card.
@@ -764,6 +767,48 @@ grouped side by side, not stacked, and areas overlap. Charts can't be exported a
 yet. Models that don't support tool calls can't make charts. Chats from 0.3 show the tool
 under its old name, `create_chart`; their charts still show, and a permission you set for
 it then applies to `show_chart`.
+
+### Canvases
+
+**What.** A model can make something for you to operate rather than read, such as a
+calculator, a simulation or a small game, as one self-contained HTML page. The canvas is
+saved with the chat, below the tool call that made it. For a picture of data the model uses
+a [chart](#charts) instead.
+
+**How to use.**
+
+1. Canvases are on with charts: *Settings → Artifacts* (**Let models show charts and
+   canvases**) turns both off app-wide and sets the `show_canvas` permission. In a chat,
+   ⚒ **Tools** → *Artifacts* turns it off or changes the permission, and agents get it when
+   you tick **Artifacts** in the agent editor's *Tools* card.
+2. Ask for something interactive ("make a tip calculator", "simulate a bouncing ball with
+   a gravity slider"). The model then says what the canvas does and how to use it.
+3. This version shows the canvas's title in the chat but can't run it yet.
+
+**How it works.** The model calls the built-in `show_canvas` tool with a title and the
+page. The app checks the size and stores the page with the chat; it is deleted with the
+chat, or with the reply that made it when you retry or edit an earlier message. The model
+is told what works in a canvas, gets back only a short confirmation, and never sees it run.
+The page is never shown as part of the app: it is served only to an isolated frame, at a
+link that opens just that chat's canvas and stops working when the frame is stopped, closed
+or its chat deleted, and with a policy that blocks every network request. Nothing is served
+on a computer where the app couldn't confirm at startup that its webview is locked down. In
+the [command line](#command-line-opengent) a canvas is reported as a `[canvas]` line with
+its title; the page itself is never printed.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Page size | 512 KB, one HTML file |
+| Title | 120 characters |
+
+A canvas can't load anything from outside the page: no scripts, stylesheets, fonts or
+images from the web (so no CDN libraries); images and fonts work only embedded as `data:`
+URIs. It has no network and no storage, so its state is lost when it stops or the chat is
+reopened, and it can't read workspace files: any data it needs is written into the page.
+Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't work, and
+the clipboard may not. Models that don't support tool calls can't make canvases.
 
 ### Connections
 
@@ -1137,7 +1182,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
-| **Artifacts** | **Let models show charts**, the *Default permission* and `show_chart`'s permission for every chat and agent (see [Charts](#charts)) |
+| **Artifacts** | **Let models show charts and canvases**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 

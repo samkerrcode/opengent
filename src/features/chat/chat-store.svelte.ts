@@ -17,6 +17,7 @@ import { applyRunEvent, emptyTurn, isTerminal, type AssistantTurn, type TurnSegm
 import type { ToolCallStatus } from "$lib/ipc/commands";
 import { providerStore } from "$features/providers/provider-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
+import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 import { nav } from "$lib/state/nav.svelte";
 import { blockedReason } from "$lib/attachments";
 
@@ -274,6 +275,7 @@ class ChatStore {
       this.error = describeError(e);
       return;
     }
+    artifactStore.forgetChat(id);
     this.chats = this.chats.filter((c) => c.summary.id !== id);
     if (this.activeId === id) {
       this.activeId = this.chats[0]?.summary.id ?? null;

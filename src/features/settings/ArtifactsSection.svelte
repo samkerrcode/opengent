@@ -37,64 +37,66 @@
   }
 </script>
 
-<SettingsGroup title="Charts">
+<SettingsGroup title="Charts and canvases">
   <SettingRow
-    label="Let models show charts"
-    description="Models can draw a line, bar, area, scatter or pie chart below their reply. The chart is drawn by the app from validated values. With native tools on, a chart can read a data file in the workspace or a granted folder without its contents being sent to the model. Plain chats get charts by default; agents only when you add them in the agent's tools."
+    label="Let models show charts and canvases"
+    description="Models can draw a line, bar, area, scatter or pie chart below their reply. The chart is drawn by the app from validated values. With native tools on, a chart can read a data file in the workspace or a granted folder without its contents being sent to the model. A canvas is an interactive page a model writes, such as a calculator or a simulation; it is saved with the chat. Plain chats get both by default; agents only when you add them in the agent's tools."
     error={enableError}
   >
     {#if artifacts}
       <Switch
         checked={artifacts.enabled}
         onchange={(on) => update({ artifacts: { enabled: on } }, (e) => (enableError = e))}
-        label="Let models show charts"
+        label="Let models show charts and canvases"
       />
     {/if}
   </SettingRow>
 </SettingsGroup>
 
-<SettingsGroup
-  title="Tool permissions"
-  description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here."
->
-  <SettingRow
-    label="Default permission"
-    description="Used for each tool without its own permission below."
-    error={policyError}
-    controlId="artifacts-default-policy"
+{#if artifacts?.enabled}
+  <SettingsGroup
+    title="Tool permissions"
+    description="Defaults for every chat and agent. A chat or agent can choose Allow or Ask for itself, but can't turn on a tool disabled here."
   >
-    {#if artifacts}
-      <select
-        id="artifacts-default-policy"
-        value={artifacts.default_policy}
-        onchange={(e) =>
-          update({ artifacts: { default_policy: e.currentTarget.value as ToolPolicy } }, (err) => (policyError = err))}
-      >
-        <option value="always_allow">Allow</option>
-        <option value="ask">Ask</option>
-      </select>
-      {#if overrides}
-        <button class="btn-ghost btn-sm" onclick={() => setPolicies({})} title="Clear per-tool choices so every tool follows the default">Reset all</button>
+    <SettingRow
+      label="Default permission"
+      description="Used for each tool without its own permission below."
+      error={policyError}
+      controlId="artifacts-default-policy"
+    >
+      {#if artifacts}
+        <select
+          id="artifacts-default-policy"
+          value={artifacts.default_policy}
+          onchange={(e) =>
+            update({ artifacts: { default_policy: e.currentTarget.value as ToolPolicy } }, (err) => (policyError = err))}
+        >
+          <option value="always_allow">Allow</option>
+          <option value="ask">Ask</option>
+        </select>
+        {#if overrides}
+          <button class="btn-ghost btn-sm" onclick={() => setPolicies({})} title="Clear per-tool choices so every tool follows the default">Reset all</button>
+        {/if}
       {/if}
+    </SettingRow>
+    {#if artifacts && artifactStore.status}
+      <ul class="tools" aria-label="Permission for each artifact tool">
+        {#each artifactStore.status.tools as t (t.name)}
+          {@const own = artifacts.tool_policies[t.name]}
+          {@const policy = own ?? artifacts.default_policy}
+          <li class="tool" class:off={policy === "block"}>
+            <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
+            <ToolAccessBadge access={t.access} />
+            {#if own}
+              <button class="ovr" title="Set for this tool — click to use the default permission" onclick={() => setTool(t.name, null)}>●</button>
+            {/if}
+            <ToolPolicySelect value={policy} label="Permission for {t.name}" onchange={(p) => setTool(t.name, p)} />
+          </li>
+        {/each}
+      </ul>
     {/if}
-  </SettingRow>
-  {#if artifacts && artifactStore.status}
-    <ul class="tools" aria-label="Permission for each artifact tool">
-      {#each artifactStore.status.tools as t (t.name)}
-        {@const own = artifacts.tool_policies[t.name]}
-        {@const policy = own ?? artifacts.default_policy}
-        <li class="tool" class:off={policy === "block"}>
-          <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
-          <ToolAccessBadge access={t.access} />
-          {#if own}
-            <button class="ovr" title="Set for this tool — click to use the default permission" onclick={() => setTool(t.name, null)}>●</button>
-          {/if}
-          <ToolPolicySelect value={policy} label="Permission for {t.name}" onchange={(p) => setTool(t.name, p)} />
-        </li>
-      {/each}
-    </ul>
-  {/if}
-</SettingsGroup>
+  </SettingsGroup>
+{/if}
 
 <style>
   select {

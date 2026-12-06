@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { artifactRefs, canRender } from "./artifacts";
+import { artifactRefs, canRender, isKnownCanvas } from "./artifacts";
 
 describe("artifactRefs", () => {
   it("picks well-formed artifact parts out of a tool result", () => {
@@ -24,5 +24,12 @@ describe("artifactRefs", () => {
     expect(canRender({ kind: "chart", version: 1 })).toBe(true);
     expect(canRender({ kind: "chart", version: 2 })).toBe(false);
     expect(canRender({ kind: "html", version: 1 })).toBe(false);
+    expect(canRender({ kind: "canvas", version: 1 })).toBe(false);
+  });
+
+  it("tells a known canvas from one made by a newer version", () => {
+    expect(isKnownCanvas({ kind: "canvas", version: 1 })).toBe(true);
+    expect(isKnownCanvas({ kind: "canvas", version: 2 })).toBe(false);
+    expect(isKnownCanvas({ kind: "chart", version: 1 })).toBe(false);
   });
 });

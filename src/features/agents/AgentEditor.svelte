@@ -307,7 +307,7 @@
               <Switch checked={cur?.on ?? false} onchange={(v) => toggleServer(artifactTools, v)}>
                 <span class="sname">{artifactStore.status.name}</span>
               </Switch>
-              <span class="sstatus">{artifactStore.status.enabled ? "built-in charts" : "off in Settings"}</span>
+              <span class="sstatus">{artifactStore.status.enabled ? "built-in charts and canvases" : "off in Settings"}</span>
               {#if cur?.on}<span class="scount">{selectedCount(artifactTools, cur.access)}</span>{/if}
             </div>
             {#if cur?.on}

@@ -1,14 +1,19 @@
-// Fetched artifacts, cached by id (they never change once stored), and the artifact tools'
-// status from Settings → Artifacts.
+// Fetched artifacts, cached by chat and id (they never change once stored, and an artifact
+// is only ever read through its own chat), and the artifact tools' status from
+// Settings → Artifacts.
 import { commands, describeError, type Artifact, type ArtifactToolsStatus } from "$lib/ipc/commands";
 import { mcpStore } from "$features/mcp/mcp-store.svelte";
 
 type Entry = { artifact: Artifact | null; error: string | null };
 
-class ArtifactStore {
+const key = (chatId: string, id: string) => `${chatId}/${id}`;
+
+export class ArtifactStore {
   status = $state<ArtifactToolsStatus | null>(null);
   entries = $state<Record<string, Entry>>({});
   private pending = new Map<string, Promise<void>>();
+  /** Deleted chats: nothing of theirs is fetched or cached again (chat ids are never reused). */
+  private forgotten = new Set<string>();
 
   async loadStatus() {
     try {
@@ -23,27 +28,36 @@ class ArtifactStore {
     await Promise.all([this.loadStatus(), mcpStore.load()]);
   }
 
-  get(id: string): Entry | undefined {
-    return this.entries[id];
+  get(chatId: string, id: string): Entry | undefined {
+    return this.entries[key(chatId, id)];
   }
 
-  /** Loads an artifact once; concurrent callers share the request. A failure is kept too,
-   *  so the view's effect re-running on it can never start another request. */
+  /** Loads a chat's artifact once; concurrent callers share the request. A failure is kept
+   *  too, so the view's effect re-running on it can never start another request. */
   fetch(chatId: string, id: string): Promise<void> {
-    if (this.entries[id]) return Promise.resolve();
-    const running = this.pending.get(id);
+    const k = key(chatId, id);
+    if (this.entries[k] || this.forgotten.has(chatId)) return Promise.resolve();
+    const running = this.pending.get(k);
     if (running) return running;
+    const store = (entry: Entry) => {
+      if (!this.forgotten.has(chatId)) this.entries[k] = entry;
+    };
     const p = commands
       .getArtifact(chatId, id)
-      .then((artifact) => {
-        this.entries[id] = { artifact, error: null };
-      })
-      .catch((e) => {
-        this.entries[id] = { artifact: null, error: describeError(e) };
-      })
-      .finally(() => this.pending.delete(id));
-    this.pending.set(id, p);
+      .then((artifact) => store({ artifact, error: null }))
+      .catch((e) => store({ artifact: null, error: describeError(e) }))
+      .finally(() => this.pending.delete(k));
+    this.pending.set(k, p);
     return p;
+  }
+
+  /** The chat was deleted: drop its artifacts, including any still being fetched. */
+  forgetChat(chatId: string) {
+    this.forgotten.add(chatId);
+    const prefix = `${chatId}/`;
+    for (const k of Object.keys(this.entries)) {
+      if (k.startsWith(prefix)) delete this.entries[k];
+    }
   }
 }
 
