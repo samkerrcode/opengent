@@ -3,6 +3,13 @@
   // a fresh token and loads it in a sandboxed frame; Stop (or the card unmounting) removes
   // the frame and revokes the token. Source shows the page as inert text. Where isolation
   // isn't confirmed, only Source is offered.
+  //
+  // Maximize lays the same card over the chat pane (sidebar still visible) with CSS alone:
+  // the frame is never moved or re-created, so a running canvas keeps its state. A
+  // placeholder holds the card's height in the transcript meanwhile, so nothing below jumps.
+  // Restore, Escape or Stop puts it back.
+  import { tick } from "svelte";
+  import { nav } from "$lib/state/nav.svelte";
   import type { ArtifactRef } from "../artifacts";
   import { artifactStore } from "../artifact-store.svelte";
   import { isolationStore } from "./isolation.svelte";
@@ -13,6 +20,11 @@
 
   let tab = $state<"preview" | "source">("preview");
   let error = $state<string | null>(null);
+  let maximized = $state(false);
+  /** The card's height in the transcript, held by the placeholder while maximized. */
+  let slotHeight = $state<number | null>(null);
+  let card = $state<HTMLElement | null>(null);
+  let sizeButton = $state<HTMLButtonElement | null>(null);
 
   const key = $derived(canvasKey(chatId, ref.id));
   const title = $derived(ref.title || "Canvas");
@@ -44,10 +56,30 @@
 
   function stop() {
     canvasRunner.stop(key);
+    void setMaximized(false);
+  }
+
+  async function setMaximized(on: boolean) {
+    if (on === maximized) return;
+    slotHeight = on ? (card?.offsetHeight ?? null) : null;
+    maximized = on;
+    // The button moves with the card; keep focus on it so the keyboard follows.
+    await tick();
+    sizeButton?.focus();
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    if (maximized && e.key === "Escape" && !nav.modal && !e.defaultPrevented) {
+      e.preventDefault();
+      void setMaximized(false);
+    }
   }
 </script>
 
-<section class="canvas-card" aria-label="Canvas: {title}">
+<svelte:window {onkeydown} />
+
+<div class="slot" style:height={slotHeight === null ? undefined : `${slotHeight}px`}>
+<section class="canvas-card" class:maximized aria-label="Canvas: {title}" bind:this={card}>
   <div class="head">
     <span class="kind">Canvas</span>
     <span class="title" {title}>{title}</span>
@@ -68,6 +100,20 @@
         {starting ? "Starting…" : "Run preview"}
       </button>
     {/if}
+    <button
+      type="button"
+      class="icon"
+      bind:this={sizeButton}
+      aria-label={maximized ? "Restore canvas size" : "Maximize canvas"}
+      title={maximized ? "Restore (Esc)" : "Maximize"}
+      onclick={() => setMaximized(!maximized)}
+    >
+      {#if maximized}
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 2.5v4h-4M9.5 13.5v-4h4M6.5 6.5 2 2M9.5 9.5 14 14"/></svg>
+      {:else}
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/></svg>
+      {/if}
+    </button>
   </div>
 
   {#if error}
@@ -109,16 +155,62 @@
     </div>
   {/if}
 </section>
+</div>
 
 <style>
-  .canvas-card {
+  .slot {
     margin: 6px 0 10px;
+  }
+  .canvas-card {
     max-width: 760px;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--bg-sunken);
     font-size: 13px;
     overflow: hidden;
+  }
+  /* Over the chat pane (main.canvas is the containing block; the transcript's scroller
+     isn't positioned, so the card neither scrolls nor clips with it). Below the drop overlay. */
+  .canvas-card.maximized {
+    position: absolute;
+    inset: var(--space-3);
+    z-index: 3;
+    max-width: none;
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow-2);
+  }
+  .maximized .pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .maximized .pane[hidden] {
+    display: none;
+  }
+  .maximized .frame {
+    flex: 1;
+    height: auto;
+    max-height: none;
+    resize: none;
+  }
+  .maximized .source {
+    flex: 1;
+    max-height: none;
+  }
+  .icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    color: var(--fg-muted);
+  }
+  .icon:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
   }
   .head {
     display: flex;

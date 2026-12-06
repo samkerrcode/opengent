@@ -40,7 +40,7 @@ function card(id = "a", chatId = "c1") {
 }
 
 const button = (target: HTMLElement, label: string) =>
-  [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+  [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === label || b.getAttribute("aria-label") === label);
 
 describe("CanvasCard", () => {
   beforeEach(async () => {
@@ -142,6 +142,51 @@ describe("CanvasCard", () => {
     await pending;
     flushSync();
     expect(button(target, "Run preview")?.disabled).toBe(false);
+    unmount(view);
+  });
+
+  it("maximizes without reloading the frame, and restores with the button, Escape or Stop", async () => {
+    const { target, view } = card();
+    button(target, "Run preview")!.click();
+    await settle();
+    const frame = target.querySelector("iframe")!;
+    const section = target.querySelector("section")!;
+
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(true);
+    expect(target.querySelector("iframe")).toBe(frame);
+    expect(mintCanvasToken).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(button(target, "Restore canvas size"));
+
+    button(target, "Restore canvas size")!.click();
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(false);
+    expect(target.querySelector("iframe")).toBe(frame);
+
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(false);
+
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    button(target, "Stop")!.click();
+    await settle();
+    expect(section.classList.contains("maximized")).toBe(false);
+    expect(target.querySelector("iframe")).toBeNull();
+    unmount(view);
+  });
+
+  it("keeps the view maximized when switching to Source", async () => {
+    const { target, view } = card();
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    button(target, "Source")!.click();
+    await settle();
+    expect(target.querySelector("section")!.classList.contains("maximized")).toBe(true);
+    expect(target.querySelector("pre code")?.textContent).toBe(HTML);
     unmount(view);
   });
 });

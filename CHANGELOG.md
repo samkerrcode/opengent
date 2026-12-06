@@ -33,6 +33,7 @@ under *Unreleased*.
   reports one as a `[canvas]` line.
 - **Chat**: Canvases run in the chat. The canvas card's **Run preview** starts the page in a
   sandboxed frame, **Stop** unloads it, and **Source** shows its code as highlighted text.
+  The card's maximize button spreads it over the chat area without restarting the page.
   Nothing runs until you click, and only one canvas runs at a time. Where the app can't
   confirm its window is locked down, a canvas shows only its source, with the reason;
   *Settings → General → About* shows this as **Canvas isolation**.
