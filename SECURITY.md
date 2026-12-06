@@ -75,7 +75,11 @@ matter:
   of the workspace and granted folders — in the home folder and the app's data folder only
   the folders along the way to a grant, up to about 500 hidden folders, those two folders'
   first (see [the Windows
-  sandbox](docs/features.md#the-windows-sandbox)). The BaseContainer API it relies on
+  sandbox](docs/features.md#the-windows-sandbox)). With network for commands allowed (an
+  opt-in confirmed in a native dialog), a command can also look up any domain name through
+  Windows' DNS client, which the identity-scoped proxy mode the sandbox needs can't turn
+  off; a lookup can carry a little data to a name's DNS server. Connections still reach only
+  the command's relay and through it the proxy. The BaseContainer API it relies on
   (`CreateProcessSecurityEnvironment`, through Microsoft's MXC SDK) is undocumented; an SDK
   or Windows update is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)),
   and a bug that breaks the BaseContainer itself is Microsoft's to fix (report it to us too).

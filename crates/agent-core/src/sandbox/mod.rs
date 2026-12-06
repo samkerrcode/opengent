@@ -17,7 +17,10 @@
 //! to one loopback port (`probe_network`), a [`proxy::Proxy`] of its own
 //! ([`Network::Proxy`]) that lets through only what its [`proxy::Gate`] allows
 //! ([`network`]'s rules). The proxy's environment (`HTTP_PROXY` and the like) is injected
-//! into `Launch::env` here, before `confine`, on the same path.
+//! into `Launch::env` here, before `confine`, on the same path (a backend that puts a relay
+//! in between points them at it). A backend whose proxied commands can also look up names
+//! says so (`network_resolves_names`); callers then use its network only after the user's
+//! opt-in.
 //!
 //! Self-contained on purpose: nothing here depends on MCP or the rest of the crate, so the
 //! runner builds without the `mcp` feature.
@@ -90,7 +93,9 @@ pub struct SandboxPolicy {
     pub network: Network,
     /// Ports on this computer the command may connect to directly, besides its proxy (the
     /// user's `localhost` entries: database clients and the like don't use a proxy). Only
-    /// with [`Network::Proxy`]; backends ignore it otherwise.
+    /// with [`Network::Proxy`]; backends ignore it otherwise. Windows' backend can't open
+    /// them without opening every loopback port, so there they're reached through the proxy
+    /// only.
     pub local_ports: Vec<u16>,
 }
 
@@ -153,6 +158,12 @@ pub trait SandboxBackend: Send + Sync {
     /// ([`Network::Proxy`]) on this host. Only called after `probe` returned `Enforced`, on a
     /// thread that may block; cached. Without it, commands get no network.
     fn probe_network(&self) -> bool {
+        false
+    }
+    /// Whether a proxied command can also look up any domain name through the system's
+    /// resolver, which this backend can't prevent (and a lookup can carry data out). Such a
+    /// backend's network is used only after the user's opt-in.
+    fn network_resolves_names(&self) -> bool {
         false
     }
 }
@@ -218,6 +229,9 @@ pub struct SandboxStatus {
     /// Commands can be given network access to allowed domains through a proxy (the
     /// sandbox lets them reach the proxy and nothing else). False when not enforced.
     pub network: bool,
+    /// With `network`, commands can also look up any domain name (Windows), so network is
+    /// used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+    pub network_resolves_names: bool,
 }
 
 /// A finished command and whether it ran confined.
@@ -288,16 +302,24 @@ impl Sandbox {
             })
     }
 
+    /// Whether a proxied command can also look up any domain name (see
+    /// [`SandboxBackend::network_resolves_names`]). Only meaningful with network.
+    pub fn network_resolves_names(&self) -> bool {
+        self.backend.network_resolves_names()
+    }
+
     pub fn status(&self) -> SandboxStatus {
         let reason = match self.probe() {
             Probe::Enforced => None,
             Probe::Unavailable { reason } => Some(reason.clone()),
         };
+        let network = self.network_available();
         SandboxStatus {
             backend: self.backend.name().into(),
             enforced: reason.is_none(),
             reason,
-            network: self.network_available(),
+            network,
+            network_resolves_names: network && self.network_resolves_names(),
         }
     }
 
@@ -486,10 +508,22 @@ mod tests {
         assert!(e.contains("not run"), "{e}");
     }
 
-    /// Records the launch it was asked to confine; can or can't hold a command to a proxy.
+    /// Records the launch it was asked to confine; can or can't hold a command to a proxy,
+    /// and may let it look up names.
     struct Networked {
         network: bool,
+        resolves: bool,
         seen: Mutex<Option<Launch>>,
+    }
+
+    impl Networked {
+        fn new(network: bool) -> Self {
+            Self {
+                network,
+                resolves: false,
+                seen: Mutex::new(None),
+            }
+        }
     }
 
     impl SandboxBackend for Networked {
@@ -501,6 +535,9 @@ mod tests {
         }
         fn probe_network(&self) -> bool {
             self.network
+        }
+        fn network_resolves_names(&self) -> bool {
+            self.resolves
         }
         fn confine(&self, launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
             *self.seen.lock().unwrap() = Some(launch);
@@ -529,10 +566,7 @@ mod tests {
         };
 
         // Blocked: no proxy variables.
-        let backend = Arc::new(Networked {
-            network: true,
-            seen: Mutex::new(None),
-        });
+        let backend = Arc::new(Networked::new(true));
         let sandbox = Sandbox::with_backend(backend.clone());
         assert!(sandbox.status().network);
         sandbox
@@ -557,11 +591,19 @@ mod tests {
             assert_eq!(var(&seen, "https_proxy"), url);
         }
 
+        assert!(!sandbox.status().network_resolves_names);
+
+        // A backend whose commands can also look up names says so, only with network.
+        for (network, shown) in [(true, true), (false, false)] {
+            let sandbox = Sandbox::with_backend(Arc::new(Networked {
+                resolves: true,
+                ..Networked::new(network)
+            }));
+            assert_eq!(sandbox.status().network_resolves_names, shown);
+        }
+
         // A backend that can't hold a command to the proxy refuses it.
-        let backend = Arc::new(Networked {
-            network: false,
-            seen: Mutex::new(None),
-        });
+        let backend = Arc::new(Networked::new(false));
         let sandbox = Sandbox::with_backend(backend.clone());
         assert!(sandbox.status().enforced && !sandbox.status().network);
         let e = sandbox

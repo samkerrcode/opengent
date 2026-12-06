@@ -137,6 +137,7 @@ pub fn run() {
             commands::resolve_tool_ask,
             commands::get_native_tools_status,
             commands::set_unsandboxed_commands,
+            commands::set_name_lookups,
             commands::get_artifact_tools_status,
             commands::get_artifact,
             commands::mint_canvas_token,

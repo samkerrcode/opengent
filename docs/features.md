@@ -648,7 +648,7 @@ everything" and allow only:
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
-| Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included), no devices on your network, no DNS. With network access *Off*, nothing |
+| Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work |
 | Other | No clipboard, no typing or clicking into other windows |
 
 Everything else is refused with *Access is denied* (or the program's own words for it, such
@@ -663,9 +663,10 @@ Before the first command, the app checks once that Windows has the BaseContainer
 test command in it, which must be able to write its own folder and must be refused reading
 the folder beside it. If that fails — on Windows 10 and Windows 11 before 24H2, for example
 — *Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in
-above. It also checks that a sandboxed command can reach a stand-in proxy and can reach
-neither another service on this computer nor the internet directly; if not, commands get no
-network, and the reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
+above. It also checks that a sandboxed command can reach a stand-in proxy through its relay
+(see below), with data going both ways, and can reach neither another service on this
+computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
+reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while
 they run, and the app never allows that — such a command is refused, not run another way.
 The SDK's telemetry is turned off for every command.
@@ -689,6 +690,25 @@ is hidden only as well as the folder it points to). About 500 folders are hidden
 those in your home folder and the app's data folder first: past that (with very many chats,
 or a granted folder that sits beside hundreds of others) the names in the rest become
 listable.
+
+**Network on Windows.** Windows' sandbox can't let a command connect to just one port on
+this computer: once local connections are open, all of them are. So the app starts a small
+relay for each command that may use the network, in a sandbox of its own, and the
+command may connect to that relay and nothing else; the relay passes each connection to the
+command's proxy. Windows ties one thing to this setup that the app can't turn off: the
+command can look up any domain name (DNS), even one it may not connect to. A lookup can carry
+a little data to whoever runs that name's DNS server, so a command could pass small amounts of
+data from its workspace to a server it can't otherwise reach. For that reason commands have
+no network on Windows until you turn on **Allow network for commands** in *Settings → Native
+tools → Commands* and confirm in the dialog that follows; then *Network* below it works as
+described in [Network for commands](#network-for-commands). Turning it off takes effect from
+the next command. Other differences from macOS:
+
+- Ports on this computer that you allow (`localhost:<port>`) are reached only through the
+  proxy, by programs that use it such as `curl`. Database clients and other programs that
+  connect directly can't reach them.
+- A command that may use the network takes about a second longer to start while its relay
+  starts.
 
 **Limits.**
 
@@ -721,17 +741,20 @@ changing any setting or sending the prompt again.
 
 **How to use.**
 
-1. In *Settings → Native tools → Commands*, choose **Network**:
+1. On Windows, first turn on **Allow network for commands** in *Settings → Native tools →
+   Commands* and confirm (see [Network on Windows](#the-windows-sandbox) for why it starts
+   off). On macOS there is nothing to turn on.
+2. In *Settings → Native tools → Commands*, choose **Network**:
    - **Allowed domains, ask about others** (the default): allowed domains are reached; for
      any other, a chat asks you.
    - **Allowed domains only**: any other domain is refused at once.
    - **Off**: commands get no network at all.
-2. Below it, **Allowed domains** apply to every chat and agent, and **Blocked domains** are
+3. Below it, **Allowed domains** apply to every chat and agent, and **Blocked domains** are
    never reached, whatever any list says, and never asked about.
-3. For one chat or agent, open the ⚒ Tools menu → *Native tools* → **Network** and add
+4. For one chat or agent, open the ⚒ Tools menu → *Native tools* → **Network** and add
    domains there. In a plain chat the list belongs to that chat; in an agent's chat it
    belongs to the agent, so its scheduled runs use it too.
-4. When a command in a chat tries a domain no list covers, its card shows **Let this
+5. When a command in a chat tries a domain no list covers, its card shows **Let this
    command reach example.com?**:
    - **Allow**: for the rest of this reply.
    - **Always allow in this chat** / **Always allow for this agent**: also added to that
@@ -768,8 +791,10 @@ this computer. You can also type any entry with its ports in the main list.
 can let a direct connection through to a chosen remote host, and commands can't look up
 names themselves, so these programs can't reach other computers, even with ports on an
 entry. Ports on other hosts work for programs that use the proxy, such as `curl` and HTTP
-clients. A **service on this computer** is different: each `localhost` port you allow is
-opened in the sandbox itself, so any program can connect to it. To reach a remote database,
+clients. A **service on this computer** is different on macOS: each `localhost` port you
+allow is opened in the sandbox itself, so any program can connect to it. On Windows it is
+reached only through the proxy, like a remote host (see [Network on
+Windows](#the-windows-sandbox)). To reach a remote database,
 run a tunnel or proxy to it on this computer and allow its local port. For example,
 `ssh -L 5432:db.internal:5432 you@bastion`, or a cloud provider's database proxy, plus
 `localhost:5432`.
@@ -830,8 +855,10 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 - The proxy checks the domain the command asked for. It doesn't look inside encrypted
   traffic, so it can't stop a server on an allowed domain from passing requests on
   elsewhere (as some content delivery networks can).
-- Only TCP through the proxy: no UDP, `ping` or direct DNS lookups.
-- A `localhost` port you allow is open to every program a command starts, without going
+- Only TCP through the proxy: no UDP, `ping` or direct DNS lookups — except on Windows,
+  where a command can look up any name once network is allowed (see [Network on
+  Windows](#the-windows-sandbox)).
+- On macOS, a `localhost` port you allow is open to every program a command starts, without going
   through the proxy, so the result doesn't list those connections. Whatever listens there
   (a database with its data, a dev server) is in reach of a command, so allow only the
   services a task needs.

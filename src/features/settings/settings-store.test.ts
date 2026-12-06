@@ -19,7 +19,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false, ...NETWORK },
+      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false, allow_name_lookups: false, ...NETWORK },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { appearance: { theme: "light" } }).appearance.theme).toBe("light");
@@ -30,7 +30,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false, ...NETWORK },
+      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false, allow_name_lookups: false, ...NETWORK },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({
@@ -38,6 +38,7 @@ describe("applyPatch", () => {
       default_policy: "ask",
       tool_policies: { write_file: "block" },
       allow_unsandboxed_commands: false,
+      allow_name_lookups: false,
       ...NETWORK,
     });
   });

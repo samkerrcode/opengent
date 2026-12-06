@@ -247,6 +247,7 @@ export const commands = {
   getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
   /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
   setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
+  setNameLookups: (allow: boolean) => invoke<Settings>("set_name_lookups", { allow }),
   listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
   /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
   addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),

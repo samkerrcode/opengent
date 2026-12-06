@@ -373,7 +373,7 @@ impl BuiltinHost {
     /// What confined commands may reach, for the system prompt. The launcher probed
     /// network support on a blocking thread before this runs, so it's cached.
     fn network_brief(&self, settings: &Settings) -> Option<NetworkBrief> {
-        if !self.inner.native.sandbox().network_available() {
+        if !self.inner.native.commands_network(&settings.native_tools) {
             return None;
         }
         self.inner.network.brief(&settings.native_tools)
@@ -434,9 +434,13 @@ impl BuiltinHost {
                 match group {
                     Group::Native if tool == RUN_COMMAND => {
                         let roots = roots.expect("native calls have roots");
-                        let allow = host.settings.get().native_tools.allow_unsandboxed_commands;
-                        run_command(&inner, &roots, &arguments, allow, &cancel, &runtime)
-                            .map(Ran::Text)
+                        let settings = host.settings.get().native_tools;
+                        let network = inner.native.commands_network(&settings);
+                        let allow = settings.allow_unsandboxed_commands;
+                        run_command(
+                            &inner, &roots, &arguments, allow, network, &cancel, &runtime,
+                        )
+                        .map(Ran::Text)
                     }
                     Group::Native => {
                         let roots = roots.expect("native calls have roots");
@@ -469,13 +473,15 @@ impl BuiltinHost {
 
 /// Runs one `run_command` call through the sandbox launch path; `allow_unsandboxed` is the
 /// user's opt-in, read at dispatch. A confined command gets a proxy of its own when
-/// commands may use the network and this computer's sandbox can hold it to the proxy; the
-/// proxy stops with the command.
+/// commands may use the network and `network` (`NativeTools::commands_network`: this
+/// computer's sandbox can hold it to the proxy, on the user's terms); the proxy stops with
+/// the command.
 fn run_command(
     inner: &Inner,
     roots: &Roots,
     arguments: &Value,
     allow_unsandboxed: bool,
+    network: bool,
     cancel: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
@@ -484,7 +490,7 @@ fn run_command(
         command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
     let mut limits = command::limits(&req, inner.result_cap);
     let sandbox = inner.native.sandbox();
-    let gate = (sandbox.enforced() && sandbox.network_available())
+    let gate = (sandbox.enforced() && network)
         .then(|| inner.network.command_gate())
         .flatten();
     let local_ports = gate.as_ref().map(|g| g.local_ports()).unwrap_or_default();

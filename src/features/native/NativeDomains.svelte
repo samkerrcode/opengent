@@ -13,7 +13,7 @@
 
   const domains = $derived(nativeStore.domainsFor(scope) ?? []);
   const native = $derived(settingsStore.settings?.native_tools);
-  const mode = $derived(networkState(nativeStore.status, native?.network));
+  const mode = $derived(networkState(nativeStore.status, native));
   const whose = $derived(scope.kind === "agent" ? "this agent's" : "this chat's");
   const global = $derived(native?.allowed_domains.length ?? 0);
 
@@ -29,6 +29,11 @@
     <p class="hint">No sandbox on this computer: commands run without one reach the network like any program you run, and no domain rules apply.</p>
   {:else if mode === "unavailable"}
     <p class="hint">Commands can't use the network on this computer: its sandbox can't keep them to the allowed domains.</p>
+  {:else if mode === "lookups"}
+    <p class="hint">
+      Off on this computer until you allow it in Settings → Native tools: its sandbox can keep commands to the allowed
+      domains, but can't stop them looking up any domain name.
+    </p>
   {:else if mode}
     <p class="hint">
       {#if mode === "off"}

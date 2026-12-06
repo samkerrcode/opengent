@@ -59,6 +59,11 @@ pub struct NativeToolsSettings {
     /// available. Off by default; only the app turns it on, after a native confirmation
     /// dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
     pub allow_unsandboxed_commands: bool,
+    /// Sandboxed commands may have network where the sandbox can't also stop them looking
+    /// up domain names (Windows: `SandboxStatus::network_resolves_names`); without it they
+    /// get none there. Off by default; only the app turns it on, after a native
+    /// confirmation dialog (`SettingsStore::set_name_lookups`), never a plain settings update.
+    pub allow_name_lookups: bool,
     /// What sandboxed commands may reach on the network.
     pub network: CommandNetwork,
     /// Domains every chat's and agent's commands may reach (`crate::sandbox::network`'s
@@ -75,6 +80,7 @@ impl Default for NativeToolsSettings {
             default_policy: ToolPolicy::AlwaysAllow,
             tool_policies: BTreeMap::new(),
             allow_unsandboxed_commands: false,
+            allow_name_lookups: false,
             network: CommandNetwork::default(),
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
@@ -378,7 +384,8 @@ impl SettingsStore {
     /// Applies a partial update — `{ section: { field: value } }`, each value replacing the
     /// stored one — validates and persists it, and returns the new settings. Unknown keys
     /// and invalid values are rejected; on any error nothing changes. Settings that need a
-    /// confirmation outside the webview (`allow_unsandboxed_commands`) can't be changed here.
+    /// confirmation outside the webview (`allow_unsandboxed_commands`, `allow_name_lookups`)
+    /// can't be changed here.
     pub fn update(&self, patch: &Value) -> Result<Settings> {
         self.apply(|current| {
             let next: Settings = apply_patch(current, patch)?;
@@ -390,6 +397,22 @@ impl SettingsStore {
                         .into(),
                 ));
             }
+            if next.native_tools.allow_name_lookups != current.native_tools.allow_name_lookups {
+                return Err(Error::InvalidInput(
+                    "letting commands look up domain names is changed with its own confirmation"
+                        .into(),
+                ));
+            }
+            Ok(next)
+        })
+    }
+
+    /// Lets commands have network where they can also look up domain names, or stops it.
+    /// The host calls this only after the user confirmed turning it on in a native dialog.
+    pub fn set_name_lookups(&self, allow: bool) -> Result<Settings> {
+        self.apply(|current| {
+            let mut next = current.clone();
+            next.native_tools.allow_name_lookups = allow;
             Ok(next)
         })
     }
@@ -635,6 +658,7 @@ mod tests {
             "default_policy": "always_allow",
             "tool_policies": {},
             "allow_unsandboxed_commands": false,
+            "allow_name_lookups": false,
             "network": "ask",
             "allowed_domains": [],
             "blocked_domains": []
@@ -712,6 +736,47 @@ mod tests {
             ro.set_unsandboxed_commands(true).is_err(),
             "the CLI can't flip it"
         );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn name_lookups_need_their_own_setter() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        let on = json!({ "native_tools": { "allow_name_lookups": true } });
+        assert!(matches!(store.update(&on), Err(Error::InvalidInput(_))));
+        assert!(!store.get().native_tools.allow_name_lookups);
+        let section = serde_json::to_value(&store.get().native_tools).unwrap();
+        store.update(&json!({ "native_tools": section })).unwrap();
+        assert!(
+            store
+                .set_name_lookups(true)
+                .unwrap()
+                .native_tools
+                .allow_name_lookups
+        );
+        assert!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allow_name_lookups,
+            "persisted"
+        );
+        let off = json!({ "native_tools": { "allow_name_lookups": false } });
+        assert!(
+            store.update(&off).is_err(),
+            "turning it off goes through the setter too"
+        );
+        assert!(
+            !store
+                .set_name_lookups(false)
+                .unwrap()
+                .native_tools
+                .allow_name_lookups
+        );
+        let ro = SettingsStore::load_read_only(&root).unwrap();
+        assert!(ro.set_name_lookups(true).is_err(), "the CLI can't flip it");
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

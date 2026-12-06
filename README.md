@@ -270,7 +270,9 @@ start? Try an issue labeled
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
   `run_command` has no sandbox on Windows 10 or Windows 11 before 24H2: there, commands run
   only after you opt in, with your account's full permissions. In the Windows sandbox, programs installed only for you (under `AppData` or
-  your home folder) can't run unless you grant their folder. Per-tool limits are in the
+  your home folder) can't run unless you grant their folder, and commands get network only
+  after you turn on *Allow network for commands*, because Windows then also lets them look
+  up any domain name (DNS). Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.

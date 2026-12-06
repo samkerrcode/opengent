@@ -27,6 +27,13 @@ tool_policies: Record<string, ToolPolicy>,
  */
 allow_unsandboxed_commands: boolean, 
 /**
+ * Sandboxed commands may have network where the sandbox can't also stop them looking
+ * up domain names (Windows: `SandboxStatus::network_resolves_names`); without it they
+ * get none there. Off by default; only the app turns it on, after a native
+ * confirmation dialog (`SettingsStore::set_name_lookups`), never a plain settings update.
+ */
+allow_name_lookups: boolean, 
+/**
  * What sandboxed commands may reach on the network.
  */
 network: CommandNetwork, 

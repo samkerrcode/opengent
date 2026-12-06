@@ -1,11 +1,13 @@
 <script lang="ts">
+  import { isMac } from "$lib/platform";
   import DomainList from "./DomainList.svelte";
   import { isLocalEntry, localEntry } from "./native";
 
   // The less common network settings, collapsed until the user opens them: ports on other
   // hosts (any entry can carry them) and services on this computer (`localhost:<port>`
-  // entries, which the sandbox opens to direct connections). Entries go in the same list as
-  // the domains; Rust checks and stores them.
+  // entries, which macOS's sandbox opens to direct connections and Windows' reaches only
+  // through the proxy). Entries go in the same list as the domains; Rust checks and stores
+  // them.
   let {
     domains,
     whose,
@@ -33,11 +35,19 @@
       connect directly and can't reach them.
     </p>
     <span class="k">Services on this computer</span>
-    <p class="hint">
-      Ports of a database or server running here (localhost) that {whose} commands may connect to, with any program,
-      database clients included. Every other port stays closed. For a remote database, run a tunnel to it here
-      (<code>ssh -L 5432:db.internal:5432 …</code>) and add its local port.
-    </p>
+    {#if isMac}
+      <p class="hint">
+        Ports of a database or server running here (localhost) that {whose} commands may connect to, with any program,
+        database clients included. Every other port stays closed. For a remote database, run a tunnel to it here
+        (<code>ssh -L 5432:db.internal:5432 …</code>) and add its local port.
+      </p>
+    {:else}
+      <p class="hint">
+        Ports of a server running here (localhost) that {whose} commands may reach through the proxy, as HTTP tools do.
+        On Windows the sandbox can't open them to direct connections, so database clients can't reach them. Every other
+        port stays closed.
+      </p>
+    {/if}
     <DomainList
       domains={local}
       label="Ports on this computer for {whose} commands"

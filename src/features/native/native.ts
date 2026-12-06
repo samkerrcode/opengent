@@ -43,14 +43,20 @@ export function unsandboxedCall(
 
 /** What commands may reach on the network here: `unsandboxed` (no sandbox: nothing holds
  * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one:
- * no network), else the mode from Settings. `null` until the status is known. */
-export type NetworkState = "unsandboxed" | "unavailable" | CommandNetwork;
+ * no network), `lookups` (it can, but can't also stop them looking up domain names, and the
+ * user hasn't allowed that: no network), else the mode from Settings. `null` until the
+ * status and settings are known. Mirrors `NativeTools::commands_network`. */
+export type NetworkState = "unsandboxed" | "unavailable" | "lookups" | CommandNetwork;
 
-export function networkState(status: Pick<NativeToolsStatus, "sandbox"> | null, mode: CommandNetwork | undefined): NetworkState | null {
-  if (!status || !mode) return null;
+export function networkState(
+  status: Pick<NativeToolsStatus, "sandbox"> | null,
+  native: Pick<NativeToolsSettings, "network" | "allow_name_lookups"> | undefined,
+): NetworkState | null {
+  if (!status || !native) return null;
   if (!status.sandbox.enforced) return "unsandboxed";
   if (!status.sandbox.network) return "unavailable";
-  return mode;
+  if (status.sandbox.network_resolves_names && !native.allow_name_lookups) return "lookups";
+  return native.network;
 }
 
 /** A host as a question names it: the port only when it isn't HTTP's or HTTPS's (an IPv6

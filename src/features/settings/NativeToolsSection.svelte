@@ -4,7 +4,15 @@
   import Switch from "$lib/components/Switch.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
-  import { commandsUnavailable, commandsUnsandboxed, displayPath, globalPolicy, RUN_COMMAND, withToolPolicy } from "$features/native/native";
+  import {
+    commandsUnavailable,
+    commandsUnsandboxed,
+    displayPath,
+    globalPolicy,
+    networkState,
+    RUN_COMMAND,
+    withToolPolicy,
+  } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
   import DomainList from "$features/native/DomainList.svelte";
@@ -19,9 +27,14 @@
   let policyError = $state<string | null>(null);
   let commandsError = $state<string | null>(null);
   let networkError = $state<string | null>(null);
+  let lookupsError = $state<string | null>(null);
   const sandbox = $derived(nativeStore.status?.sandbox);
   const native = $derived(settingsStore.settings?.native_tools);
   const overrides = $derived(native ? Object.keys(native.tool_policies).length : 0);
+  // Commands can be given network here: the sandbox can hold them to the proxy, and where
+  // they could also look up names, the user allowed that.
+  const networkMode = $derived(networkState(nativeStore.status, native));
+  const networkUsable = $derived(!!sandbox?.network && networkMode !== "lookups");
 
   onMount(() => {
     if (!nativeStore.status) void nativeStore.load();
@@ -47,6 +60,17 @@
       await settingsStore.setUnsandboxedCommands(on);
     } catch (e) {
       commandsError = describeError(e);
+    }
+    await nativeStore.settingsChanged();
+  }
+
+  // Also confirmed in a native dialog in Rust; cancelling leaves it off.
+  async function setNameLookups(on: boolean) {
+    lookupsError = null;
+    try {
+      await settingsStore.setNameLookups(on);
+    } catch (e) {
+      lookupsError = describeError(e);
     }
     await nativeStore.settingsChanged();
   }
@@ -119,18 +143,33 @@
       </SettingRow>
     {/if}
     {#if sandbox.enforced}
+      {#if sandbox.network_resolves_names}
+        <SettingRow
+          label="Allow network for commands"
+          description="On this computer the sandbox keeps commands to the app's proxy, which reaches only allowed domains, but it can't stop them from looking up any domain name (DNS). A command could use lookups to pass small amounts of data, such as a file in its workspace, to a server it can't otherwise reach. Until you turn this on, commands have no network here. Turning it on asks you to confirm."
+          error={lookupsError}
+        >
+          <Switch
+            checked={native.allow_name_lookups}
+            onchange={(on) => void setNameLookups(on)}
+            label="Allow network for commands"
+          />
+        </SettingRow>
+      {/if}
       <SettingRow
         label="Network"
-        description={sandbox.network
-          ? "Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain. With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it."
-          : "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."}
+        description={!sandbox.network
+          ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
+          : !networkUsable
+            ? "Off until you allow network for commands above."
+            : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
         error={networkError}
         controlId="native-network"
       >
         <select
           id="native-network"
-          value={sandbox.network ? native.network : "off"}
-          disabled={!sandbox.network}
+          value={networkUsable ? native.network : "off"}
+          disabled={!networkUsable}
           onchange={(e) =>
             update({ native_tools: { network: e.currentTarget.value as CommandNetwork } }, (err) => (networkError = err))}
         >
@@ -139,7 +178,7 @@
           <option value="ask">Allowed domains, ask about others</option>
         </select>
       </SettingRow>
-      {#if sandbox.network}
+      {#if networkUsable}
         <SettingRow
           label="Allowed domains"
           description="Every chat's and agent's commands may reach these, besides a chat's or agent's own (⚒ Tools menu → Native tools → Network). example.com is that host only; *.example.com is its subdomains. A server on your home or company network also needs its address or range here (192.168.1.20, 10.0.0.0/8). Ports and services on this computer are under Advanced."

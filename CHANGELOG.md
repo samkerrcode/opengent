@@ -51,6 +51,11 @@ under *Unreleased*.
   the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
   that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
   *Settings* says why there is no sandbox and the opt-in remains.
+- **Tools**: On Windows, sandboxed commands can use the network once you turn on **Allow
+  network for commands** in *Settings → Native tools → Commands* and confirm. Windows'
+  sandbox can't stop them from looking up domain names, which can leak small amounts of
+  data, so it's off until you allow it. Ports on this computer are reached only through the
+  proxy there.
 - **Tools**: Sandboxed commands can reach the domains you allow. Each command gets its own
   proxy, and the sandbox lets it connect to nothing else. Set *Network* in *Settings →
   Native tools → Commands* (*Off*, *Allowed domains only*, or the default *Allowed domains,
