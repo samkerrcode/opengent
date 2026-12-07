@@ -6,12 +6,14 @@ mod canvas;
 mod commands;
 mod isolation;
 mod scheduler;
+mod startup;
 mod state;
 mod window;
 
 use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
+use startup::StartupError;
 pub use state::AppState;
 use state::{CANVAS_FRAMES_RESET_EVENT, OPEN_SETTINGS_EVENT};
 
@@ -55,39 +57,12 @@ pub fn run() {
         // Canvases, for sandboxed frames only (`canvas`); the main CSP's `frame-src` allows
         // this scheme alone, in this platform's form (`tauri.<platform>.conf.json`).
         .register_asynchronous_uri_scheme_protocol(canvas::SCHEME, canvas::handle)
+        // Never returns an error: Tauri would panic on it (an abort on macOS) and the user
+        // would see nothing. `startup::fail` shows it and exits instead.
         .setup(|app| {
-            #[cfg(target_os = "macos")]
-            install_menu(app)?;
-            let isolation = isolation::Isolation::default();
-            app.manage(isolation.clone());
-            app.manage(canvas::CanvasTokens::new(isolation.clone()));
-            // Tell the UI to unload its running canvas. Hooks can run inside a webview
-            // callback on the main thread, so the emit is posted from another task.
-            let handle = app.handle().clone();
-            isolation.on_frames_reset(move || {
-                let handle = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = handle.emit(CANVAS_FRAMES_RESET_EVENT, ()) {
-                        tracing::warn!("couldn't tell the UI its canvas frames were reset: {e}");
-                    }
-                });
-            });
-            window::create_main(app, &isolation)?;
-            let state = AppState::initialize(app.handle())?;
-            // Before the window is first shown, so it never paints in the wrong theme.
-            window::apply_theme(app.handle(), state.services.settings.get().appearance.theme);
-            window::fit_and_show(app);
-            tracing::info!(
-                product = agent_core::config::product().display_name,
-                data_root = %state.data_root.path().display(),
-                secret_backend = state.secrets.backend(),
-                "application state initialized"
-            );
-            // Bring up enabled MCP servers in the background; status flows via mcp-changed.
-            state.services.mcp.autoconnect();
-            app.manage(state);
-            // Agent schedules: catch up on runs missed while closed/asleep, then keep ticking.
-            scheduler::spawn(app.handle().clone());
+            if let Err(error) = start(app) {
+                startup::fail(app.handle(), error);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -186,6 +161,45 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Opens the app's state and its main window. On an error nothing has been managed yet and no
+/// window is left open; the caller reports it (see `startup`).
+fn start(app: &mut tauri::App) -> Result<(), StartupError> {
+    #[cfg(target_os = "macos")]
+    install_menu(app).map_err(StartupError::new)?;
+    let isolation = isolation::Isolation::default();
+    app.manage(isolation.clone());
+    app.manage(canvas::CanvasTokens::new(isolation.clone()));
+    // Tell the UI to unload its running canvas. Hooks can run inside a webview
+    // callback on the main thread, so the emit is posted from another task.
+    let handle = app.handle().clone();
+    isolation.on_frames_reset(move || {
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = handle.emit(CANVAS_FRAMES_RESET_EVENT, ()) {
+                tracing::warn!("couldn't tell the UI its canvas frames were reset: {e}");
+            }
+        });
+    });
+    // Before the window: a data folder that can't be opened leaves no webview behind.
+    let state = AppState::initialize(app.handle())?;
+    window::create_main(app, &isolation).map_err(StartupError::new)?;
+    // Before the window is first shown, so it never paints in the wrong theme.
+    window::apply_theme(app.handle(), state.services.settings.get().appearance.theme);
+    window::fit_and_show(app);
+    tracing::info!(
+        product = agent_core::config::product().display_name,
+        data_root = %state.data_root.path().display(),
+        secret_backend = state.secrets.backend(),
+        "application state initialized"
+    );
+    // Bring up enabled MCP servers in the background; status flows via mcp-changed.
+    state.services.mcp.autoconnect();
+    app.manage(state);
+    // Agent schedules: catch up on runs missed while closed/asleep, then keep ticking.
+    scheduler::spawn(app.handle().clone());
+    Ok(())
 }
 
 /// The app's compiled-in context: `tauri.conf.json` merged with this platform's

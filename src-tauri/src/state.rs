@@ -14,6 +14,8 @@ use agent_core::storage::chats as chats_repo;
 use agent_core::storage::{AttachmentStore, Db, ProcessLock};
 use tauri::{AppHandle, Emitter};
 
+use crate::startup::StartupError;
+
 /// Upper bound on simultaneously generating chats.
 const MAX_CONCURRENT_RUNS: usize = 4;
 
@@ -107,8 +109,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn initialize(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
-        let data_root = resolve_data_root(None)?;
+    pub fn initialize(app: &AppHandle) -> Result<Self, StartupError> {
+        let data_root = resolve_data_root(None).map_err(StartupError::new)?;
+        let folder = data_root.path().to_path_buf();
+        Self::open(app, data_root).map_err(|e| StartupError::in_folder(e, &folder))
+    }
+
+    /// Opens the stores in `data_root`; any error is about something stored there.
+    fn open(app: &AppHandle, data_root: DataRoot) -> Result<Self, Box<dyn std::error::Error>> {
         let secrets: Arc<dyn SecretStore> = match agent_core::secrets::NativeSecretStore::new() {
             Ok(store) => Arc::new(store),
             Err(e) => {
