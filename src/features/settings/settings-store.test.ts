@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { applyPatch } from "./settings-store.svelte";
 import type { Settings } from "$lib/ipc/commands";
 
+const NETWORK = { network: "ask" as const, allowed_domains: [] as string[], blocked_domains: [] as string[] };
+
 describe("applyPatch", () => {
   // A second field in each section shows the merge keeps fields it isn't given.
   const base = { general: { share_environment: true }, appearance: { theme: "system", font_size: 14 } } as unknown as Settings;
@@ -17,7 +19,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false },
+      native_tools: { enabled: false, default_policy: "always_allow", tool_policies: {}, allow_unsandboxed_commands: false, allow_name_lookups: false, ...NETWORK },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { appearance: { theme: "light" } }).appearance.theme).toBe("light");
@@ -28,7 +30,7 @@ describe("applyPatch", () => {
     const settings: Settings = {
       general: { share_environment: true, max_tool_steps: 25 },
       appearance: { theme: "system" },
-      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false },
+      native_tools: { enabled: false, default_policy: "ask", tool_policies: { write_file: "block" }, allow_unsandboxed_commands: false, allow_name_lookups: false, ...NETWORK },
       artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {} },
     };
     expect(applyPatch(settings, { native_tools: { enabled: true } }).native_tools).toEqual({
@@ -36,6 +38,8 @@ describe("applyPatch", () => {
       default_policy: "ask",
       tool_policies: { write_file: "block" },
       allow_unsandboxed_commands: false,
+      allow_name_lookups: false,
+      ...NETWORK,
     });
   });
 });

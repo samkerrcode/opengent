@@ -51,6 +51,29 @@ under *Unreleased*.
   the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
   that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
   *Settings* says why there is no sandbox and the opt-in remains.
+- **Tools**: On Windows, sandboxed commands can use the network once you turn on **Allow
+  network for commands** in *Settings → Native tools → Commands* and confirm. Windows'
+  sandbox can't stop them from looking up domain names, which can leak small amounts of
+  data, so it's off until you allow it. Ports on this computer are reached only through the
+  proxy there.
+- **Tools**: Sandboxed commands can reach the domains you allow. Each command gets its own
+  proxy, and the sandbox lets it connect to nothing else. Set *Network* in *Settings →
+  Native tools → Commands* (*Off*, *Allowed domains only*, or the default *Allowed domains,
+  ask about others*) along with allowed and blocked domains for every chat. Each chat or agent
+  has its own list in the ⚒ Tools menu → *Native tools* → *Network*.
+- **Chat**: When a command tries a domain no list allows, its card asks **Let this command
+  reach …?** while the command waits, its time limit paused: *Allow* for the rest of the
+  reply, *Always allow* in this chat or for this agent, or *Deny*. Scheduled runs never
+  ask; they reach only the allowed domains.
+- **Tools**: Commands can reach servers on your home or company network: allow the server's
+  name together with its address or range (`192.168.1.20`, `10.0.0.0/8`).
+- **Tools**: Network entries can list ports (`db.example.com:5432,5433`,
+  `example.com:8000-8100`); without ports they still allow only 80 and 443. Under the new
+  collapsed **Advanced** section you can allow services on this computer by port (a local
+  database or dev server). Any program can connect to these, database clients included, and
+  every other port stays closed.
+- **Platform**: `opengent run` asks about such a domain on the terminal and refuses it
+  without one or with `--json`.
 
 ### Changed
 
@@ -77,6 +100,13 @@ under *Unreleased*.
 
 ### Security
 
+- **Tools**: A command's proxy decides each domain before looking up its address. It never
+  connects to this computer or a cloud metadata address. It reaches a private network
+  address only when an allowed entry is that address or its range, so a domain name alone
+  can't be pointed at your router. Blocked domains win over every allowed list, on every
+  port. A command's result names what it reached and what was refused.
+  On Windows, a command can connect only to its own proxy's port: not to other services on
+  the computer, the local network or the internet directly.
 - **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
   longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
   DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content

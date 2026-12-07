@@ -581,6 +581,7 @@ mod tests {
                 path: "/tmp/repo".into(),
                 writable: true,
             }],
+            domains: vec!["example.com".into()],
         };
         let a = set_agent_native_tools(&c, a.id, config.clone()).unwrap();
         assert_eq!(a.native_tools, config);

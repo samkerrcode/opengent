@@ -143,6 +143,7 @@ fn params(chat_id: ChatId, model: Option<ModelRef>, prompt: &str) -> RunParams {
         attachment_ids: Vec::new(),
         replace_from: None,
         unattended: false,
+        can_ask: true,
     }
 }
 
@@ -397,6 +398,14 @@ const RUN_CALL: &str = concat!(
 #[cfg(any(target_os = "macos", windows))]
 const CONFINED_RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo hi > made.txt; cat ../../settings.json\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Fetches from a domain nobody allowed (the user is asked) and one blocked in Settings.
+#[cfg(target_os = "macos")]
+const FETCH_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"curl -s -o /dev/null -w '%{http_code} ' http://asked.example/ http://blocked.example/\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -717,9 +726,14 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
         .any(|t| t == "run_command"));
     let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
     assert!(
-        system.contains("in a sandbox")
-            && system.contains("no network access")
-            && !system.contains("not sandboxed"),
+        system.contains("in a sandbox") && !system.contains("not sandboxed"),
+        "{system}"
+    );
+    // Ask is the default network mode; nothing is allowed until the user says so.
+    assert!(
+        system.contains("only through a proxy")
+            && system.contains("No domains are allowed yet.")
+            && system.contains("the user is asked while the command waits"),
         "{system}"
     );
     let (content, is_error) = tool_result(&db, chat.id).await;
@@ -736,6 +750,138 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
         .workspace_path(chat.id)
         .join("made.txt")
         .is_file());
+}
+
+/// macOS: a command's request to a domain no list covers is put to the user while the
+/// command waits; the answer reaches the command through its proxy. A run nobody watches
+/// never asks.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_asks_to_reach_a_domain_and_gets_the_answer() {
+    use agent_core::domain::ApprovalDecision;
+    let h = harness();
+    enable_native(&h);
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" },
+            "blocked_domains": ["blocked.example"]
+        } }))
+        .unwrap();
+    assert!(h.services.native.sandbox().network_available());
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let started = launch(
+        &h.services,
+        params(chat.id, Some(model), "fetch"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let asked = |log: &[Entry]| {
+        log.iter().find_map(|e| match e {
+            Entry::Event(RunEventPayload::NetworkAsk {
+                call_id,
+                id,
+                host,
+                port,
+            }) => Some((call_id.clone(), id.clone(), host.clone(), *port)),
+            _ => None,
+        })
+    };
+    let (call_id, id, host, port) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(a) = asked(&sink.log.lock().unwrap()) {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command asked");
+    assert_eq!(
+        (call_id.as_str(), host.as_str(), port),
+        ("call_f", "asked.example", 80)
+    );
+    assert!(h
+        .services
+        .coordinator
+        .resolve_ask(started.run_id, &id, ApprovalDecision::Deny));
+    assert!(
+        !h.services
+            .coordinator
+            .resolve_ask(started.run_id, &id, ApprovalDecision::AllowOnce),
+        "answered once"
+    );
+    sink.wait().await;
+    requests.await.unwrap();
+    assert!(sink.log.lock().unwrap().iter().any(|e| matches!(
+        e,
+        Entry::Event(RunEventPayload::AskClosed {
+            decision: Some(ApprovalDecision::Deny),
+            ..
+        })
+    )));
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content.to_string();
+    // Both refused with a 403; the second one's body (curl's `-o` covers only the first)
+    // is the proxy's reason.
+    assert_eq!(text.matches("403").count(), 2, "{text}");
+    assert!(
+        text.contains("network rules blocked blocked.example:80"),
+        "{text}"
+    );
+    assert!(
+        text.contains("asked.example:80 (the user denied it)")
+            && text.contains("blocked.example:80 (it is on the blocked domains in Settings)"),
+        "{text}"
+    );
+
+    // Unattended: the same command asks nothing and is refused.
+    let chat = db.call(|c| repo::create_chat(c, "u")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let mut unattended = params(chat.id, Some(model), "fetch");
+    unattended.unattended = true;
+    launch(&h.services, unattended, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    requests.await.unwrap();
+    assert!(asked(&sink.log.lock().unwrap()).is_none());
+    let text = tool_result(&db, chat.id).await.0.to_string();
+    assert!(
+        text.contains("asked.example:80 (it isn't on the allowed domains)"),
+        "{text}"
+    );
+
+    // Watched, but nobody can answer (a piped command line): the same, and the model isn't
+    // told it will be asked.
+    let chat = db.call(|c| repo::create_chat(c, "p")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let mut piped = params(chat.id, Some(model), "fetch");
+    piped.can_ask = false;
+    launch(&h.services, piped, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    let raw = requests.await.unwrap();
+    assert!(asked(&sink.log.lock().unwrap()).is_none());
+    let system = common::request_json(&raw[0])["messages"][0]["content"].to_string();
+    assert!(
+        !system.contains("asked while the command waits"),
+        "{system}"
+    );
+    let text = tool_result(&db, chat.id).await.0.to_string();
+    assert!(
+        text.contains("asked.example:80 (it isn't on the allowed domains)"),
+        "{text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

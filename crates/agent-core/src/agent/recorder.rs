@@ -129,9 +129,12 @@ impl<S: RunSink> RunRecorder<S> {
             RunEventPayload::Failed { message } => {
                 self.finish(&mut p, MessageStatus::Failed, None, Some(message.clone()))
             }
+            // Questions are transient: the call's result says what came of them.
             RunEventPayload::Phase { .. }
             | RunEventPayload::Notice { .. }
-            | RunEventPayload::ToolStatus { .. } => {}
+            | RunEventPayload::ToolStatus { .. }
+            | RunEventPayload::NetworkAsk { .. }
+            | RunEventPayload::AskClosed { .. } => {}
         }
     }
 

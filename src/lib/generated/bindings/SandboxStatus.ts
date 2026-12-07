@@ -16,4 +16,14 @@ enforced: boolean,
 /**
  * Why enforcement is unavailable; `None` when enforced.
  */
-reason: string | null, };
+reason: string | null, 
+/**
+ * Commands can be given network access to allowed domains through a proxy (the
+ * sandbox lets them reach the proxy and nothing else). False when not enforced.
+ */
+network: boolean, 
+/**
+ * With `network`, commands can also look up any domain name (Windows), so network is
+ * used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+ */
+network_resolves_names: boolean, };

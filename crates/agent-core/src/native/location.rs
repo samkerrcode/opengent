@@ -240,6 +240,7 @@ mod tests {
                 path: std::fs::canonicalize(&proj).unwrap().display().to_string(),
                 writable: false,
             }],
+            domains: vec!["example.com".into()],
         };
         let loc = f.native.locate(id, &config, "@proj/x.rs").unwrap();
         assert_eq!(

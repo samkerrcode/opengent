@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
-import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
+import type { CommandNetwork, NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
 import {
   activeBuiltins,
   commandsUnavailable,
   displayPath,
   globalPolicy,
+  hostLabel,
+  isLocalEntry,
+  localEntry,
   isBuiltinCall,
   nativeSource,
   nativeView,
   NATIVE_SERVER_ID,
+  networkState,
   unsandboxedCall,
   withToolPolicy,
   writtenPath,
@@ -21,7 +25,7 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet" },
+  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet", network: false, network_resolves_names: false },
   commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
@@ -102,7 +106,7 @@ describe("run_command", () => {
   it("badges command calls only while no sandbox enforces them", () => {
     const call = { name: "run_command", tool: "run_command", server: "Native tools" };
     expect(unsandboxedCall(call, status)).toBe(true);
-    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null } })).toBe(false);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null, network: true, network_resolves_names: false } })).toBe(false);
     expect(unsandboxedCall({ ...call, tool: "read_file", name: "read_file" }, status)).toBe(false);
     expect(unsandboxedCall({ name: "sh__run_command", tool: "run_command", server: "sh" }, status)).toBe(false);
     expect(unsandboxedCall(call, null)).toBe(false);
@@ -134,5 +138,38 @@ describe("writtenPath", () => {
     expect(writtenPath(call("write_file", { path: 3 }), status, true)).toBeNull();
     expect(writtenPath(call("write_file", null), status, true)).toBeNull();
     expect(writtenPath(call("write_file", { path: "a.py" }), null, true)).toBeNull();
+  });
+});
+
+describe("network", () => {
+  const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false) => ({
+    sandbox: { backend: "test", enforced, reason: null, network, network_resolves_names },
+  });
+  const settings = (network: CommandNetwork, allow_name_lookups = false) => ({ network, allow_name_lookups });
+
+  it("follows Settings only where the sandbox can hold commands to a proxy", () => {
+    expect(networkState(null, settings("ask"))).toBeNull();
+    expect(networkState(sandbox(true, true), undefined)).toBeNull();
+    expect(networkState(sandbox(false, false), settings("ask"))).toBe("unsandboxed");
+    expect(networkState(sandbox(true, false), settings("ask"))).toBe("unavailable");
+    for (const mode of ["off", "allowed", "ask"] as const) expect(networkState(sandbox(true, true), settings(mode))).toBe(mode);
+    // Where commands can also look up names, network waits for the user's opt-in.
+    expect(networkState(sandbox(true, true, true), settings("ask"))).toBe("lookups");
+    expect(networkState(sandbox(true, true, true), settings("ask", true))).toBe("ask");
+  });
+
+  it("names a host with its port only when it isn't HTTP's or HTTPS's", () => {
+    expect(hostLabel("example.com", 443)).toBe("example.com");
+    expect(hostLabel("example.com", 80)).toBe("example.com");
+    expect(hostLabel("example.com", 8080)).toBe("example.com:8080");
+    expect(hostLabel("[2606:4700::1111]", 8443)).toBe("[2606:4700::1111]:8443");
+  });
+
+  it("turns typed ports into entries for this computer", () => {
+    expect(localEntry("5432")).toBe("localhost:5432");
+    expect(localEntry(" 3000 - 3005, 8080 ")).toBe("localhost:3000-3005,8080");
+    expect(localEntry("127.0.0.1:5432")).toBe("127.0.0.1:5432");
+    expect(isLocalEntry("localhost:5432")).toBe(true);
+    expect(isLocalEntry("example.com:5432")).toBe(false);
   });
 });

@@ -12,11 +12,13 @@
   import { nativeStore } from "./native-store.svelte";
   import UnsandboxedBadge from "./UnsandboxedBadge.svelte";
   import NativeFolders from "./NativeFolders.svelte";
+  import NativeDomains from "./NativeDomains.svelte";
   import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 
   // A built-in tool group in the ⚒ Tools menu: on/off and per-tool permissions in this chat
-  // (or agent), plus the native tools' folders. Turned on app-wide in its Settings section.
+  // (or agent), plus the native tools' folders and their commands' allowed domains. Turned
+  // on app-wide in its Settings section.
   let {
     scope,
     agent = null,
@@ -157,6 +159,7 @@
           </div>
         {/each}
         {#if isNative}<NativeFolders {scope} {chatId} />{/if}
+        {#if isNative && nativeStore.status?.commands_allowed}<NativeDomains {scope} />{/if}
       </div>
     {/if}
   </div>
@@ -262,7 +265,8 @@
     font-size: 9px;
     color: var(--accent);
   }
-  .sub :global(.folders) {
+  .sub :global(.folders),
+  .sub :global(.network) {
     margin-top: 4px;
     padding-top: 6px;
     border-top: 1px solid var(--border);

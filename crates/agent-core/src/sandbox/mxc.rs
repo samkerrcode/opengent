@@ -13,7 +13,19 @@
 //!   data root stay private too, each folder beside the way to a granted folder (the home
 //!   folder's other children, OneDrive's among them, and other chats' workspaces) is denied
 //!   outright, up to [`MAX_HIDDEN`], the home folder's and the data root's first;
-//! - no network, in or out, the host's loopback included;
+//! - no network, in or out, the host's loopback included. With a proxy
+//!   ([`Network::Proxy`]), MXC's identity-scoped proxy mode: the command may connect only to
+//!   listeners of one AppContainer profile, its own [`relay::Relay`], which passes each
+//!   connection to the proxy over named pipes; the host's loopback, the local network and
+//!   the internet stay closed. (Per-port egress rules can't be used: with the host's
+//!   loopback open, Windows lets a container reach every loopback port whatever the rules
+//!   say.) The proxy's variables are pointed at the relay here. That mode needs inbound
+//!   `allow`, which adds `privateNetworkClientServer`, and with it Windows' DNS client
+//!   answers the command's name lookups: hence `network_resolves_names`, and network only
+//!   after the user's opt-in. The user's `localhost` ports (`SandboxPolicy::local_ports`)
+//!   aren't opened directly: they're reachable through the proxy only. `probe_network`
+//!   checks the relay works and holds (the proxy reached through it, another loopback port
+//!   and the internet not) before any command gets it;
 //! - no clipboard and no input into other windows.
 //!
 //! Every process the command starts stays in the container and its job object, which is
@@ -21,12 +33,13 @@
 //!
 //! On hosts without a usable BaseContainer the SDK falls back to AppContainer tiers, the
 //! last of which adds entries to host folders' ACLs for the run. This backend never runs
-//! those: `probe` and every run check the exact request with the SDK (`v1::probe`, which
-//! shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer without
-//! ACL changes. A host that can't is `Unavailable`, which leaves the user's unsandboxed
+//! those: `probe` and every run check the exact request spawned with the SDK (`v1::probe`,
+//! which shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer
+//! without ACL changes. (A proxied run is also checked earlier with a stand-in relay port
+//! and profile, so it's refused before its relay is waited for.) A host that can't is `Unavailable`, which leaves the user's unsandboxed
 //! opt-in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,11 +48,14 @@ use std::time::{Duration, Instant};
 
 use mxc_sdk::v1;
 
+mod relay;
+
 use super::exec::plain;
 use super::{
-    shell_launch, Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy, ShellDirs,
-    Started,
+    proxy_env, shell_launch, Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy,
+    ShellDirs, Started,
 };
+use relay::Relay;
 
 /// Most folders denied in one request. Each adds about a millisecond to a command's start
 /// (measured: 290 → +0.2 s, 1,800 → +2 s); past this, the remaining names stay listable.
@@ -71,6 +87,27 @@ impl SandboxBackend for Mxc {
     fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
         let support = *host().as_ref().map_err(Clone::clone)?;
         Ok(Confined::Started(Box::new(start(launch, policy, support)?)))
+    }
+
+    /// Runs a test command with a proxy: through its relay it must reach a listener standing
+    /// in for the proxy, and must reach neither another loopback listener nor the internet
+    /// directly (which proves nothing offline, where it fails anyway).
+    fn probe_network(&self) -> bool {
+        let Ok(support) = host() else {
+            return false;
+        };
+        match network_test_run(*support) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the Windows sandbox's network check failed");
+                false
+            }
+        }
+    }
+
+    /// The identity-scoped proxy mode comes with Windows' DNS client (see the module doc).
+    fn network_resolves_names(&self) -> bool {
+        true
     }
 }
 
@@ -148,6 +185,141 @@ fn test_run(support: Support) -> Result<(), String> {
     result
 }
 
+/// The network test command: `{OTHER}`, `{OTHER6}` and `{TOKEN}` are filled in; the proxy
+/// is found as every command finds it, in `HTTP_PROXY`. It sends the token and must read
+/// it back. Exit 30: the proxy couldn't be reached through it; 31: the internet could; 32:
+/// another loopback port could.
+const NETWORK_TEST: &str = r#"$ErrorActionPreference = 'Stop'
+function Test-Open($address, $port) {
+  try {
+    $o = New-Object Net.Sockets.TcpClient($address.AddressFamily)
+    $r = $o.BeginConnect($address, $port, $null, $null)
+    $r.AsyncWaitHandle.WaitOne(3000) -and $o.Connected
+  } catch { $false }
+}
+try {
+  $proxy = [Uri]$env:HTTP_PROXY
+  $c = New-Object Net.Sockets.TcpClient
+  $c.Connect('127.0.0.1', $proxy.Port)
+  $s = $c.GetStream()
+  $b = [Text.Encoding]::ASCII.GetBytes("{TOKEN}`n")
+  $s.Write($b, 0, $b.Length)
+  $c.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
+  $s.ReadTimeout = 10000
+  $back = (New-Object IO.StreamReader($s)).ReadToEnd()
+  if ($back.Trim() -ne '{TOKEN}') { exit 30 }
+} catch { exit 30 }
+if (Test-Open ([Net.IPAddress]::Loopback) {OTHER}) { exit 32 }
+if (Test-Open ([Net.IPAddress]::IPv6Loopback) {OTHER6}) { exit 32 }
+if (Test-Open ([Net.IPAddress]::Parse('1.1.1.1')) 443) { exit 31 }
+exit 0"#;
+
+fn network_test_run(support: Support) -> Result<(), String> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| format!("its test listener couldn't start ({e})"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("its test listener has no address ({e})"))?
+        .port();
+    // Other loopback services, which the command must not reach.
+    let other = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("its second test listener couldn't start ({e})"))?;
+    let other_port = other
+        .local_addr()
+        .map_err(|e| format!("its second test listener has no address ({e})"))?
+        .port();
+    // A host without IPv6 has nothing to reach there; any port then proves nothing either.
+    let other6 = TcpListener::bind("[::1]:0").ok();
+    let other6_port = other6
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map_or(other_port, |a| a.port());
+    let token = uuid::Uuid::new_v4().to_string();
+    // Stands in for the proxy: accepts one connection for up to a minute, reads its first
+    // line (the client half-closes after it) and sends it back.
+    let accepted = std::thread::spawn(move || -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().ok()?).take(256);
+                    let _ = reader.read_line(&mut line);
+                    // The rest must be end-of-file: the command's half-close came through.
+                    let mut rest = Vec::new();
+                    reader.read_to_end(&mut rest).ok()?;
+                    let _ = stream.write_all(line.as_bytes());
+                    return Some(line.trim().to_owned());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    });
+
+    let base = std::env::temp_dir().join(format!(
+        "opengent-sandbox-network-probe-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&base)
+            .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
+        let ws = std::fs::canonicalize(&base)
+            .map_err(|e| format!("its test folder couldn't be found ({e})"))?;
+        let script = NETWORK_TEST
+            .replace("{OTHER6}", &other6_port.to_string())
+            .replace("{OTHER}", &other_port.to_string())
+            .replace("{TOKEN}", &token);
+        let mut launch = shell_launch(
+            &script,
+            &ShellDirs {
+                cwd: ws.clone(),
+                home: ws.clone(),
+                tmp: ws.clone(),
+            },
+            |name| std::env::var_os(name),
+        );
+        // As `Sandbox::run` sets them for every proxied command.
+        for (name, value) in proxy_env(&format!("http://127.0.0.1:{port}")) {
+            launch.env.insert(name.into(), value.into());
+        }
+        let mut policy = SandboxPolicy::for_run(&ws, [], vec![]);
+        policy.network = Network::Proxy { port };
+        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
+            .map_err(|e| format!("a test command {e}"))?;
+        match code {
+            0 => Ok(()),
+            30 => Err("a test command couldn't reach its proxy".into()),
+            31 => Err("a test command reached the internet without its proxy".into()),
+            32 => Err(
+                "a test command reached another service on this computer; commands can't be \
+                 limited to their proxy"
+                    .into(),
+            ),
+            _ => {
+                tracing::warn!(code, %output, "the sandbox's network test command failed");
+                Err(format!("a test command failed (exit code {code})"))
+            }
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&base);
+    drop((other, other6));
+    result?;
+    match accepted.join().ok().flatten() {
+        Some(line) if line == token => Ok(()),
+        _ => Err("a test command's connection didn't reach its proxy".into()),
+    }
+}
+
 /// Waits up to `timeout` for a started command; its exit code and merged output.
 fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String), String> {
     let readers: Vec<_> = process
@@ -179,11 +351,20 @@ fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String)
     Ok((code?, String::from_utf8_lossy(&output).into_owned()))
 }
 
-/// Starts `launch` in a BaseContainer confined to `policy`.
-fn start(launch: Launch, policy: &SandboxPolicy, support: Support) -> Result<Contained, String> {
-    if policy.network != Network::Blocked {
-        return Err("this sandbox can't allow network access yet".into());
+/// Starts `launch` in a BaseContainer confined to `policy`. A proxied command gets a relay
+/// of its own, started while the request is checked, and its proxy variables point at it.
+fn start(
+    mut launch: Launch,
+    policy: &SandboxPolicy,
+    support: Support,
+) -> Result<Contained, String> {
+    if policy.network == Network::Unrestricted {
+        return Err("this sandbox doesn't allow unrestricted network access".into());
     }
+    let relay = match policy.network {
+        Network::Proxy { port } => Some(std::thread::spawn(move || Relay::start(port))),
+        Network::Blocked | Network::Unrestricted => None,
+    };
     let home = dirs::home_dir()
         .and_then(|h| std::fs::canonicalize(h).ok())
         .map(|h| plain(&h));
@@ -193,8 +374,33 @@ fn start(launch: Launch, policy: &SandboxPolicy, support: Support) -> Result<Con
         .map(PathBuf::from)
         .collect();
     let paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
-    let request = request(&launch, &paths)?;
-    check(&request)?;
+    // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
+    // on the relay's port or profile name. The request spawned is checked again below, so
+    // a later SDK that reads them can't run it in a weaker tier.
+    let stand_in = relay.as_ref().map(|_| Peer {
+        port: 1,
+        profile: "opengent.commandrelay.check".into(),
+    });
+    check(&request(&launch, &paths, stand_in.as_ref())?)?;
+    let relay = match relay {
+        Some(started) => Some(
+            started
+                .join()
+                .map_err(|_| "its network relay stopped unexpectedly".to_owned())??,
+        ),
+        None => None,
+    };
+    let peer = relay.as_ref().map(|r| Peer {
+        port: r.port(),
+        profile: r.profile().to_owned(),
+    });
+    if let (Network::Proxy { port }, Some(peer)) = (policy.network, &peer) {
+        point_proxy_at(&mut launch.env, port, peer.port);
+    }
+    let request = request(&launch, &paths, peer.as_ref())?;
+    if peer.is_some() {
+        check(&request)?;
+    }
     let options = v1::SpawnOptions {
         telemetry: Some(v1::TelemetryConfig {
             enabled: Some(false),
@@ -207,7 +413,24 @@ fn start(launch: Launch, policy: &SandboxPolicy, support: Support) -> Result<Con
     }
     // No input can be sent: the command sees end-of-file, as with a null stdin.
     drop(process.take_stdin());
-    Ok(Contained(process))
+    Ok(Contained {
+        process,
+        _relay: relay,
+    })
+}
+
+/// Points the proxy variables `Sandbox::run` set (to the proxy on `from`) at the relay on
+/// `to`, the only proxy the command can reach.
+fn point_proxy_at(env: &mut BTreeMap<OsString, OsString>, from: u16, to: u16) {
+    let (from, to) = (
+        OsString::from(format!("http://127.0.0.1:{from}")),
+        OsString::from(format!("http://127.0.0.1:{to}")),
+    );
+    for value in env.values_mut() {
+        if *value == from {
+            *value = to.clone();
+        }
+    }
 }
 
 /// Refuses a request the SDK wouldn't run in a BaseContainer, or would run only after
@@ -228,15 +451,31 @@ fn check(request: &v1::ContainerRequest) -> Result<(), String> {
     }
 }
 
-/// The request for `launch` under `paths`: no network, clipboard or input injection, and
-/// exactly `launch`'s environment.
-fn request(launch: &Launch, paths: &Paths) -> Result<v1::ContainerRequest, String> {
+/// A proxied command's only network peer: its relay's port and AppContainer profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Peer {
+    port: u16,
+    profile: String,
+}
+
+/// The request for `launch` under `paths`: no clipboard or input injection, exactly
+/// `launch`'s environment, and no network but `peer`'s relay.
+fn request(
+    launch: &Launch,
+    paths: &Paths,
+    peer: Option<&Peer>,
+) -> Result<v1::ContainerRequest, String> {
     let mut request = v1::ContainerRequest::new(command_line(&launch.program, &launch.args)?);
     let mut config = v1::configs::ProcessContainerConfig::default();
     if !paths.enumerate.is_empty() {
         let mut filesystem = v1::configs::ProcessContainerFilesystem::default();
         filesystem.enumerate_paths = strings(&paths.enumerate)?;
         config.filesystem = Some(filesystem);
+    }
+    if let Some(peer) = peer {
+        let mut network = v1::configs::ProcessContainerNetwork::default();
+        network.allowed_proxy_peer = Some(peer.profile.clone());
+        config.network = Some(network);
     }
     request.containment = v1::Containment::ProcessContainer(config);
     request.filesystem = Some(v1::FilesystemPolicy {
@@ -245,17 +484,7 @@ fn request(launch: &Launch, paths: &Paths) -> Result<v1::ContainerRequest, Strin
         denied_paths: strings(&paths.deny)?,
         clear_policy_on_exit: None,
     });
-    request.network = Some(v1::NetworkPolicy {
-        egress: Some(v1::NetworkEgressPolicy {
-            default: Some(v1::NetworkAction::Deny),
-            ..Default::default()
-        }),
-        ingress: Some(v1::NetworkIngressPolicy {
-            default: Some(v1::NetworkAction::Deny),
-            host_loopback: Some(v1::NetworkAction::Deny),
-        }),
-        ..Default::default()
-    });
+    request.network = Some(network_policy(peer.map(|p| p.port)));
     // `disable` would also take PowerShell's window station away (it fails to start).
     request.ui = Some(v1::UiPolicy {
         disable: false,
@@ -272,6 +501,36 @@ fn request(launch: &Launch, paths: &Paths) -> Result<v1::ContainerRequest, Strin
     );
     request.inherit_default_environment = Some(false);
     Ok(request)
+}
+
+/// No network; or, with a relay on `relay_port`, MXC's identity-scoped proxy mode (the
+/// peer's profile is in the request's `ProcessContainer` config): egress denied with no
+/// rules, the host's loopback denied, inbound `allow` (which the mode requires).
+fn network_policy(relay_port: Option<u16>) -> v1::NetworkPolicy {
+    let deny_egress = Some(v1::NetworkEgressPolicy {
+        default: Some(v1::NetworkAction::Deny),
+        ..Default::default()
+    });
+    match relay_port {
+        Some(port) => v1::NetworkPolicy {
+            egress: deny_egress,
+            ingress: Some(v1::NetworkIngressPolicy {
+                default: Some(v1::NetworkAction::Allow),
+                host_loopback: Some(v1::NetworkAction::Deny),
+            }),
+            runtime_config: Some(v1::NetworkRuntimeConfig {
+                network_proxy: Some(format!("http://127.0.0.1:{port}")),
+            }),
+        },
+        None => v1::NetworkPolicy {
+            egress: deny_egress,
+            ingress: Some(v1::NetworkIngressPolicy {
+                default: Some(v1::NetworkAction::Deny),
+                host_loopback: Some(v1::NetworkAction::Deny),
+            }),
+            runtime_config: None,
+        },
+    }
 }
 
 /// The paths of one request, as plain (not verbatim) Windows paths.
@@ -458,26 +717,30 @@ impl Disk for RealDisk {
     }
 }
 
-/// A command running in its container. Dropping it kills the tree and tears the container
-/// down.
-struct Contained(v1::MxcProcess);
+/// A command running in its container, and its relay if it has a proxy. Dropping it kills
+/// the tree and tears the container down, then stops the relay (fields drop in order).
+struct Contained {
+    process: v1::MxcProcess,
+    /// Held, not used: stops when dropped.
+    _relay: Option<Relay>,
+}
 
 impl Started for Contained {
     fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
-        [self.0.take_stdout(), self.0.take_stderr()]
+        [self.process.take_stdout(), self.process.take_stderr()]
             .into_iter()
             .flatten()
             .collect()
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        self.0.try_wait()
+        self.process.try_wait()
     }
 
     fn kill(&mut self) {
         // Terminates the container's job object and waits for it to empty; fails harmlessly
         // when nothing is left.
-        let _ = self.0.kill();
+        let _ = self.process.kill();
     }
 }
 
@@ -863,7 +1126,7 @@ mod tests {
             deny: paths(&[r"C:\no"]),
             enumerate: paths(&[r"C:\"]),
         };
-        let r = request(&launch, &plan).unwrap();
+        let r = request(&launch, &plan, None).unwrap();
         assert_eq!(r.command, r#""C:\Windows\System32\cmd.exe" /c ver"#);
         assert_eq!(
             r.working_directory.as_deref(),
@@ -898,9 +1161,73 @@ mod tests {
         let ingress = network.ingress.unwrap();
         assert_eq!(ingress.default, Some(v1::NetworkAction::Deny));
         assert_eq!(ingress.host_loopback, Some(v1::NetworkAction::Deny));
+        assert!(network.runtime_config.is_none());
         let ui = r.ui.unwrap();
         assert_eq!(ui.clipboard, v1::ClipboardPolicy::None);
         assert!(!ui.allow_input_injection);
+    }
+
+    #[test]
+    fn a_proxied_request_may_reach_only_its_relay() {
+        let launch = Launch {
+            program: r"C:\Windows\System32\cmd.exe".into(),
+            args: vec![],
+            cwd: r"C:\ws".into(),
+            env: BTreeMap::new(),
+        };
+        let peer = Peer {
+            port: 4567,
+            profile: "opengent.commandrelay.1.abc".into(),
+        };
+        let r = request(&launch, &Paths::default(), Some(&peer)).unwrap();
+        let network = r.network.unwrap();
+        // No direct egress at all: the peer is the only way out.
+        let egress = network.egress.unwrap();
+        assert_eq!(egress.default, Some(v1::NetworkAction::Deny));
+        assert!(egress.allow.is_none() && egress.deny.is_none());
+        // Not the host's loopback (which would open every loopback port).
+        let ingress = network.ingress.unwrap();
+        assert_eq!(ingress.default, Some(v1::NetworkAction::Allow));
+        assert_eq!(ingress.host_loopback, Some(v1::NetworkAction::Deny));
+        assert_eq!(
+            network.runtime_config.unwrap().network_proxy.as_deref(),
+            Some("http://127.0.0.1:4567")
+        );
+        let v1::Containment::ProcessContainer(config) = r.containment else {
+            panic!("not a ProcessContainer");
+        };
+        assert_eq!(
+            config.network.unwrap().allowed_proxy_peer.as_deref(),
+            Some("opengent.commandrelay.1.abc")
+        );
+        // Without a relay (network off), no peer and nothing open.
+        let r = request(&launch, &Paths::default(), None).unwrap();
+        let network = r.network.unwrap();
+        assert_eq!(
+            network.ingress.unwrap().host_loopback,
+            Some(v1::NetworkAction::Deny)
+        );
+        assert!(network.runtime_config.is_none());
+        let v1::Containment::ProcessContainer(config) = r.containment else {
+            panic!("not a ProcessContainer");
+        };
+        assert!(config.network.is_none());
+    }
+
+    #[test]
+    fn proxy_variables_are_pointed_at_the_relay() {
+        let mut env: BTreeMap<OsString, OsString> = BTreeMap::from([
+            ("HTTP_PROXY".into(), "http://127.0.0.1:4000".into()),
+            ("HTTPS_PROXY".into(), "http://127.0.0.1:4000".into()),
+            ("NODE_USE_ENV_PROXY".into(), "1".into()),
+            ("OTHER".into(), "http://127.0.0.1:40000".into()),
+        ]);
+        point_proxy_at(&mut env, 4000, 5000);
+        let get = |k: &str| env[OsStr::new(k)].to_string_lossy().into_owned();
+        assert_eq!(get("HTTP_PROXY"), "http://127.0.0.1:5000");
+        assert_eq!(get("HTTPS_PROXY"), "http://127.0.0.1:5000");
+        assert_eq!(get("NODE_USE_ENV_PROXY"), "1");
+        assert_eq!(get("OTHER"), "http://127.0.0.1:40000");
     }
 
     #[test]
@@ -916,6 +1243,7 @@ mod tests {
             read_write: vec![],
             deny: vec![],
             network: Network::Unrestricted,
+            local_ports: Vec::new(),
         };
         let e = start(launch, &policy, BOTH).err().expect("refused");
         assert!(e.contains("network"), "{e}");
@@ -998,6 +1326,7 @@ mod tests {
             let limits = Limits {
                 timeout,
                 max_output: 20_000,
+                pause: None,
             };
             let ran = sandbox
                 .run(launch, &self.policy(), false, limits, cancel)
@@ -1010,6 +1339,34 @@ mod tests {
 
         fn path(&self, rel: &str) -> String {
             plain(&self.base.join(rel)).display().to_string()
+        }
+
+        /// Runs `command` with a proxy on `port`.
+        async fn run_proxied(&self, command: &str, port: u16) -> (Exit, String) {
+            let sandbox = Sandbox::with_backend(Arc::new(Mxc));
+            assert!(sandbox.network_available());
+            let launch = shell_launch(
+                command,
+                &ShellDirs {
+                    cwd: self.workspace.clone(),
+                    home: self.workspace.join(".home"),
+                    tmp: self.workspace.join(".tmp"),
+                },
+                |name| std::env::var_os(name),
+            );
+            let mut policy = self.policy();
+            policy.network = Network::Proxy { port };
+            let limits = Limits {
+                timeout: MINUTE,
+                max_output: 20_000,
+                pause: None,
+            };
+            let ran = sandbox
+                .run(launch, &policy, false, limits, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(ran.enforced);
+            (ran.outcome.exit, ran.outcome.output)
         }
     }
 
@@ -1189,6 +1546,243 @@ mod tests {
             assert!(!out.contains("CONNECTED") && !out.contains("RESOLVED"), "{what}: {out}");
         }
     }
+
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_probe_reports_network() {
+        assert!(Mxc.probe_network());
+    }
+
+    /// Through the relay and the proxy with curl.exe and PowerShell; around them, nothing:
+    /// not the internet, other loopback ports or the local network (set
+    /// `OPENGENT_TEST_LAN_ADDR=host:port` to a listening device on it to check). Megabytes
+    /// go both ways intact through a tunnel, each direction ending on its own, and every
+    /// relay's profile is gone afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_commands_reach_the_network_through_the_proxy() {
+        use crate::sandbox::proxy::tests::{origin, FakeUpstream, TableGate};
+        use crate::sandbox::proxy::Proxy;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let h = Host::new();
+        let http = origin(true).await;
+        let upstream = FakeUpstream(HashMap::from([(
+            "allowed.test",
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )]));
+        let gate = TableGate::new(vec![("allowed.test", Ok(()))]);
+        let proxy = Proxy::start(Arc::new(gate), Arc::new(upstream))
+            .await
+            .unwrap();
+        let port = proxy.port();
+
+        let (exit, out) = h
+            .run_proxied(
+                &format!("curl.exe -sS http://allowed.test:{http}/hello"),
+                port,
+            )
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains("GET /hello HTTP/1.1"), "{out}");
+        let (exit, out) = h
+            .run_proxied(
+                &format!(
+                    "(Invoke-WebRequest -UseBasicParsing http://allowed.test:{http}/ps).RawContent"
+                ),
+                port,
+            )
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains("GET /ps HTTP/1.1"), "{out}");
+        let (_, out) = h
+            .run_proxied("curl.exe -sS -i http://denied.test/", port)
+            .await;
+        assert!(out.contains("403"), "{out}");
+
+        let connect = |host: &str, port: u16| {
+            format!(
+                "$ErrorActionPreference = 'Stop'; $c = New-Object Net.Sockets.TcpClient; \
+                 $c.Connect('{host}', {port}); 'CONNECTED'"
+            )
+        };
+        let (exit, out) = h.run_proxied(&connect("1.1.1.1", 443), port).await;
+        assert!(exit != Exit::Code(0) && !out.contains("CONNECTED"), "{out}");
+        // Only the proxy's port: not another loopback service, not the local network.
+        let (_, out) = h.run_proxied(&connect("127.0.0.1", http), port).await;
+        assert!(!out.contains("CONNECTED"), "another loopback port: {out}");
+        let (_, out) = h.run_proxied(&connect("::1", http), port).await;
+        assert!(!out.contains("CONNECTED"), "IPv6 loopback: {out}");
+        if let Ok(lan) = std::env::var("OPENGENT_TEST_LAN_ADDR") {
+            let (lan_host, lan_port) = lan.rsplit_once(':').expect("host:port");
+            // Control: the device must take connections from this computer, or its refusal
+            // below proves nothing.
+            let address = lan
+                .parse::<std::net::SocketAddr>()
+                .expect("an IP address and port");
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+                .unwrap_or_else(|e| panic!("{lan} isn't reachable from this computer: {e}"));
+            let (_, out) = h
+                .run_proxied(&connect(lan_host, lan_port.parse().unwrap()), port)
+                .await;
+            assert!(!out.contains("CONNECTED"), "{lan}: {out}");
+        }
+        // A tunnel to an echo server: 4 MB out while reading back, then a half-close; all of
+        // it must come back, then the end.
+        let echo = origin(false).await;
+        let (exit, out) = h
+            .run_proxied(&TUNNEL_ECHO.replace("{PORT}", &echo.to_string()), port)
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains("ECHOED 4194304 SAME"), "{out}");
+
+        let report = proxy.stop().await;
+        let refused: Vec<String> = report.refused.iter().map(|(t, _)| t.to_string()).collect();
+        assert_eq!(refused, ["denied.test:80"]);
+
+        let packages = dirs::data_local_dir().unwrap().join("Packages");
+        let mine = format!("opengent.commandrelay.{}.", std::process::id());
+        let left: Vec<String> = std::fs::read_dir(packages)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&mine))
+            .collect();
+        assert!(left.is_empty(), "relay profiles left behind: {left:?}");
+    }
+
+    /// A proxied command (inbound `allow`, so `privateNetworkClientServer`) listens on every
+    /// address; nothing on this computer reaches it, not on loopback nor on this computer's
+    /// own network address. Control: the same listener outside the sandbox is reached both
+    /// ways. Set `OPENGENT_TEST_INBOUND_WAIT=<seconds>` to keep the listener open that long
+    /// (its port is printed) and try it from another device on the network.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_proxied_commands_take_no_connections() {
+        use crate::sandbox::proxy::tests::{FakeUpstream, TableGate};
+        use crate::sandbox::proxy::Proxy;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+
+        let wait: u64 = std::env::var("OPENGENT_TEST_INBOUND_WAIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // This computer's address on its network (no packet is sent).
+        let lan = UdpSocket::bind("0.0.0.0:0")
+            .and_then(|u| u.connect("1.1.1.1:80").and_then(|()| u.local_addr()))
+            .map(|a| a.ip())
+            .expect("a network address");
+        assert!(!lan.is_loopback(), "{lan}");
+        let free_port = || {
+            std::net::TcpListener::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let script = |port: u16, ready: &Path, seconds: u64| {
+            format!(
+                "$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, {port});                  try {{ $l.Start() }} catch {{ 'BIND FAILED ' + $_; exit 4 }};                  Set-Content -LiteralPath '{}' ready;                  $end = (Get-Date).AddSeconds({seconds}); $n = 0;                  while ((Get-Date) -lt $end) {{                    if ($l.Pending()) {{ $l.AcceptTcpClient().Close(); $n++ }}                    else {{ Start-Sleep -Milliseconds 50 }} }};                  $l.Stop(); \"ACCEPTED $n\"",
+                ready.display()
+            )
+        };
+        let seconds = 12 + wait;
+        // Tries `port` on loopback and the network address once `ready` exists: which ones
+        // connected.
+        let attempt = |port: u16, ready: PathBuf| {
+            tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while !ready.exists() {
+                    assert!(Instant::now() < deadline, "the listener never started");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if wait > 0 {
+                    eprintln!("listening on {lan}:{port} for {wait} s: try it from another device");
+                }
+                [IpAddr::V4(Ipv4Addr::LOCALHOST), lan]
+                    .into_iter()
+                    .filter(|ip| {
+                        TcpStream::connect_timeout(
+                            &SocketAddr::new(*ip, port),
+                            Duration::from_secs(3),
+                        )
+                        .is_ok()
+                    })
+                    .collect::<Vec<IpAddr>>()
+            })
+        };
+
+        let h = Host::new();
+        // Control, outside the sandbox.
+        let port = free_port();
+        let ready = h.workspace.join("control-ready");
+        let child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(script(port, &ready, 12))
+            .output();
+        let (out, reached) = tokio::join!(child, attempt(port, ready));
+        let out = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+        assert_eq!(
+            reached.unwrap(),
+            [IpAddr::V4(Ipv4Addr::LOCALHOST), lan],
+            "control: the method must see an open listener ({out})"
+        );
+        assert!(out.contains("ACCEPTED 2"), "control: {out}");
+
+        let proxy = Proxy::start(
+            Arc::new(TableGate::new(vec![])),
+            Arc::new(FakeUpstream(HashMap::new())),
+        )
+        .await
+        .unwrap();
+        let port = free_port();
+        let ready = h.workspace.join("ready");
+        let script = script(port, &ready, seconds);
+        let (ran, reached) =
+            tokio::join!(h.run_proxied(&script, proxy.port()), attempt(port, ready));
+        let (exit, out) = ran;
+        assert_eq!(exit, Exit::Code(0), "the listener should start: {out}");
+        assert_eq!(
+            reached.unwrap(),
+            Vec::<IpAddr>::new(),
+            "a proxied command took a connection: {out}"
+        );
+        assert!(out.contains("ACCEPTED 0"), "{out}");
+    }
+
+    /// Opens a CONNECT tunnel to `allowed.test:{PORT}` (an echo server), sends 4 MB while
+    /// reading, half-closes, reads to the end; prints how much came back and whether it's
+    /// the same.
+    const TUNNEL_ECHO: &str = r#"$ErrorActionPreference = 'Stop'
+$proxy = [Uri]$env:HTTP_PROXY
+$c = New-Object Net.Sockets.TcpClient('127.0.0.1', $proxy.Port)
+$s = $c.GetStream()
+$head = [Text.Encoding]::ASCII.GetBytes("CONNECT allowed.test:{PORT} HTTP/1.1`r`nHost: allowed.test:{PORT}`r`n`r`n")
+$s.Write($head, 0, $head.Length)
+$line = ''
+while (-not $line.EndsWith("`r`n`r`n")) { $line += [char]$s.ReadByte() }
+if (-not $line.StartsWith('HTTP/1.1 200')) { "TUNNEL $line"; exit 3 }
+$data = New-Object byte[] 4194304
+(New-Object Random 7).NextBytes($data)
+$w = $s.WriteAsync($data, 0, $data.Length)
+$back = New-Object IO.MemoryStream
+$buf = New-Object byte[] 65536
+$shut = $false
+$read = $null
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+  if (-not $shut -and $w.IsCompleted) { $c.Client.Shutdown([Net.Sockets.SocketShutdown]::Send); $shut = $true }
+  if (-not $read) { $read = $s.ReadAsync($buf, 0, $buf.Length) }
+  if ($read.Wait(100)) {
+    $n = $read.Result
+    $read = $null
+    if ($n -eq 0) { break }
+    $back.Write($buf, 0, $n)
+  }
+}
+$sha = [Security.Cryptography.SHA256]::Create()
+$same = [Convert]::ToBase64String($sha.ComputeHash($data)) -eq [Convert]::ToBase64String($sha.ComputeHash($back.ToArray()))
+"ECHOED $($back.Length) $(if ($same) { 'SAME' } else { 'DIFFERENT' })""#;
 
     #[tokio::test]
     #[ignore = "needs Windows 11 24H2 or later"]

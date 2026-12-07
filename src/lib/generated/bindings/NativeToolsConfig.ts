@@ -2,6 +2,12 @@
 import type { NativeFolder } from "./NativeFolder";
 
 /**
- * Folders a chat's or agent's native tools may use besides the workspace.
+ * Folders a chat's or agent's native tools may use besides the workspace, and the domains
+ * its commands may reach besides Settings' allowed domains.
  */
-export type NativeToolsConfig = { folders: Array<NativeFolder>, };
+export type NativeToolsConfig = { folders: Array<NativeFolder>, 
+/**
+ * Canonical `crate::sandbox::network` rules, changed only through `network`'s
+ * `add_domain`/`remove_domain` (and an "Always allow" answer).
+ */
+domains: Array<string>, };

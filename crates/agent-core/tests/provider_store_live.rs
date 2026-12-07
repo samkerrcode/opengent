@@ -84,6 +84,7 @@ async fn store_builds_provider_and_run_completes() {
                 notices: vec![],
                 fallback: None,
                 max_tool_steps: 25,
+                asks: None,
             },
             tx,
         )

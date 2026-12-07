@@ -1,6 +1,14 @@
 // Built-in native tools as the UI sees them. Rust (`agent-core/src/native`) owns them and
 // enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
-import type { NativeToolsSettings, NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+import type {
+  CommandNetwork,
+  NativeToolsSettings,
+  NativeToolsStatus,
+  ScopedServerView,
+  ToolCallInfo,
+  ToolInfo,
+  ToolPolicy,
+} from "$lib/ipc/commands";
 
 /** Reserved server id of the built-in tools in chat overrides and agent access. */
 export const NATIVE_SERVER_ID = "builtin:native";
@@ -31,6 +39,30 @@ export function unsandboxedCall(
   status: Pick<NativeToolsStatus, "name" | "sandbox"> | null,
 ): boolean {
   return isBuiltinCall(call, status) && call.tool === RUN_COMMAND && commandsUnsandboxed(status);
+}
+
+/** What commands may reach on the network here: `unsandboxed` (no sandbox: nothing holds
+ * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one:
+ * no network), `lookups` (it can, but can't also stop them looking up domain names, and the
+ * user hasn't allowed that: no network), else the mode from Settings. `null` until the
+ * status and settings are known. Mirrors `NativeTools::commands_network`. */
+export type NetworkState = "unsandboxed" | "unavailable" | "lookups" | CommandNetwork;
+
+export function networkState(
+  status: Pick<NativeToolsStatus, "sandbox"> | null,
+  native: Pick<NativeToolsSettings, "network" | "allow_name_lookups"> | undefined,
+): NetworkState | null {
+  if (!status || !native) return null;
+  if (!status.sandbox.enforced) return "unsandboxed";
+  if (!status.sandbox.network) return "unavailable";
+  if (status.sandbox.network_resolves_names && !native.allow_name_lookups) return "lookups";
+  return native.network;
+}
+
+/** A host as a question names it: the port only when it isn't HTTP's or HTTPS's (an IPv6
+ * address already comes in brackets). */
+export function hostLabel(host: string, port: number): string {
+  return port === 80 || port === 443 ? host : `${host}:${port}`;
 }
 
 /** What the permission helpers need from a tool server (an MCP server view or the built-ins). */
@@ -89,4 +121,16 @@ export function writtenPath(
   if (!done || !isBuiltinCall(call, status) || !LOCATED_TOOLS.has(call.tool)) return null;
   const path = (call.arguments as { path?: unknown } | null)?.path;
   return typeof path === "string" && path.trim() ? path : null;
+}
+
+/** A `localhost:<ports>` entry (Rust stores every spelling of this computer this way). */
+export function isLocalEntry(entry: string): boolean {
+  return entry.startsWith("localhost:");
+}
+
+/** What the user typed for a service on this computer, as an entry: `5432` or `3000-3005`
+ * becomes `localhost:5432`; anything naming the host already is left for Rust to check. */
+export function localEntry(input: string): string {
+  const v = input.trim();
+  return /^[\d\s,-]+$/.test(v) ? `localhost:${v.replace(/\s+/g, "")}` : v;
 }

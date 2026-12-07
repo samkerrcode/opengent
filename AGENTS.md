@@ -47,6 +47,27 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d).
   Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
+  Network: `network` (domain rules `DomainRule`/`normalize_domains`, `is_public`) and `proxy` (one loopback HTTP
+  proxy per command: CONNECT + absolute-form HTTP, a `Gate` decides each target before any DNS lookup, connects only
+  to `is_public` addresses, 403/502 otherwise, a `Report` for the result; a pending decision `Pause`s the timeout).
+  A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
+  Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command
+  `Relay` — its own AppContainer profile `opengent.commandrelay.<pid>.<rand>` running a PowerShell TCP listener
+  that pipes each connection over two named pipes (DACL: that AC SID only) to a host `Bridge`, which checks the
+  client PID and connects to the proxy; the command gets egress deny, host loopback off, inbound on and
+  `allowedProxyPeer` = the relay profile, so it reaches only that listener, and the proxy variables are pointed
+  at the relay's port. The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  ports and the internet are refused; stale relay profiles are pruned). Inbound-on also lets Windows' DNS client
+  resolve any name, so `network_resolves_names` is true for mxc and `NativeTools::commands_network` gives commands
+  network only with `settings.native_tools.allow_name_lookups`, changed only through
+  `SettingsStore::set_name_lookups` (the app's `set_name_lookups` after a native dialog), never `update`. Addresses: `AddressKind`
+  (public / private / loopback / reserved); a private address is reached only via an allowed IP or range entry
+  (`DomainRule::grants_address`, `proxy::address_rules`, `Gate::address`), loopback only on a `localhost:<ports>`
+  entry's ports (`Ports`; on macOS also opened directly in the sandbox via `SandboxPolicy::local_ports`, from
+  `CommandGate::local_ports`; on Windows only through the proxy), a reserved one never. `native::network` builds the gate from settings
+  (`CommandNetwork`, allowed/blocked domains), the scope's `NativeToolsConfig::domains` and the run's answers;
+  questions go through `agent::asks` (`RunAsks` to the host, `AskInbox` to the coordinator, `NetworkAsk`/`AskClosed`
+  run events, `RunCoordinator::resolve_ask`). Unattended runs get `RunAsks::unattended()` and never ask.
 - `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a

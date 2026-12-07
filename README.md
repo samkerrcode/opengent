@@ -65,11 +65,13 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
   Finder / Explorer or copy its path. See [native tools](docs/features.md#native-tools--workspace).
 - **Sandboxed shell commands.** Models can run commands in the chat's workspace. On macOS
   and Windows 11 24H2 or later they run in a kernel-enforced sandbox (Seatbelt; a
-  BaseContainer on Windows): no network, no access to your home folder, writes only to the
-  workspace and the folders you grant. On older Windows versions they need your explicit
-  opt-in. Each command asks for approval by default, gets a
+  BaseContainer on Windows): no access to your home folder, writes only to the workspace and
+  the folders you grant, and network only to the domains you allow, through a proxy that
+  asks you about any other domain while the command waits. On older Windows versions they
+  need your explicit opt-in. Each command asks for approval by default, gets a
   scrubbed environment, and is stopped together with every process it started. See
-  [commands](docs/features.md#commands).
+  [commands](docs/features.md#commands) and [network for
+  commands](docs/features.md#network-for-commands).
 - **Charts in replies.** Models can show line, bar, area, scatter and pie charts. The app
   draws them from validated values, or straight from a CSV / JSON file in the workspace, so
   the data never has to pass through the conversation. See [charts](docs/features.md#charts).
@@ -233,7 +235,7 @@ numbered phases:
 |---|---|
 | **Encrypted chats** | A lock toggle in the composer prompts for a password. Every message in that chat is encrypted at rest with a strong, ideally quantum-resistant algorithm, and you have to unlock the chat again after navigating away or relaunching. |
 | **Security policies** | A policies menu with configurable data masking. Sensitive values are detected and replaced with placeholder tokens before a prompt leaves the app, the model is told to keep the tokens, and the original values are restored in the response. Each classification (phone numbers, SSN/TIN, email addresses) can be toggled separately. |
-| **Sandboxed commands & web search** | `run_command` runs in a sandbox on macOS and on Windows 11 24H2 or later. Next comes a domain-allowlist network proxy ([#52](https://github.com/samkerrcode/opengent/issues/52)), so sandboxed commands can reach the sites you allow (package registries, for example). After that: web search over free, configurable sources and APIs. |
+| **Web search** | Web search over free, configurable sources and APIs. |
 | **Image generation** | Text-to-image, with automatic detection of provider models that support it. |
 
 Also in open issues, at different stages of design:
@@ -266,10 +268,11 @@ start? Try an issue labeled
 - **Command line.** Not in the release downloads yet, so build it from source ([#65](https://github.com/samkerrcode/opengent/issues/65)). It
   can't attach files or change providers, connections or permissions.
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
-  `run_command` has no network in the sandbox, and no sandbox on Windows 10 or Windows 11
-  before 24H2: there, commands run only after you opt in, with your account's full
-  permissions. In the Windows sandbox, programs installed only for you (under `AppData` or
-  your home folder) can't run unless you grant their folder. Per-tool limits are in the
+  `run_command` has no sandbox on Windows 10 or Windows 11 before 24H2: there, commands run
+  only after you opt in, with your account's full permissions. In the Windows sandbox, programs installed only for you (under `AppData` or
+  your home folder) can't run unless you grant their folder, and commands get network only
+  after you turn on *Allow network for commands*, because Windows then also lets them look
+  up any domain name (DNS). Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.
@@ -303,7 +306,8 @@ regularly. In short:
   (Seatbelt) and Windows 11 24H2 or later (a BaseContainer) they run in a deny-by-default
   sandbox: they read only system locations (not the machine's data folders among them), the
   workspace and granted folders, write only to the workspace and read-write folders, and
-  have no network. Where no sandbox is available (Windows 10, earlier Windows 11) they are
+  reach the network only through a per-command proxy that allows only the domains you
+  allow (servers on your own network only when you also allow their address or range). Where no sandbox is available (Windows 10, earlier Windows 11) they are
   off until you turn on *Run commands without a sandbox* and confirm in a native dialog;
   then they run with your account's privileges.
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk

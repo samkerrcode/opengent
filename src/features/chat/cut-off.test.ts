@@ -9,6 +9,7 @@ const tool: TurnSegment = {
   status: "completed",
   content: [],
   isError: false,
+  asks: [],
 };
 const turn = (stopReason: StopReason | null, segments: TurnSegment[]) => ({ stopReason, segments });
 

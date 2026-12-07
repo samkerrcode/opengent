@@ -1,12 +1,23 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { describeError, type SettingsPatch, type ToolPolicy } from "$lib/ipc/commands";
+  import { describeError, type CommandNetwork, type SettingsPatch, type ToolPolicy } from "$lib/ipc/commands";
   import Switch from "$lib/components/Switch.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
-  import { commandsUnavailable, commandsUnsandboxed, displayPath, globalPolicy, RUN_COMMAND, withToolPolicy } from "$features/native/native";
+  import {
+    commandsUnavailable,
+    commandsUnsandboxed,
+    displayPath,
+    globalPolicy,
+    networkState,
+    RUN_COMMAND,
+    withToolPolicy,
+  } from "$features/native/native";
   import { nativeStore } from "$features/native/native-store.svelte";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
+  import DomainList from "$features/native/DomainList.svelte";
+  import NetworkAdvanced from "$features/native/NetworkAdvanced.svelte";
+  import { isLocalEntry } from "$features/native/native";
   import { settingsStore } from "./settings-store.svelte";
   import { isMac } from "$lib/platform";
   import SettingsGroup from "./SettingsGroup.svelte";
@@ -15,9 +26,15 @@
   let enableError = $state<string | null>(null);
   let policyError = $state<string | null>(null);
   let commandsError = $state<string | null>(null);
+  let networkError = $state<string | null>(null);
+  let lookupsError = $state<string | null>(null);
   const sandbox = $derived(nativeStore.status?.sandbox);
   const native = $derived(settingsStore.settings?.native_tools);
   const overrides = $derived(native ? Object.keys(native.tool_policies).length : 0);
+  // Commands can be given network here: the sandbox can hold them to the proxy, and where
+  // they could also look up names, the user allowed that.
+  const networkMode = $derived(networkState(nativeStore.status, native));
+  const networkUsable = $derived(!!sandbox?.network && networkMode !== "lookups");
 
   onMount(() => {
     if (!nativeStore.status) void nativeStore.load();
@@ -46,6 +63,27 @@
     }
     await nativeStore.settingsChanged();
   }
+
+  // Also confirmed in a native dialog in Rust; cancelling leaves it off.
+  async function setNameLookups(on: boolean) {
+    lookupsError = null;
+    try {
+      await settingsStore.setNameLookups(on);
+    } catch (e) {
+      lookupsError = describeError(e);
+    }
+    await nativeStore.settingsChanged();
+  }
+
+  // Rust stores each list canonical and refuses entries it can't allow; DomainList shows why.
+  type DomainField = "allowed_domains" | "blocked_domains";
+  async function setDomains(field: DomainField, list: string[]) {
+    await settingsStore.update({ native_tools: { [field]: list } });
+    await nativeStore.settingsChanged();
+  }
+  const addDomain = (field: DomainField) => (entry: string) => setDomains(field, [...(native?.[field] ?? []), entry]);
+  const removeDomain = (field: DomainField) => (domain: string) =>
+    setDomains(field, (native?.[field] ?? []).filter((d) => d !== domain));
 
   function setTool(name: string, policy: ToolPolicy | null) {
     if (native) void setPolicies(withToolPolicy(native.tool_policies, name, policy));
@@ -85,7 +123,7 @@
     <SettingRow
       label="Sandbox"
       description={sandbox.enforced
-        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and can't use the network."
+        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and reach the network only as set below."
         : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}
     >
       <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : "Unavailable"}</span>
@@ -103,6 +141,79 @@
           label="Run commands without a sandbox"
         />
       </SettingRow>
+    {/if}
+    {#if sandbox.enforced}
+      {#if sandbox.network_resolves_names}
+        <SettingRow
+          label="Allow network for commands"
+          description="On this computer the sandbox keeps commands to the app's proxy, which reaches only allowed domains, but it can't stop them from looking up any domain name (DNS). A command could use lookups to pass small amounts of data, such as a file in its workspace, to a server it can't otherwise reach. Until you turn this on, commands have no network here. Turning it on asks you to confirm."
+          error={lookupsError}
+        >
+          <Switch
+            checked={native.allow_name_lookups}
+            onchange={(on) => void setNameLookups(on)}
+            label="Allow network for commands"
+          />
+        </SettingRow>
+      {/if}
+      <SettingRow
+        label="Network"
+        description={!sandbox.network
+          ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
+          : !networkUsable
+            ? "Off until you allow network for commands above."
+            : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
+        error={networkError}
+        controlId="native-network"
+      >
+        <select
+          id="native-network"
+          value={networkUsable ? native.network : "off"}
+          disabled={!networkUsable}
+          onchange={(e) =>
+            update({ native_tools: { network: e.currentTarget.value as CommandNetwork } }, (err) => (networkError = err))}
+        >
+          <option value="off">Off</option>
+          <option value="allowed">Allowed domains only</option>
+          <option value="ask">Allowed domains, ask about others</option>
+        </select>
+      </SettingRow>
+      {#if networkUsable}
+        <SettingRow
+          label="Allowed domains"
+          description="Every chat's and agent's commands may reach these, besides a chat's or agent's own (⚒ Tools menu → Native tools → Network). example.com is that host only; *.example.com is its subdomains. A server on your home or company network also needs its address or range here (192.168.1.20, 10.0.0.0/8). Ports and services on this computer are under Advanced."
+          stacked
+        >
+          <DomainList
+            domains={native.allowed_domains.filter((d) => !isLocalEntry(d))}
+            label="Allowed domains for every chat"
+            empty="None: only a chat's or agent's own domains are allowed."
+            onadd={addDomain("allowed_domains")}
+            onremove={removeDomain("allowed_domains")}
+          />
+        </SettingRow>
+        <SettingRow
+          label="Blocked domains"
+          description="No command may reach these, on any port, whatever any allowed list says, and you're never asked about them. Addresses and ranges work too."
+          stacked
+        >
+          <DomainList
+            domains={native.blocked_domains}
+            label="Blocked domains"
+            empty="None."
+            onadd={addDomain("blocked_domains")}
+            onremove={removeDomain("blocked_domains")}
+          />
+        </SettingRow>
+        <div class="advanced">
+          <NetworkAdvanced
+            domains={native.allowed_domains}
+            whose="every chat's and agent's"
+            onadd={addDomain("allowed_domains")}
+            onremove={removeDomain("allowed_domains")}
+          />
+        </div>
+      {/if}
     {/if}
   </SettingsGroup>
 {/if}
@@ -159,6 +270,9 @@
 </SettingsGroup>
 
 <style>
+  .advanced {
+    padding: var(--space-3) var(--space-4);
+  }
   .state {
     font-size: 12px;
     color: var(--warning);
