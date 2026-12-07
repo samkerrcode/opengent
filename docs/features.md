@@ -666,9 +666,11 @@ the folder beside it. On Windows 10 and Windows 11 before 24H2, which have no Ba
 Where Windows has the BaseContainer but the test fails (a busy computer can make it time
 out), *Sandbox* shows *Check failed* with the reason and commands are refused — they never
 fall back to running unsandboxed, even with **Run commands without a sandbox** on. The check
-runs again in the background when commands are next used, at most once a minute; once it
-passes, commands run sandboxed, with no restart needed. A check that passed holds until the
-app quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
+runs again in the background, at most once a minute, while the app is open or when commands
+are next used; once it passes, *Settings* and the Tools menu update on their own and
+commands run sandboxed, with no restart needed. A run that started while the check had
+failed has no `run_command`; the next one does. A check that passed holds until the app
+quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
 (see below), with data going both ways, and can reach neither another service on this
 computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
 reason is logged. Each command is checked again before it starts: Windows can also run sandboxed

@@ -37,8 +37,9 @@
   const networkMode = $derived(networkState(nativeStore.status, native));
   const networkUsable = $derived(!!sandbox?.network && networkMode !== "lookups");
 
+  // Always fresh: the sandbox's status can change while the app runs (a failed check passes).
   onMount(() => {
-    if (!nativeStore.status) void nativeStore.load();
+    void nativeStore.load();
   });
 
   async function update(patch: SettingsPatch, setError: (e: string | null) => void) {

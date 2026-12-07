@@ -355,7 +355,14 @@ impl Sandbox {
             let spawned = std::thread::Builder::new()
                 .name("sandbox-recheck".into())
                 .spawn(move || {
-                    let probe = run_probe(&*backend);
+                    // A probe that panics counts as one more failure, so `rechecking` is
+                    // cleared and the next recheck still comes.
+                    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_probe(&*backend)
+                    }))
+                    .unwrap_or_else(|_| Probe::Failed {
+                        reason: "the sandbox check crashed".into(),
+                    });
                     *lock(&shared) = Some(Checked::new(probe));
                 });
             if let Err(e) = spawned {
@@ -464,7 +471,7 @@ impl Sandbox {
                 return Err(format!(
                     "the command was not run: this computer's sandbox couldn't be checked \
                      ({reason}), and commands never run without it here. It's checked again \
-                     within a minute; try again then"
+                     in the background, at most once a minute; try again later"
                 ))
             }
         };
@@ -711,6 +718,43 @@ mod tests {
         // A pass stands: no more probes.
         assert!(sandbox.status().enforced);
         assert_eq!(*backend.probes.lock().unwrap(), 3);
+    }
+
+    /// Fails its check, then panics in the recheck, then passes.
+    struct Panicky(Mutex<usize>);
+
+    impl SandboxBackend for Panicky {
+        fn name(&self) -> &'static str {
+            "panicky"
+        }
+        fn probe(&self) -> Probe {
+            let n = {
+                let mut probes = self.0.lock().unwrap();
+                *probes += 1;
+                *probes
+            };
+            match n {
+                1 => Probe::Failed {
+                    reason: "a test command timed out".into(),
+                },
+                2 => panic!("the check blew up"),
+                _ => Probe::Enforced,
+            }
+        }
+        fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// A recheck that panics is one more failure: the state isn't stuck rechecking, and the
+    /// next recheck can pass.
+    #[test]
+    fn a_panicking_recheck_is_retried() {
+        let backend = Arc::new(Panicky(Mutex::new(0)));
+        let sandbox = Sandbox::with_recheck(backend.clone(), Duration::ZERO);
+        assert!(matches!(sandbox.probe(), Probe::Failed { .. }));
+        wait_for(&sandbox, &Probe::Enforced);
+        assert_eq!(*backend.0.lock().unwrap(), 3);
     }
 
     /// Records the launch it was asked to confine; can or can't hold a command to a proxy,
