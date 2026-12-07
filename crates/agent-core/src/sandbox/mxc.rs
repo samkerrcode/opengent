@@ -33,9 +33,10 @@
 //!
 //! On hosts without a usable BaseContainer the SDK falls back to AppContainer tiers, the
 //! last of which adds entries to host folders' ACLs for the run. This backend never runs
-//! those: `probe` and every run check the exact request with the SDK (`v1::probe`, which
-//! shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer without
-//! ACL changes. A host that can't is `Unavailable`, which leaves the user's unsandboxed
+//! those: `probe` and every run check the exact request spawned with the SDK (`v1::probe`,
+//! which shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer
+//! without ACL changes. (A proxied run is also checked earlier with a stand-in relay port
+//! and profile, so it's refused before its relay is waited for.) A host that can't is `Unavailable`, which leaves the user's unsandboxed
 //! opt-in.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -373,7 +374,9 @@ fn start(
         .map(PathBuf::from)
         .collect();
     let paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
-    // The tier doesn't depend on the relay's port or profile name: checked meanwhile.
+    // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
+    // on the relay's port or profile name. The request spawned is checked again below, so
+    // a later SDK that reads them can't run it in a weaker tier.
     let stand_in = relay.as_ref().map(|_| Peer {
         port: 1,
         profile: "opengent.commandrelay.check".into(),
@@ -395,6 +398,9 @@ fn start(
         point_proxy_at(&mut launch.env, port, peer.port);
     }
     let request = request(&launch, &paths, peer.as_ref())?;
+    if peer.is_some() {
+        check(&request)?;
+    }
     let options = v1::SpawnOptions {
         telemetry: Some(v1::TelemetryConfig {
             enabled: Some(false),
@@ -1609,6 +1615,13 @@ mod tests {
         assert!(!out.contains("CONNECTED"), "IPv6 loopback: {out}");
         if let Ok(lan) = std::env::var("OPENGENT_TEST_LAN_ADDR") {
             let (lan_host, lan_port) = lan.rsplit_once(':').expect("host:port");
+            // Control: the device must take connections from this computer, or its refusal
+            // below proves nothing.
+            let address = lan
+                .parse::<std::net::SocketAddr>()
+                .expect("an IP address and port");
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+                .unwrap_or_else(|e| panic!("{lan} isn't reachable from this computer: {e}"));
             let (_, out) = h
                 .run_proxied(&connect(lan_host, lan_port.parse().unwrap()), port)
                 .await;
@@ -1636,6 +1649,105 @@ mod tests {
             .filter(|n| n.starts_with(&mine))
             .collect();
         assert!(left.is_empty(), "relay profiles left behind: {left:?}");
+    }
+
+    /// A proxied command (inbound `allow`, so `privateNetworkClientServer`) listens on every
+    /// address; nothing on this computer reaches it, not on loopback nor on this computer's
+    /// own network address. Control: the same listener outside the sandbox is reached both
+    /// ways. Set `OPENGENT_TEST_INBOUND_WAIT=<seconds>` to keep the listener open that long
+    /// (its port is printed) and try it from another device on the network.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_proxied_commands_take_no_connections() {
+        use crate::sandbox::proxy::tests::{FakeUpstream, TableGate};
+        use crate::sandbox::proxy::Proxy;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+
+        let wait: u64 = std::env::var("OPENGENT_TEST_INBOUND_WAIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // This computer's address on its network (no packet is sent).
+        let lan = UdpSocket::bind("0.0.0.0:0")
+            .and_then(|u| u.connect("1.1.1.1:80").and_then(|()| u.local_addr()))
+            .map(|a| a.ip())
+            .expect("a network address");
+        assert!(!lan.is_loopback(), "{lan}");
+        let free_port = || {
+            std::net::TcpListener::bind("0.0.0.0:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let script = |port: u16, ready: &Path, seconds: u64| {
+            format!(
+                "$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, {port});                  try {{ $l.Start() }} catch {{ 'BIND FAILED ' + $_; exit 4 }};                  Set-Content -LiteralPath '{}' ready;                  $end = (Get-Date).AddSeconds({seconds}); $n = 0;                  while ((Get-Date) -lt $end) {{                    if ($l.Pending()) {{ $l.AcceptTcpClient().Close(); $n++ }}                    else {{ Start-Sleep -Milliseconds 50 }} }};                  $l.Stop(); \"ACCEPTED $n\"",
+                ready.display()
+            )
+        };
+        let seconds = 12 + wait;
+        // Tries `port` on loopback and the network address once `ready` exists: which ones
+        // connected.
+        let attempt = |port: u16, ready: PathBuf| {
+            tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while !ready.exists() {
+                    assert!(Instant::now() < deadline, "the listener never started");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if wait > 0 {
+                    eprintln!("listening on {lan}:{port} for {wait} s: try it from another device");
+                }
+                [IpAddr::V4(Ipv4Addr::LOCALHOST), lan]
+                    .into_iter()
+                    .filter(|ip| {
+                        TcpStream::connect_timeout(
+                            &SocketAddr::new(*ip, port),
+                            Duration::from_secs(3),
+                        )
+                        .is_ok()
+                    })
+                    .collect::<Vec<IpAddr>>()
+            })
+        };
+
+        let h = Host::new();
+        // Control, outside the sandbox.
+        let port = free_port();
+        let ready = h.workspace.join("control-ready");
+        let child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(script(port, &ready, 12))
+            .output();
+        let (out, reached) = tokio::join!(child, attempt(port, ready));
+        let out = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+        assert_eq!(
+            reached.unwrap(),
+            [IpAddr::V4(Ipv4Addr::LOCALHOST), lan],
+            "control: the method must see an open listener ({out})"
+        );
+        assert!(out.contains("ACCEPTED 2"), "control: {out}");
+
+        let proxy = Proxy::start(
+            Arc::new(TableGate::new(vec![])),
+            Arc::new(FakeUpstream(HashMap::new())),
+        )
+        .await
+        .unwrap();
+        let port = free_port();
+        let ready = h.workspace.join("ready");
+        let script = script(port, &ready, seconds);
+        let (ran, reached) =
+            tokio::join!(h.run_proxied(&script, proxy.port()), attempt(port, ready));
+        let (exit, out) = ran;
+        assert_eq!(exit, Exit::Code(0), "the listener should start: {out}");
+        assert_eq!(
+            reached.unwrap(),
+            Vec::<IpAddr>::new(),
+            "a proxied command took a connection: {out}"
+        );
+        assert!(out.contains("ACCEPTED 0"), "{out}");
     }
 
     /// Opens a CONNECT tunnel to `allowed.test:{PORT}` (an echo server), sends 4 MB while

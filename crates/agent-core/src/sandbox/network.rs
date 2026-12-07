@@ -172,7 +172,7 @@ impl Host {
 }
 
 /// An IPv4 address written as IPv6 (`::ffff:a.b.c.d`) is that IPv4 address.
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,

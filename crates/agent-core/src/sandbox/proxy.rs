@@ -35,7 +35,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::exec::Pause;
-use super::network::{address_kind, is_local_host, AddressKind, DomainRule, Host, Target};
+use super::network::{
+    address_kind, canonical_ip, is_local_host, AddressKind, DomainRule, Host, Target,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -136,13 +138,15 @@ pub trait Gate: Send + Sync {
 /// Whether a command may connect to `address` under these blocked and allowed entries:
 /// never to a reserved address or a blocked one; to a public one; to a private one only
 /// when an allowed entry is that address or a range holding it; to this computer only on a
-/// port a `localhost` entry lists.
+/// port a `localhost` entry lists. An IPv4-mapped IPv6 address (as a resolver may answer)
+/// is judged as its IPv4 address, so an entry naming that address applies to it.
 pub fn address_rules(
     address: SocketAddr,
     blocked: &[DomainRule],
     allowed: &[DomainRule],
 ) -> Result<(), Refusal> {
-    let ip = address.ip();
+    let ip = canonical_ip(address.ip());
+    let address = SocketAddr::new(ip, address.port());
     let target = Target {
         host: Host::Ip(ip),
         port: address.port(),
@@ -407,7 +411,7 @@ impl Shared {
         let permitted: Vec<SocketAddr> = addresses
             .into_iter()
             .filter(|a| {
-                if a.ip().is_loopback() && a.port() == self.own_port {
+                if canonical_ip(a.ip()).is_loopback() && a.port() == self.own_port {
                     refusal.get_or_insert(Refusal::LocalPort);
                     return false;
                 }
@@ -956,6 +960,44 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn never_connects_to_itself_whatever_the_spelling() {
+        /// Lets everything through, so only the proxy's own guard stands. (Windows sockets
+        /// can't reach the mapped form at all; macOS ones can.)
+        struct OpenGate;
+        impl Gate for OpenGate {
+            fn check<'a>(&'a self, _: &'a Target) -> BoxFuture<'a, Result<(), Refusal>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn address(&self, _: SocketAddr) -> Result<(), Refusal> {
+                Ok(())
+            }
+        }
+        let echo = origin(false).await;
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let upstream = FakeUpstream(HashMap::from([
+            ("self.test", vec![loopback()]),
+            ("mapped-self.test", vec![mapped]),
+        ]));
+        let p = Proxy::start(Arc::new(OpenGate), Arc::new(upstream))
+            .await
+            .unwrap();
+        let (status, _) = send(
+            p.port(),
+            format!("CONNECT self.test:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 200"), "control: {status}");
+        for host in ["self.test", "mapped-self.test"] {
+            let (status, _) = send(
+                p.port(),
+                format!("CONNECT {host}:{} HTTP/1.1\r\n\r\n", p.port()).as_bytes(),
+            )
+            .await;
+            assert!(status.contains("local-port"), "{host}: {status}");
+        }
+    }
+
     #[test]
     fn addresses_follow_their_kind_and_the_entries() {
         let rules = |list: &[&str]| -> Vec<DomainRule> {
@@ -977,6 +1019,15 @@ pub(crate) mod tests {
         assert_eq!(check("10.0.0.5:443"), Ok(()));
         assert_eq!(check("10.0.0.6:443"), Err(Refusal::PrivateAddress));
         assert_eq!(check("[fd12::1]:443"), Err(Refusal::PrivateAddress));
+        // A resolver may answer in IPv4-mapped form: the same entries apply.
+        assert_eq!(check("[::ffff:8.8.4.4]:443"), Err(Refusal::Blocked));
+        assert_eq!(check("[::ffff:192.168.1.66]:22"), Err(Refusal::Blocked));
+        assert_eq!(check("[::ffff:192.168.1.7]:5000"), Ok(()));
+        assert_eq!(check("[::ffff:10.0.0.6]:443"), Err(Refusal::PrivateAddress));
+        assert_eq!(
+            check("[::ffff:169.254.169.254]:80"),
+            Err(Refusal::ReservedAddress)
+        );
         for never in ["0.0.0.0:80", "169.254.169.254:80", "100.100.100.200:80"] {
             assert_eq!(check(never), Err(Refusal::ReservedAddress), "{never}");
         }
@@ -984,6 +1035,14 @@ pub(crate) mod tests {
         let local = rules(&["localhost:5432"]);
         assert_eq!(address_rules(at("127.0.0.1:5432"), &[], &local), Ok(()));
         assert_eq!(address_rules(at("[::1]:5432"), &[], &local), Ok(()));
+        assert_eq!(
+            address_rules(at("[::ffff:127.0.0.1]:5432"), &[], &local),
+            Ok(())
+        );
+        assert_eq!(
+            address_rules(at("[::ffff:127.0.0.1]:5432"), &local, &local),
+            Err(Refusal::Blocked)
+        );
         assert_eq!(
             address_rules(at("127.0.0.1:5433"), &[], &local),
             Err(Refusal::LocalPort)
