@@ -745,7 +745,7 @@ mod tests {
 
         async fn run_with(&self, command: &str, policy: &SandboxPolicy) -> (Exit, String) {
             let sandbox = Sandbox::with_backend(Arc::new(Seatbelt));
-            assert_eq!(*sandbox.probe(), Probe::Enforced);
+            assert_eq!(sandbox.probe(), Probe::Enforced);
             let launch = shell_launch(
                 command,
                 &ShellDirs {

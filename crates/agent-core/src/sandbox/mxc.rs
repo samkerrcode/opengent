@@ -36,14 +36,16 @@
 //! those: `probe` and every run check the exact request spawned with the SDK (`v1::probe`,
 //! which shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer
 //! without ACL changes. (A proxied run is also checked earlier with a stand-in relay port
-//! and profile, so it's refused before its relay is waited for.) A host that can't is `Unavailable`, which leaves the user's unsandboxed
-//! opt-in.
+//! and profile, so it's refused before its relay is waited for.) A host without the
+//! BaseContainer API is `Unavailable`, which leaves the user's unsandboxed opt-in; a host with
+//! it whose check fails is `Failed`: commands are refused, opt-in or not, until a later check
+//! passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mxc_sdk::v1;
@@ -75,17 +77,18 @@ impl SandboxBackend for Mxc {
         "mxc"
     }
 
+    /// `Unavailable` only where Windows has no BaseContainer API; with it, a failed check is
+    /// `Failed`, so the user's unsandboxed opt-in is never used as a fallback here.
     fn probe(&self) -> Probe {
         match host() {
             Ok(_) => Probe::Enforced,
-            Err(reason) => Probe::Unavailable {
-                reason: reason.clone(),
-            },
+            Err(HostError::Missing(reason)) => Probe::Unavailable { reason },
+            Err(HostError::Failed(reason)) => Probe::Failed { reason },
         }
     }
 
     fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
-        let support = *host().as_ref().map_err(Clone::clone)?;
+        let support = host().map_err(HostError::into_reason)?;
         Ok(Confined::Started(Box::new(start(launch, policy, support)?)))
     }
 
@@ -96,7 +99,7 @@ impl SandboxBackend for Mxc {
         let Ok(support) = host() else {
             return false;
         };
-        match network_test_run(*support) {
+        match network_test_run(support) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(error = %e, "the Windows sandbox's network check failed");
@@ -120,26 +123,59 @@ struct Support {
     enumerate: bool,
 }
 
-/// The host check, once per process: the SDK's facts, then a test command under a real
-/// request that must be confined.
-fn host() -> &'static Result<Support, String> {
-    static HOST: OnceLock<Result<Support, String>> = OnceLock::new();
-    HOST.get_or_init(|| {
-        let out = v1::probe(None)
-            .map_err(|e| format!("Windows' process sandbox couldn't be checked ({e})"))?;
-        if !out.probes.base_container_api_present {
-            return Err(
-                "Windows' process sandbox (BaseContainer) needs Windows 11 version 24H2 or later"
-                    .into(),
-            );
+/// Why the host check didn't pass, worded for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostError {
+    /// Windows has no BaseContainer API: there's no sandbox to expect.
+    Missing(String),
+    /// The API is there (or couldn't be asked about), but the check failed.
+    Failed(String),
+}
+
+impl HostError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Missing(reason) | Self::Failed(reason) => reason,
         }
-        let support = Support {
-            deny: out.probes.base_container_supports_deny_paths,
-            enumerate: out.probes.base_container_supports_enumerate_paths,
-        };
-        test_run(support).map_err(|e| format!("Windows' process sandbox isn't working: {e}"))?;
-        Ok(support)
-    })
+    }
+}
+
+/// The host check: the SDK's facts, then a test command under a real request that must be
+/// confined. A pass is kept for the process; a failure isn't (it may be transient: the
+/// caller, `Sandbox`, decides when to check again). Checks don't overlap.
+fn host() -> Result<Support, HostError> {
+    static HOST: OnceLock<Support> = OnceLock::new();
+    static CHECKING: Mutex<()> = Mutex::new(());
+    if let Some(support) = HOST.get() {
+        return Ok(*support);
+    }
+    let _checking = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(support) = HOST.get() {
+        return Ok(*support);
+    }
+    let support = check_host()?;
+    Ok(*HOST.get_or_init(|| support))
+}
+
+fn check_host() -> Result<Support, HostError> {
+    let out = v1::probe(None).map_err(|e| {
+        HostError::Failed(format!(
+            "Windows' process sandbox couldn't be checked ({e})"
+        ))
+    })?;
+    if !out.probes.base_container_api_present {
+        return Err(HostError::Missing(
+            "Windows' process sandbox (BaseContainer) needs Windows 11 version 24H2 or later"
+                .into(),
+        ));
+    }
+    let support = Support {
+        deny: out.probes.base_container_supports_deny_paths,
+        enumerate: out.probes.base_container_supports_enumerate_paths,
+    };
+    test_run(support)
+        .map_err(|e| HostError::Failed(format!("Windows' process sandbox isn't working: {e}")))?;
+    Ok(support)
 }
 
 /// Runs a PowerShell command, as every run does, in a folder inside a denied one (as a
@@ -1313,7 +1349,7 @@ mod tests {
             cancel: &CancellationToken,
         ) -> Result<(Exit, String), String> {
             let sandbox = Sandbox::with_backend(Arc::new(Mxc));
-            assert_eq!(*sandbox.probe(), Probe::Enforced);
+            assert_eq!(sandbox.probe(), Probe::Enforced);
             let launch = shell_launch(
                 command,
                 &ShellDirs {

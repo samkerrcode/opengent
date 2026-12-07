@@ -6,6 +6,7 @@
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
   import {
     commandsUnavailable,
+    commandsUnavailableHint,
     commandsUnsandboxed,
     displayPath,
     globalPolicy,
@@ -124,11 +125,13 @@
       label="Sandbox"
       description={sandbox.enforced
         ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and reach the network only as set below."
-        : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}
+        : sandbox.failed
+          ? `This computer has a sandbox, but it couldn't be checked: ${sandbox.reason ?? "unknown error"}. Commands are off until a check passes, and never run without the sandbox here. It's checked again when commands are next used, at most once a minute.`
+          : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}
     >
-      <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : "Unavailable"}</span>
+      <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : sandbox.failed ? "Check failed" : "Unavailable"}</span>
     </SettingRow>
-    {#if !sandbox.enforced}
+    {#if !sandbox.enforced && !sandbox.failed}
       <SettingRow
         label="Run commands without a sandbox"
         description="Commands run with your account's full permissions: folder limits and network rules don't apply to them, so a command can read, change or delete any of your files and reach the internet. Turning this on asks you to confirm. Each command still asks for approval unless you change Run command's permission below."
@@ -253,7 +256,7 @@
           <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
           {#if t.name === RUN_COMMAND}
             {#if unavailable}
-              <span class="hint" title="Needs a sandbox, or Run commands without a sandbox turned on above">not available</span>
+              <span class="hint" title={commandsUnavailableHint(nativeStore.status, "above")}>not available</span>
             {:else if commandsUnsandboxed(nativeStore.status)}
               <UnsandboxedBadge />
             {/if}

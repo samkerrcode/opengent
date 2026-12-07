@@ -3,6 +3,7 @@ import type { CommandNetwork, NativeToolsStatus, ScopedServerView, ScopedToolVie
 import {
   activeBuiltins,
   commandsUnavailable,
+  commandsUnavailableHint,
   displayPath,
   globalPolicy,
   hostLabel,
@@ -25,7 +26,7 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "none", enforced: false, reason: "this build has no macOS sandbox backend yet", network: false, network_resolves_names: false },
+  sandbox: { backend: "none", enforced: false, failed: false, reason: "this build has no macOS sandbox backend yet", network: false, network_resolves_names: false },
   commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
@@ -103,10 +104,18 @@ describe("run_command", () => {
     expect(commandsUnavailable("run_command", { commands_allowed: true })).toBe(false);
   });
 
+  it("says why commands are unavailable", () => {
+    expect(commandsUnavailableHint(status, "above")).toBe("Needs a sandbox, or Run commands without a sandbox turned on above");
+    expect(commandsUnavailableHint({ sandbox: { ...status.sandbox, failed: true } }, "above")).toMatch(/couldn't be checked/);
+  });
+
   it("badges command calls only while no sandbox enforces them", () => {
     const call = { name: "run_command", tool: "run_command", server: "Native tools" };
     expect(unsandboxedCall(call, status)).toBe(true);
-    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, reason: null, network: true, network_resolves_names: false } })).toBe(false);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, failed: false, reason: null, network: true, network_resolves_names: false } })).toBe(false);
+    // A sandbox that failed its check runs no commands at all: nothing runs unsandboxed.
+    const failed = { ...status, sandbox: { ...status.sandbox, backend: "mxc", failed: true, reason: "a test command timed out" } };
+    expect(unsandboxedCall(call, failed)).toBe(false);
     expect(unsandboxedCall({ ...call, tool: "read_file", name: "read_file" }, status)).toBe(false);
     expect(unsandboxedCall({ name: "sh__run_command", tool: "run_command", server: "sh" }, status)).toBe(false);
     expect(unsandboxedCall(call, null)).toBe(false);
@@ -142,8 +151,8 @@ describe("writtenPath", () => {
 });
 
 describe("network", () => {
-  const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false) => ({
-    sandbox: { backend: "test", enforced, reason: null, network, network_resolves_names },
+  const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false, failed = false) => ({
+    sandbox: { backend: "test", enforced, failed, reason: null, network, network_resolves_names },
   });
   const settings = (network: CommandNetwork, allow_name_lookups = false) => ({ network, allow_name_lookups });
 
@@ -151,6 +160,7 @@ describe("network", () => {
     expect(networkState(null, settings("ask"))).toBeNull();
     expect(networkState(sandbox(true, true), undefined)).toBeNull();
     expect(networkState(sandbox(false, false), settings("ask"))).toBe("unsandboxed");
+    expect(networkState(sandbox(false, false, false, true), settings("ask"))).toBe("unavailable");
     expect(networkState(sandbox(true, false), settings("ask"))).toBe("unavailable");
     for (const mode of ["off", "allowed", "ask"] as const) expect(networkState(sandbox(true, true), settings(mode))).toBe(mode);
     // Where commands can also look up names, network waits for the user's opt-in.

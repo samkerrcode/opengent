@@ -23,14 +23,22 @@ export function globalPolicy(native: Pick<NativeToolsSettings, "default_policy" 
 }
 
 /** `run_command` can't be offered: no sandbox confines commands and the user hasn't allowed
- * running them without one. */
+ * running them without one, or this computer's sandbox failed its check. */
 export function commandsUnavailable(name: string, status: Pick<NativeToolsStatus, "commands_allowed">): boolean {
   return name === RUN_COMMAND && !status.commands_allowed;
 }
 
-/** Commands run without a sandbox on this computer (no backend enforces them). */
+/** Commands run without a sandbox on this computer (it has none). Not where its sandbox
+ * failed its check: commands don't run at all there. */
 export function commandsUnsandboxed(status: Pick<NativeToolsStatus, "sandbox"> | null): boolean {
-  return status !== null && !status.sandbox.enforced;
+  return status !== null && !status.sandbox.enforced && !status.sandbox.failed;
+}
+
+/** Why `run_command` isn't available, for its "not available" hint. */
+export function commandsUnavailableHint(status: Pick<NativeToolsStatus, "sandbox">, where: string): string {
+  return status.sandbox.failed
+    ? "This computer's sandbox couldn't be checked; commands are off until a check passes"
+    : `Needs a sandbox, or Run commands without a sandbox turned on ${where}`;
 }
 
 /** A `run_command` call that runs, or ran, without a sandbox: its card carries the badge. */
@@ -42,8 +50,8 @@ export function unsandboxedCall(
 }
 
 /** What commands may reach on the network here: `unsandboxed` (no sandbox: nothing holds
- * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one:
- * no network), `lookups` (it can, but can't also stop them looking up domain names, and the
+ * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one,
+ * or it failed its check: no network), `lookups` (it can, but can't also stop them looking up domain names, and the
  * user hasn't allowed that: no network), else the mode from Settings. `null` until the
  * status and settings are known. Mirrors `NativeTools::commands_network`. */
 export type NetworkState = "unsandboxed" | "unavailable" | "lookups" | CommandNetwork;
@@ -53,7 +61,7 @@ export function networkState(
   native: Pick<NativeToolsSettings, "network" | "allow_name_lookups"> | undefined,
 ): NetworkState | null {
   if (!status || !native) return null;
-  if (!status.sandbox.enforced) return "unsandboxed";
+  if (!status.sandbox.enforced) return status.sandbox.failed ? "unavailable" : "unsandboxed";
   if (!status.sandbox.network) return "unavailable";
   if (status.sandbox.network_resolves_names && !native.allow_name_lookups) return "lookups";
   return native.network;

@@ -31,7 +31,8 @@ pub async fn get_native_tools_status(
 /// Turns running commands without a sandbox on or off (Settings → Native tools). Turning it
 /// on must be confirmed in a native dialog, so a compromised webview can't give the model a
 /// shell with the user's privileges; declining returns the settings unchanged. It's only
-/// offered while no sandbox can confine commands. Turning it off needs no confirmation and
+/// offered while this computer has no sandbox (not while one is enforced or failing its
+/// check, when the opt-in doesn't apply). Turning it off needs no confirmation and
 /// applies to running chats at their next call.
 #[tauri::command]
 pub async fn set_unsandboxed_commands(
@@ -45,6 +46,13 @@ pub async fn set_unsandboxed_commands(
         if sandbox.enforced {
             return Err(Error::InvalidInput(
                 "commands already run in a sandbox on this computer".into(),
+            ));
+        }
+        if sandbox.failed {
+            return Err(Error::InvalidInput(
+                "this computer has a sandbox, so commands never run without one; they're \
+                 off until its check passes"
+                    .into(),
             ));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();

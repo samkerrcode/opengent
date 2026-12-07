@@ -659,11 +659,16 @@ Models are told up front what they can't reach, and that `~`, `$HOME` and
 `$env:USERPROFILE` are the workspace's private `.home`, not your home folder. When the
 sandbox refuses something, the result says so.
 
-Before the first command, the app checks once that Windows has the BaseContainer and runs a
+Before the first command, the app checks that Windows has the BaseContainer and runs a
 test command in it, which must be able to write its own folder and must be refused reading
-the folder beside it. If that fails — on Windows 10 and Windows 11 before 24H2, for example
-— *Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in
-above. It also checks that a sandboxed command can reach a stand-in proxy through its relay
+the folder beside it. On Windows 10 and Windows 11 before 24H2, which have no BaseContainer,
+*Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in above.
+Where Windows has the BaseContainer but the test fails (a busy computer can make it time
+out), *Sandbox* shows *Check failed* with the reason and commands are refused — they never
+fall back to running unsandboxed, even with **Run commands without a sandbox** on. The check
+runs again in the background when commands are next used, at most once a minute; once it
+passes, commands run sandboxed, with no restart needed. A check that passed holds until the
+app quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
 (see below), with data going both ways, and can reach neither another service on this
 computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
 reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
