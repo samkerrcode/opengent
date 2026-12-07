@@ -771,6 +771,10 @@ changing any setting or sending the prompt again.
    The command waits for your answer, with its time limit paused. A question you don't
    answer within 15 minutes, or that is still open when the command ends, is refused.
 
+   An answer covers the domain on both HTTP and HTTPS (or, for another port, that port).
+   While a question is open, other connections it would cover, from this command or
+   another, wait for the same answer instead of asking again.
+
 Scheduled agents and other runs nobody watches never ask: the lists decide, and anything
 else is refused at once. The [command line](#command-line-opengent) asks in a terminal
 (*y* allows for this reply) and refuses when it can't ask (`--json`, or no terminal).
