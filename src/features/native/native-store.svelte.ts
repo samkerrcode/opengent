@@ -12,6 +12,11 @@ import {
 import { mcpStore, scopeKey } from "$features/mcp/mcp-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
 
+/** While the sandbox's check has failed, how often the status is reloaded. Rust rechecks a
+ * failed check when the status is next asked for after `RECHECK_AFTER` (60 s), so this both
+ * drives the recheck and shows its result without a restart. */
+export const FAILED_RELOAD_MS = 20_000;
+
 class NativeStore {
   status = $state<NativeToolsStatus | null>(null);
   /** Folders per scope, keyed by `scopeKey`. */
@@ -19,6 +24,7 @@ class NativeStore {
   /** Allowed network domains per scope, keyed by `scopeKey`. */
   domains = $state<Record<string, string[]>>({});
   error = $state<string | null>(null);
+  private reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   get enabled(): boolean {
     return this.status?.enabled ?? false;
@@ -30,6 +36,19 @@ class NativeStore {
     } catch (e) {
       this.error = describeError(e);
     }
+    this.scheduleReload();
+  }
+
+  /** A failed sandbox check can pass later, in the background: keep reloading until it
+   * does. One timer at a time; a load in the meantime replaces it. */
+  private scheduleReload() {
+    if (this.reloadTimer !== null) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null;
+    if (!this.status?.sandbox.failed) return;
+    this.reloadTimer = setTimeout(() => {
+      this.reloadTimer = null;
+      void this.load();
+    }, FAILED_RELOAD_MS);
   }
 
   /** Settings → Native tools changed: refresh the status and every tracked scope view. */

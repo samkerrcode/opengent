@@ -100,6 +100,10 @@ under *Unreleased*.
 
 ### Security
 
+- **Tools**: On Windows 11 24H2 and later, a failed sandbox check no longer lets commands
+  run unsandboxed when **Run commands without a sandbox** is on. Commands are refused while
+  *Settings* shows *Check failed*, and the check is retried at most once a minute instead of
+  lasting until the app restarts; *Settings* shows the result without a restart.
 - **Tools**: A command's proxy decides each domain before looking up its address. It never
   connects to this computer or a cloud metadata address. It reaches a private network
   address only when an allowed entry is that address or its range, so a domain name alone

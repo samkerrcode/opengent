@@ -35,9 +35,11 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
   first-party CSV/JSON table reader.
 - `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
-  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`; `confine`, on a blocking thread, returns `Confined::Launch`
+  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`/`Failed`; `confine`, on a blocking thread, returns `Confined::Launch`
   (a rewritten `Launch`) or `Confined::Started` (a tree the backend spawned itself)), `Sandbox::run` (enforce, or run
-  unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and `exec` (process group / job object
+  unsandboxed only on `Probe::Unavailable` (no sandbox on this host) with
+  `settings.native_tools.allow_unsandboxed_commands`; `Probe::Failed` (a sandbox the host has failed its check) refuses
+  every command, opt-in or not, and is rechecked in the background after `RECHECK_AFTER`; a pass is kept), and `exec` (process group / job object
   via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
   the profile text; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink

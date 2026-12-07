@@ -30,7 +30,7 @@ use ts_rs::TS;
 use crate::config::DataRoot;
 use crate::domain::ChatId;
 use crate::mcp::{PermissionScope, ToolInfo};
-use crate::sandbox::{Sandbox, SandboxStatus};
+use crate::sandbox::{Probe, Sandbox, SandboxStatus};
 use crate::settings::NativeToolsSettings;
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
@@ -218,9 +218,14 @@ impl NativeTools {
     }
 
     /// `run_command` may be offered (when native tools are on): a sandbox enforces it on
-    /// this host, or the user opted in to running commands without one.
+    /// this host, or this host has none and the user opted in to running commands without
+    /// one. Not while a sandbox this host has fails its check, opt-in or not.
     pub fn commands_allowed(&self, settings: &NativeToolsSettings) -> bool {
-        self.sandbox.enforced() || settings.allow_unsandboxed_commands
+        match self.sandbox.probe() {
+            Probe::Enforced => true,
+            Probe::Unavailable { .. } => settings.allow_unsandboxed_commands,
+            Probe::Failed { .. } => false,
+        }
     }
 
     /// Sandboxed commands may be given a proxy: the sandbox can hold them to it, and where
@@ -444,6 +449,54 @@ mod tests {
                 expected,
                 "network {network}, resolves {resolves}, opted in {}",
                 settings.allow_name_lookups
+            );
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Probes as told.
+    struct Fixed(Probe);
+
+    impl SandboxBackend for Fixed {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            self.0.clone()
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> std::result::Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// The unsandboxed opt-in offers commands only where there's no sandbox, never as a
+    /// fallback for one that failed its check.
+    #[test]
+    fn the_opt_in_offers_commands_only_without_a_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("opengent-native-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp)).unwrap();
+        let reason = || "test".to_owned();
+        let off = NativeToolsSettings::default();
+        let on = NativeToolsSettings {
+            allow_unsandboxed_commands: true,
+            ..NativeToolsSettings::default()
+        };
+        for (probe, settings, expected) in [
+            (Probe::Enforced, &off, true),
+            (Probe::Unavailable { reason: reason() }, &off, false),
+            (Probe::Unavailable { reason: reason() }, &on, true),
+            (Probe::Failed { reason: reason() }, &off, false),
+            (Probe::Failed { reason: reason() }, &on, false),
+        ] {
+            let native = NativeTools::with_sandbox(
+                &root,
+                Sandbox::with_backend(Arc::new(Fixed(probe.clone()))),
+            );
+            assert_eq!(
+                native.commands_allowed(settings),
+                expected,
+                "{probe:?}, opted in {}",
+                settings.allow_unsandboxed_commands
             );
         }
         let _ = std::fs::remove_dir_all(tmp);
