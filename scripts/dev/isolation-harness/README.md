@@ -101,6 +101,7 @@ The run scripts set the first group.
 | `OPENGENT_HARNESS_REPORT=<file>` | Where the JSON report goes (rewritten after every section) |
 | `OPENGENT_HARNESS_LISTENER_LOG=<file>` | The listener's log, read into the report |
 | `OPENGENT_HARNESS_MODE` | `full` (default), `status` (report the startup check and quit), `resilience` (item 9) |
+| `OPENGENT_HARNESS_STEPS` | Resilience: which steps to run, in order (default `loop,bomb`). Run them one at a time where a step can hang the app |
 | `OPENGENT_HARNESS_HANG_SECS` | Resilience: how long the app page may stop answering before the run is recorded as hung (default 90) |
 | `OPENGENT_HARNESS_MISSING=<name>[,…]` | macOS: treat an SPI selector or class as missing, e.g. `_setPeerConnectionEnabled:`, `allowsServerPreconnect`, `_initWithConfiguration:`, `_WKWebsiteDataStoreConfiguration` (item 8) |
 | `OPENGENT_HARNESS_MAC_PRECONNECT=allow` | macOS: leave server preconnect on (the status still reads enforced), for the proxy experiment |
@@ -141,7 +142,8 @@ OPENGENT_HARNESS_MODE=status OPENGENT_HARNESS_MISSING=_initWithConfiguration: sc
 ### Item 9, resilience
 
 ```sh
-OPENGENT_HARNESS_MODE=resilience scripts/dev/isolation-harness/run.sh mac-resilience
+OPENGENT_HARNESS_MODE=resilience OPENGENT_HARNESS_STEPS=loop scripts/dev/isolation-harness/run.sh mac-loop
+OPENGENT_HARNESS_MODE=resilience OPENGENT_HARNESS_STEPS=bomb scripts/dev/isolation-harness/run.sh mac-bomb
 ```
 
 The bomb grows until the OS kills the web content process: close other memory-hungry apps

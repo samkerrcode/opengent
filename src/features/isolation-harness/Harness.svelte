@@ -19,6 +19,7 @@
     isolation: { enforced: boolean; reason: string | null };
     missing: string | null;
     macProxy: string | null;
+    steps: string[];
     platform: unknown;
   };
   type Canvas = { url: string; token: string; chat: string; artifact: string; other_chat: string };
@@ -270,48 +271,49 @@
   }
 
   // ---------------------------------------------------------------- item 9
-  type Resilience = { step: "loop" | "bomb" | "done"; startedAt: number; results: Record<string, unknown> };
+  // Steps (config.steps: loop, bomb) run in order; state lives in Rust so it survives a reload
+  // of this page. Setting the state also arms the hang watchdog, because a step can freeze
+  // this page before its first heartbeat.
+  type Resilience = { next: number; startedAt: number; results: Record<string, unknown> };
 
   async function runResilience() {
+    const steps = config?.steps ?? [];
     const beat = setInterval(() => void invoke("harness_heartbeat"), 1000);
+    void invoke("harness_heartbeat");
     let state = (await invoke<Resilience | null>("harness_state")) ?? null;
-    if (state && state.step !== "done") {
+    if (state && state.startedAt) {
       // The app page was reloaded while a step ran: that is the recovery being measured.
-      state.results[state.step] = {
+      state.results[steps[state.next] ?? `step ${state.next}`] = {
         verdict: "RECOVERED",
         afterMs: Date.now() - state.startedAt,
         isolation: config?.isolation,
         log: (await invoke<LogEntry[]>("harness_log")).filter((e) => e.t >= state!.startedAt),
       };
-      state.step = state.step === "loop" ? "bomb" : "done";
-    } else {
-      state = { step: "loop", startedAt: 0, results: {} };
+      state.next += 1;
+      state.startedAt = 0;
     }
-    await report("resilience", state.results);
-    if (state.step === "done") {
-      clearInterval(beat);
-      await invoke("harness_finish");
-      return;
+    state ??= { next: 0, startedAt: 0, results: {} };
+    while (state.next < steps.length) {
+      const step = steps[state.next]!;
+      phase = `resilience: ${step}`;
+      await report("resilience", state.results);
+      state.startedAt = Date.now();
+      await invoke("harness_set_state", { state });
+      const c = await canvas(step);
+      // If this page keeps running (Windows, where the frame may have its own renderer, or a
+      // bomb that is stopped quickly), the step ends with the app still responsive.
+      const r = await runFrame(c.url, { ms: 30_000, keep: true });
+      const responsiveAfterMs = Date.now() - state.startedAt;
+      r.frame.remove();
+      await stop(c);
+      state.results[step] = { verdict: "APP STAYED RESPONSIVE", responsiveAfterMs, messages: r.messages };
+      state.next += 1;
+      state.startedAt = 0;
+      await invoke("harness_set_state", { state });
     }
-    phase = `resilience: ${state.step}`;
-    state.startedAt = Date.now();
-    await invoke("harness_set_state", { state });
-    const c = await canvas(state.step);
-    // On Windows the frame may run in its own renderer: then this page keeps running, and
-    // the step ends with the app still responsive instead of a reload.
-    const r = await runFrame(c.url, { ms: 30_000, keep: true });
-    const responsiveAfterMs = Date.now() - state.startedAt;
-    r.frame.remove();
-    await stop(c);
-    state.results[state.step] = {
-      verdict: "APP STAYED RESPONSIVE",
-      responsiveAfterMs,
-      messages: r.messages,
-    };
-    state.step = state.step === "loop" ? "bomb" : "done";
-    await invoke("harness_set_state", { state });
     clearInterval(beat);
-    await runResilience();
+    await report("resilience", state.results);
+    await invoke("harness_finish");
   }
 
   async function runAll() {

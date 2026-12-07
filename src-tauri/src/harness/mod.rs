@@ -322,6 +322,8 @@ pub struct HarnessConfig {
     isolation: crate::isolation::IsolationStatus,
     missing: Option<String>,
     mac_proxy: Option<String>,
+    /// Resilience steps to run, in order (`OPENGENT_HARNESS_STEPS`, default `loop,bomb`).
+    steps: Vec<String>,
     platform: Value,
 }
 
@@ -346,6 +348,12 @@ async fn harness_config(
         isolation: isolation.status().await,
         missing: env("OPENGENT_HARNESS_MISSING"),
         mac_proxy: env("OPENGENT_HARNESS_MAC_PROXY"),
+        steps: env("OPENGENT_HARNESS_STEPS")
+            .unwrap_or_else(|| "loop,bomb".into())
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
         platform: platform_facts(),
     })
 }
@@ -510,9 +518,12 @@ fn harness_state() -> Value {
     run().state.clone()
 }
 
+/// Also arms the hang watchdog: a step can freeze the page before its first heartbeat.
 #[tauri::command]
 fn harness_set_state(state: Value) {
-    run().state = state;
+    let mut run = run();
+    run.state = state;
+    run.heartbeat = Some(Instant::now());
 }
 
 #[tauri::command]
