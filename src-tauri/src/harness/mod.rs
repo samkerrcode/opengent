@@ -624,6 +624,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn parses_footprint_output() {
         let out = "MyApp [123]: 64-bit    Footprint: 41 MB (16384 bytes per page)\n";
