@@ -94,6 +94,9 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Tools**: A command that reaches one domain over both HTTP and HTTPS at once now asks
+  about it once. Previously it could show two identical questions, and if you allowed one and
+  denied the other, the allow won for the rest of the reply.
 - **Providers**: A tool call cut off by a token limit is never run. Gemini could previously
   run such a call; Anthropic replies sent it to the tool loop, where it failed, and the run
   kept going.

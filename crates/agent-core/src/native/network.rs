@@ -9,6 +9,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use crate::agent::{Question, RunAsks};
 use crate::domain::ApprovalDecision;
 use crate::mcp::PermissionScope;
@@ -42,10 +44,73 @@ pub(crate) struct RunNetwork {
     answered: Mutex<Answers>,
 }
 
+/// What a question about a rule came to; `None` while it's open.
+type Outcome = Option<Result<(), Refusal>>;
+
 #[derive(Default)]
 struct Answers {
     allowed: Vec<DomainRule>,
     denied: Vec<DomainRule>,
+    /// Questions open now, by the rule an answer would cover ([`DomainRule::exact`]): a
+    /// request an open question covers (the same host on the other default port, or from
+    /// another command) waits for its answer instead of asking again.
+    pending: Vec<(DomainRule, watch::Receiver<Outcome>)>,
+}
+
+impl Answers {
+    /// `Some` when an answer in this run decides `target`. A denial wins.
+    fn decided(&self, target: &Target) -> Option<Result<(), Refusal>> {
+        if self.denied.iter().any(|r| r.matches(target)) {
+            return Some(Err(Refusal::UserDenied));
+        }
+        if self.allowed.iter().any(|r| r.matches(target)) {
+            return Some(Ok(()));
+        }
+        None
+    }
+}
+
+/// An open question this gate asked. Dropped unanswered (the request went away), it closes
+/// and whoever waited on it looks again.
+struct Asking<'a> {
+    answers: &'a Mutex<Answers>,
+    tx: watch::Sender<Outcome>,
+}
+
+impl Asking<'_> {
+    /// Records `answer` (rule, allowed) and closes the question with `outcome`, in one step,
+    /// so no request sees neither.
+    fn finish(self, answer: Option<(DomainRule, bool)>, outcome: Result<(), Refusal>) {
+        {
+            let mut answers = self.answers.lock().expect("answers lock");
+            match answer {
+                Some((rule, true)) => answers.allowed.push(rule),
+                Some((rule, false)) => answers.denied.push(rule),
+                None => {}
+            }
+            self.remove(&mut answers);
+        }
+        self.tx.send_replace(Some(outcome));
+    }
+
+    fn remove(&self, answers: &mut Answers) {
+        let this = self.tx.subscribe();
+        answers.pending.retain(|(_, rx)| !rx.same_channel(&this));
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        // Already gone after `finish`; a poisoned lock has no one left to wait.
+        if let Ok(mut answers) = self.answers.lock() {
+            self.remove(&mut answers);
+        }
+    }
+}
+
+enum Turn<'a> {
+    Ask(Asking<'a>),
+    Wait(watch::Receiver<Outcome>),
 }
 
 impl RunNetwork {
@@ -168,7 +233,7 @@ impl CommandGate {
         ports
     }
 
-    /// Without asking: `Some` when a rule or an earlier answer decides `target`.
+    /// `Some` when the lists decide `target` (answers in the run are in [`Answers`]).
     fn decided(&self, target: &Target) -> Option<Result<(), Refusal>> {
         if self.blocked.iter().any(|r| r.blocks(target)) {
             return Some(Err(Refusal::Blocked));
@@ -189,13 +254,6 @@ impl CommandGate {
         if self.allowed.iter().any(|r| r.matches(target)) {
             return Some(Ok(()));
         }
-        let answered = self.run.answered.lock().expect("answers lock");
-        if answered.allowed.iter().any(|r| r.matches(target)) {
-            return Some(Ok(()));
-        }
-        if answered.denied.iter().any(|r| r.matches(target)) {
-            return Some(Err(Refusal::UserDenied));
-        }
         None
     }
 
@@ -203,34 +261,70 @@ impl CommandGate {
         if let Some(decided) = self.decided(target) {
             return decided;
         }
-        if !self.ask {
-            return Err(Refusal::NotAllowed);
+        loop {
+            let turn = {
+                let mut answers = self.run.answered.lock().expect("answers lock");
+                if let Some(decided) = answers.decided(target) {
+                    return decided;
+                }
+                if !self.ask {
+                    return Err(Refusal::NotAllowed);
+                }
+                match answers.pending.iter().find(|(r, _)| r.matches(target)) {
+                    Some((_, rx)) => Turn::Wait(rx.clone()),
+                    None => {
+                        if self.asked.fetch_add(1, Ordering::Relaxed) >= MAX_ASKS_PER_COMMAND {
+                            return Err(Refusal::TooMany);
+                        }
+                        let (tx, rx) = watch::channel(None);
+                        answers.pending.push((DomainRule::exact(target), rx));
+                        Turn::Ask(Asking {
+                            answers: &self.run.answered,
+                            tx,
+                        })
+                    }
+                }
+            };
+            match turn {
+                Turn::Ask(asking) => return self.ask_user(target, asking).await,
+                Turn::Wait(mut rx) => {
+                    let outcome = rx.wait_for(Option::is_some).await.ok().and_then(|o| *o);
+                    match outcome {
+                        // The user answered: that answer is this request's too.
+                        Some(Ok(())) => return Ok(()),
+                        Some(Err(Refusal::UserDenied)) => return Err(Refusal::UserDenied),
+                        // It closed unanswered (timed out, or its command ended): look again,
+                        // and ask if nothing else is.
+                        _ => continue,
+                    }
+                }
+            }
         }
-        if self.asked.fetch_add(1, Ordering::Relaxed) >= MAX_ASKS_PER_COMMAND {
-            return Err(Refusal::TooMany);
-        }
+    }
+
+    /// Puts `target` to the user; `asking` is the open question other requests wait on.
+    async fn ask_user(&self, target: &Target, asking: Asking<'_>) -> Result<(), Refusal> {
         let question = Question::Network {
             host: target.host.to_string(),
             port: target.port,
         };
         let Some(decision) = self.run.asks.ask(question).await else {
+            asking.finish(None, Err(Refusal::NoAnswer));
             return Err(Refusal::NoAnswer);
         };
         // The answer covers the host on its default ports, or this one port.
         let rule = DomainRule::exact(target);
-        {
-            let mut answered = self.run.answered.lock().expect("answers lock");
-            match decision {
-                ApprovalDecision::Deny => answered.denied.push(rule.clone()),
-                ApprovalDecision::AllowOnce | ApprovalDecision::AlwaysAllow => {
-                    answered.allowed.push(rule.clone())
-                }
-            }
-        }
         match decision {
-            ApprovalDecision::Deny => Err(Refusal::UserDenied),
-            ApprovalDecision::AllowOnce => Ok(()),
+            ApprovalDecision::Deny => {
+                asking.finish(Some((rule, false)), Err(Refusal::UserDenied));
+                Err(Refusal::UserDenied)
+            }
+            ApprovalDecision::AllowOnce => {
+                asking.finish(Some((rule, true)), Ok(()));
+                Ok(())
+            }
             ApprovalDecision::AlwaysAllow => {
+                asking.finish(Some((rule.clone(), true)), Ok(()));
                 self.run.save(&rule).await;
                 Ok(())
             }
@@ -518,6 +612,56 @@ mod tests {
         drop((run, first, gate));
         // once, always, no, then once:8443.
         assert_eq!(asked(answering).await, 4);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_one_answer_covers_share_one_question() {
+        let f = fixture(json!({ "network": "ask" }));
+        let (asks, inbox) = RunAsks::interactive();
+        let answering = answer(inbox);
+        let run = f.run(asks);
+        let (first, second) = (run.command_gate().unwrap(), run.command_gate().unwrap());
+        let (no80, no443, once80, once443) = (
+            target("no.test:80"),
+            target("no.test:443"),
+            target("once.test:80"),
+            target("once.test:443"),
+        );
+
+        // HTTP and HTTPS to one host, from one command and from another, while the first
+        // question is open: one question per host, and its answer is everyone's.
+        let got = tokio::join!(
+            first.check(&no80),
+            first.check(&no443),
+            second.check(&no443),
+            first.check(&once443),
+            second.check(&once80),
+        );
+        let denied = Err(Refusal::UserDenied);
+        assert_eq!(got, (denied, denied, denied, Ok(()), Ok(())));
+        // Later requests are decided by those answers, on either port.
+        assert_eq!(second.check(&no80).await, denied);
+        assert_eq!(second.check(&once443).await, Ok(()));
+
+        // A question that closes unanswered isn't the waiters' answer: they ask again.
+        let (silent443, silent80) = (target("silent.test:443"), target("silent.test:80"));
+        let got = tokio::join!(first.check(&silent443), second.check(&silent80));
+        assert_eq!(got, (Err(Refusal::NoAnswer), Err(Refusal::NoAnswer)));
+
+        // A request that gives up while asking frees its question for the next one.
+        // (Polled once, so it asks, then dropped before the answering task runs.)
+        let always = target("always.test:443");
+        tokio::select! {
+            biased;
+            _ = first.check(&always) => panic!("answered before it gave up"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(run.answered.lock().unwrap().pending.is_empty());
+        assert_eq!(second.check(&target("always.test:80")).await, Ok(()));
+
+        drop((run, first, second));
+        // no, once, silent twice, always twice (the first one's reply was dropped).
+        assert_eq!(asked(answering).await, 6);
     }
 
     #[tokio::test]
