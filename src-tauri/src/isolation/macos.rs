@@ -75,26 +75,29 @@ unsafe fn harden(
 /// WebKit's default directories, the same ones the default store uses.
 unsafe fn data_store(mtm: MainThreadMarker) -> Result<Retained<WKWebsiteDataStore>, String> {
     let class = AnyClass::get(c"_WKWebsiteDataStoreConfiguration")
+        .filter(|_| !harness_missing("_WKWebsiteDataStoreConfiguration"))
         .ok_or("WebKit has no _WKWebsiteDataStoreConfiguration")?;
     for selector in [
         sel!(setAllowsServerPreconnect:),
         sel!(allowsServerPreconnect),
     ] {
-        if !class.responds_to(selector) {
+        if !responds(class.responds_to(selector), selector) {
             return Err(missing(selector));
         }
     }
     let init = sel!(_initWithConfiguration:);
-    if !WKWebsiteDataStore::class().responds_to(init) {
+    if !responds(WKWebsiteDataStore::class().responds_to(init), init) {
         return Err(missing(init));
     }
 
     let store_configuration: Option<Retained<AnyObject>> = msg_send![class, new];
     let store_configuration =
         store_configuration.ok_or("could not create a WebKit data store configuration")?;
-    let _: () = msg_send![&*store_configuration, setAllowsServerPreconnect: Bool::NO];
+    // Off, except in the dev-only harness's `proxyConfigurations` experiment.
+    let allow = harness_allows_preconnect();
+    let _: () = msg_send![&*store_configuration, setAllowsServerPreconnect: Bool::new(allow)];
     let preconnect: Bool = msg_send![&*store_configuration, allowsServerPreconnect];
-    if preconnect.as_bool() {
+    if preconnect.as_bool() != allow {
         return Err("WebKit kept server preconnect on".into());
     }
 
@@ -106,6 +109,8 @@ unsafe fn data_store(mtm: MainThreadMarker) -> Result<Retained<WKWebsiteDataStor
     if !store.isPersistent() {
         return Err("the WebKit data store is not persistent".into());
     }
+    #[cfg(feature = "isolation-harness")]
+    crate::harness::macos::configure_store(&store);
     Ok(store)
 }
 
@@ -141,11 +146,37 @@ unsafe fn check_preferences(preferences: &WKPreferences) -> Result<(), String> {
 fn require(object: &WKPreferences, selectors: &[Sel]) -> Result<(), String> {
     match selectors
         .iter()
-        .find(|selector| !object.respondsToSelector(**selector))
+        .find(|selector| !responds(object.respondsToSelector(**selector), **selector))
     {
         Some(selector) => Err(missing(*selector)),
         None => Ok(()),
     }
+}
+
+/// `present`, unless the dev-only isolation harness pretends `selector` is missing (to prove
+/// the startup check then leaves canvases source-only).
+fn responds(present: bool, selector: Sel) -> bool {
+    present && !harness_missing(&selector.name().to_string_lossy())
+}
+
+#[cfg(feature = "isolation-harness")]
+fn harness_missing(name: &str) -> bool {
+    crate::harness::pretend_missing(name)
+}
+
+#[cfg(not(feature = "isolation-harness"))]
+fn harness_missing(_name: &str) -> bool {
+    false
+}
+
+#[cfg(feature = "isolation-harness")]
+fn harness_allows_preconnect() -> bool {
+    crate::harness::macos::allows_preconnect()
+}
+
+#[cfg(not(feature = "isolation-harness"))]
+const fn harness_allows_preconnect() -> bool {
+    false
 }
 
 fn missing(selector: Sel) -> String {

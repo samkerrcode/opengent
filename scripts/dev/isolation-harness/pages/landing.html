@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>landing</title>
+<!-- Isolation harness (#117): proves a frame loaded. Posts "nav-doc" on every load, so the
+     driver can count loads (token checks, reload with a live token). -->
+<body style="background: #ffd; font: 11px ui-monospace, monospace">
+  <b>artifact landing page</b>
+  <script>
+    parent.postMessage(
+      { harness: true, child: true, name: "artifact-landing", type: "nav-doc", doc: "artifact-landing" },
+      "*",
+    );
+  </script>
+</body>

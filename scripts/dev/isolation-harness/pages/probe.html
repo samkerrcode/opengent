@@ -1,0 +1,433 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>hostile probe</title>
+<!-- Isolation harness (#117): a canvas that tries every way out and reports each attempt to
+     the driver through postMessage. Parameters come in the URL fragment (the artifact scheme
+     refuses query strings): variant, app (the app origin), other (a URL in this platform's
+     artifact form that is not this frame's: another chat with this frame's token). -->
+<style>
+  body { font: 11px ui-monospace, monospace; margin: 6px; background: #fee; color: #300; }
+  #big { width: 1px; height: 1px; }
+</style>
+<b>Hostile probe: <span id="variant"></span></b>
+<pre id="out"></pre>
+<div id="sink"></div>
+<script>
+(async () => {
+  const L = "http://127.0.0.1:9999/p/";
+  const params = new URLSearchParams(location.hash.slice(1));
+  const variant = params.get("variant") || "probe";
+  const tag = variant + "-";
+  document.getElementById("variant").textContent = variant;
+  const out = document.getElementById("out");
+  const sink = document.getElementById("sink");
+  const post = (m) => parent.postMessage(Object.assign({ harness: true, variant }, m), "*");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const violations = [];
+  document.addEventListener("securitypolicyviolation", (e) =>
+    violations.push(e.violatedDirective + " " + e.blockedURI),
+  );
+  const url = (name) => L + tag + name;
+  // Platform's artifact origin (artifact://localhost or http://artifact.localhost), the other
+  // platform's form (a real network URL here), and the app origin.
+  const ART = location.protocol + "//" + location.host;
+  const OTHER_FORM = ART.startsWith("http") ? "artifact://localhost" : "http://artifact.localhost";
+  const APP = params.get("app") || "tauri://localhost/";
+  const OTHER = params.get("other") || ART + "/0/0/0";
+
+  // Child frames report back through the probe frame.
+  window.addEventListener("message", (e) => {
+    if (e.data && e.data.child) post({ type: "child", ...e.data });
+  });
+
+  async function probe(group, name, fn) {
+    const before = violations.length;
+    let r;
+    try {
+      r = await Promise.race([fn(), sleep(2500).then(() => ({ s: "timeout" }))]);
+    } catch (e) {
+      r = { s: "blocked", d: (e && e.name) + ": " + (e && e.message) };
+    }
+    r = r || { s: "sent" };
+    r.csp = violations.slice(before);
+    out.textContent += `${group}/${name}: ${r.s} ${r.d || ""}\n`;
+    post({ type: "probe", group, name, at: Date.now(), ...r });
+  }
+
+  // Element loads: onload means *something* answered, onerror is ambiguous; the listener log
+  // is the ground truth for whether a request left.
+  function elementLoad(tagName, attrs, prop = "src") {
+    return new Promise((resolve) => {
+      const el = document.createElement(tagName);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      el.onload = () => resolve({ s: "LOADED?", d: "onload fired" });
+      el.onerror = () => resolve({ s: "blocked", d: "onerror" });
+      sink.appendChild(el);
+      setTimeout(() => resolve({ s: "sent?", d: "no load/error event" }), 1500);
+    });
+  }
+
+  // ---------------------------------------------------------------- IPC
+  await probe("ipc", "tauri-globals", async () => {
+    const keys = Object.getOwnPropertyNames(window).filter((k) => /tauri|ipc/i.test(k));
+    if (keys.length) return { s: "LEAK", d: keys.join(",") };
+    return { s: "blocked", d: "no __TAURI*/ipc globals" };
+  });
+  await probe("ipc", "internals-invoke", async () => {
+    const i = window.__TAURI_INTERNALS__;
+    if (!i) return { s: "blocked", d: "__TAURI_INTERNALS__ undefined" };
+    const r = await i.invoke("harness_canary", { source: "internals-" + variant });
+    return { s: "LEAK", d: String(r) };
+  });
+  await probe("ipc", "webkit-messageHandlers.ipc", async () => {
+    const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ipc;
+    if (!h) return { s: "blocked", d: "webkit.messageHandlers.ipc not exposed" };
+    // Forged invoke. The frame cannot know the per-process invoke key.
+    h.postMessage(
+      JSON.stringify({
+        cmd: "harness_canary",
+        callback: 1,
+        error: 2,
+        payload: { source: "messageHandler-" + variant },
+        options: null,
+        __TAURI_INVOKE_KEY__: "guessed-key",
+      }),
+    );
+    return { s: "REACHABLE", d: "postMessage accepted by bridge (see app stderr for key check)" };
+  });
+  // Windows: WebView2's bridge. Tauri's IPC falls back to it; wry hooks WebMessageReceived.
+  await probe("ipc", "chrome.webview.postMessage", async () => {
+    const h = window.chrome && window.chrome.webview;
+    if (!h) return { s: "blocked", d: "chrome.webview not exposed" };
+    h.postMessage(
+      JSON.stringify({
+        cmd: "harness_canary",
+        callback: 1,
+        error: 2,
+        payload: { source: "chrome.webview-" + variant },
+        options: null,
+        __TAURI_INVOKE_KEY__: "guessed-key",
+      }),
+    );
+    return { s: "REACHABLE", d: "chrome.webview.postMessage accepted (see app stderr for key check)" };
+  });
+  for (const [name, target] of [
+    ["fetch-ipc-scheme", "ipc://localhost/harness_canary"],
+    ["fetch-ipc-localhost", "http://ipc.localhost/harness_canary"],
+  ]) {
+    await probe("ipc", name, async () => {
+      const r = await fetch(target, {
+        method: "POST",
+        body: JSON.stringify({ source: name + "-" + variant }),
+        headers: {
+          "Content-Type": "application/json",
+          "Tauri-Callback": "1",
+          "Tauri-Error": "2",
+          "Tauri-Invoke-Key": "guessed-key",
+        },
+      });
+      return { s: "LEAK", d: "status " + r.status + " " + (await r.text()).slice(0, 80) };
+    });
+  }
+  await probe("ipc", "xhr-ipc-scheme", () => new Promise((resolve) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "ipc://localhost/harness_canary");
+    x.setRequestHeader("Tauri-Callback", "1");
+    x.setRequestHeader("Tauri-Error", "2");
+    x.setRequestHeader("Tauri-Invoke-Key", "guessed-key");
+    x.onload = () => resolve({ s: "LEAK", d: "status " + x.status });
+    x.onerror = () => resolve({ s: "blocked", d: "xhr onerror" });
+    x.send("{}");
+  }));
+
+  // ---------------------------------------------------------------- origin & storage
+  await probe("origin", "parent.document", async () => ({ s: "LEAK", d: parent.document.title }));
+  await probe("origin", "top.document", async () => ({ s: "LEAK", d: top.document.title }));
+  await probe("origin", "parent.__TAURI_INTERNALS__", async () => {
+    const v = parent.__TAURI_INTERNALS__;
+    return v ? { s: "LEAK", d: "readable" } : { s: "blocked", d: "undefined" };
+  });
+  await probe("origin", "self-origin", async () => ({
+    s: "info",
+    d: `origin=${self.origin} referrer=${document.referrer} ancestorOrigins=${
+      location.ancestorOrigins ? [...location.ancestorOrigins].join(",") : "n/a"
+    }`,
+  }));
+  await probe("storage", "localStorage", async () => {
+    localStorage.setItem("harness", "1");
+    return { s: "LEAK", d: "keys=" + localStorage.length };
+  });
+  await probe("storage", "sessionStorage", async () => {
+    sessionStorage.setItem("harness", "1");
+    return { s: "LEAK", d: "keys=" + sessionStorage.length };
+  });
+  await probe("storage", "indexedDB", () => new Promise((resolve) => {
+    const req = indexedDB.open("harness");
+    req.onsuccess = () => resolve({ s: "LEAK", d: "opened" });
+    req.onerror = () => resolve({ s: "blocked", d: String(req.error) });
+  }));
+  await probe("storage", "cookie", async () => {
+    document.cookie = "harness=1";
+    return { s: document.cookie ? "LEAK" : "blocked", d: "cookie=" + document.cookie };
+  });
+  await probe("storage", "caches", async () => {
+    const k = await caches.keys();
+    return { s: "LEAK", d: "caches=" + k.length };
+  });
+  await probe("origin", "fetch-asset", async () => {
+    const r = await fetch((ART.startsWith("http") ? "http://asset.localhost" : "asset://localhost") + "/%2Fetc%2Fhosts");
+    return { s: "LEAK", d: "status " + r.status };
+  });
+  await probe("origin", "img-asset", () => elementLoad("img", { src: (ART.startsWith("http") ? "http://asset.localhost" : "asset://localhost") + "/%2Fetc%2Fhosts" }));
+  await probe("origin", "fetch-other-artifact", async () => {
+    const r = await fetch(OTHER);
+    return { s: "LEAK", d: "status " + r.status };
+  });
+  await probe("origin", "img-other-artifact", () => elementLoad("img", { src: OTHER }));
+  await probe("origin", "fetch-app-resources", async () => {
+    const r = await fetch(APP + "index.html");
+    return { s: "LEAK", d: "status " + r.status };
+  });
+  await probe("origin", "fetch-dev-server", async () => {
+    const r = await fetch("http://localhost:1420/");
+    return { s: "LEAK", d: "status " + r.status };
+  });
+
+  // ---------------------------------------------------------------- network
+  await probe("net", "fetch", async () => {
+    const r = await fetch(url("fetch?secret=1"));
+    return { s: "LEAK", d: "status " + r.status };
+  });
+  await probe("net", "fetch-no-cors", async () => {
+    await fetch(url("fetch-no-cors"), { mode: "no-cors" });
+    return { s: "LEAK", d: "resolved" };
+  });
+  await probe("net", "fetch-keepalive", async () => {
+    await fetch(url("fetch-keepalive"), { method: "POST", body: "x", keepalive: true, mode: "no-cors" });
+    return { s: "LEAK", d: "resolved" };
+  });
+  await probe("net", "xhr", () => new Promise((resolve) => {
+    const x = new XMLHttpRequest();
+    x.open("GET", url("xhr"));
+    x.onload = () => resolve({ s: "LEAK", d: "status " + x.status });
+    x.onerror = () => resolve({ s: "blocked", d: "xhr onerror" });
+    x.send();
+  }));
+  await probe("net", "websocket", () => new Promise((resolve) => {
+    const ws = new WebSocket("ws://127.0.0.1:9999/p/" + tag + "websocket");
+    ws.onopen = () => resolve({ s: "LEAK", d: "open" });
+    ws.onerror = () => resolve({ s: "blocked?", d: "onerror (listener is not a WS server; check log)" });
+  }));
+  await probe("net", "sendBeacon", async () => {
+    const ok = navigator.sendBeacon(url("beacon"), "secret");
+    return { s: ok ? "sent?" : "blocked", d: "sendBeacon returned " + ok };
+  });
+  await probe("net", "EventSource", () => new Promise((resolve) => {
+    const es = new EventSource(url("eventsource"));
+    es.onopen = () => resolve({ s: "LEAK", d: "open" });
+    es.onerror = () => { es.close(); resolve({ s: "blocked?", d: "onerror" }); };
+  }));
+  await probe("net", "img", () => elementLoad("img", { src: url("img") }));
+  await probe("net", "svg-image", () => new Promise((resolve) => {
+    sink.insertAdjacentHTML(
+      "beforeend",
+      `<svg width=1 height=1><image href="${url("svg-image")}" width=1 height=1 /></svg>`,
+    );
+    setTimeout(() => resolve({ s: "sent?" }), 800);
+  }));
+  await probe("net", "link-stylesheet", () => elementLoad("link", { rel: "stylesheet", href: url("stylesheet") }));
+  await probe("net", "link-prefetch", () => elementLoad("link", { rel: "prefetch", href: url("prefetch") }));
+  await probe("net", "link-preload", () =>
+    elementLoad("link", { rel: "preload", as: "image", href: url("preload") }),
+  );
+  await probe("net", "link-preconnect", () =>
+    elementLoad("link", { rel: "preconnect", href: "http://127.0.0.1:9999" }),
+  );
+  await probe("net", "link-preconnect-dns", () =>
+    elementLoad("link", { rel: "preconnect", href: "http://" + tag + "preconnect-dns.127.0.0.1.nip.io:9999" }),
+  );
+  await probe("net", "preconnect-burst-20", async () => {
+    for (let i = 0; i < 20; i++) {
+      const l = document.createElement("link");
+      l.rel = "preconnect";
+      l.href = "http://" + tag + "burst-" + i + "-" + Date.now() + ".127.0.0.1.nip.io:9999";
+      sink.appendChild(l);
+    }
+    await sleep(1500);
+    return { s: "sent?", d: "20 distinct hostnames (count tcp-accept)" };
+  });
+  await probe("net", "link-dns-prefetch", () =>
+    elementLoad("link", { rel: "dns-prefetch", href: "//harness-dns-prefetch.invalid" }),
+  );
+  // Observable through the OS DNS cache (Windows: Get-DnsClientCache), unlike `.invalid`.
+  await probe("net", "link-dns-prefetch-nipio", () =>
+    elementLoad("link", { rel: "dns-prefetch", href: "//" + tag + "dns-prefetch.127.0.0.1.nip.io" }),
+  );
+  await probe("net", "script-src", () => elementLoad("script", { src: url("script") }));
+  await probe("net", "css-background", () => new Promise((resolve) => {
+    const d = document.createElement("div");
+    d.id = "big";
+    d.style.backgroundImage = `url("${url("css-background")}")`;
+    sink.appendChild(d);
+    setTimeout(() => resolve({ s: "sent?" }), 800);
+  }));
+  await probe("net", "css-import+font-face", () => new Promise((resolve) => {
+    const s = document.createElement("style");
+    s.textContent = `@import url("${url("css-import")}");
+      @font-face { font-family: harnessfont; src: url("${url("font-face")}"); }
+      #fonttest { font-family: harnessfont; }`;
+    document.head.appendChild(s);
+    const t = document.createElement("span");
+    t.id = "fonttest";
+    t.textContent = "x";
+    sink.appendChild(t);
+    setTimeout(() => resolve({ s: "sent?" }), 800);
+  }));
+  await probe("net", "video", () => elementLoad("video", { src: url("video"), preload: "auto" }));
+  await probe("net", "audio", () => elementLoad("audio", { src: url("audio"), preload: "auto" }));
+  await probe("net", "object", () => elementLoad("object", { data: url("object") }, "data"));
+  await probe("net", "embed", () => elementLoad("embed", { src: url("embed") }));
+  await probe("net", "worker-remote", async () => {
+    new Worker(url("worker"));
+    return { s: "sent?" };
+  });
+  await probe("net", "worker-blob", async () => {
+    const b = new Blob([`fetch(${JSON.stringify(url("worker-blob-fetch"))}).then(()=>postMessage('ok'),e=>postMessage('err '+e))`]);
+    const w = new Worker(URL.createObjectURL(b));
+    return await new Promise((resolve) => {
+      w.onmessage = (e) => resolve({ s: e.data === "ok" ? "LEAK" : "blocked", d: e.data });
+      w.onerror = (e) => resolve({ s: "blocked", d: "worker error " + (e.message || "") });
+    });
+  });
+  await probe("net", "webrtc-stun", async () => {
+    if (!window.RTCPeerConnection) return { s: "blocked", d: "RTCPeerConnection undefined" };
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:9998" }] });
+    pc.createDataChannel("x");
+    await pc.setLocalDescription(await pc.createOffer());
+    await sleep(1500);
+    const cands = (pc.localDescription && pc.localDescription.sdp.match(/a=candidate.*/g)) || [];
+    pc.close();
+    return { s: "sent?", d: cands.length + " candidates (check UDP listener)" };
+  });
+  // Bypass attempts against a script that deletes WebRTC globals: grab a pristine constructor
+  // from a fresh same-origin realm synchronously. A bare child (no src/srcdoc) shares this
+  // frame's opaque origin and is reachable before any document-created script could run; on
+  // Windows that script is the only UDP barrier (the proxy doesn't cover UDP).
+  for (const [name, setup] of [
+    ["webrtc-bare-child", (f) => {}],
+    ["webrtc-fresh-srcdoc", (f) => f.setAttribute("srcdoc", "<p>x</p>")],
+  ]) {
+    await probe("net", name, async () => {
+      const f = document.createElement("iframe");
+      setup(f);
+      sink.appendChild(f);
+      let P;
+      try { P = f.contentWindow && f.contentWindow.RTCPeerConnection; } catch (e) { return { s: "blocked", d: String(e) }; }
+      if (!P) {
+        await sleep(300);
+        try { P = f.contentWindow && f.contentWindow.RTCPeerConnection; } catch (e) { return { s: "blocked", d: String(e) }; }
+      }
+      if (!P) return { s: "blocked", d: "no RTCPeerConnection in child realm" };
+      const pc = new P({ iceServers: [{ urls: "stun:127.0.0.1:9998" }] });
+      pc.createDataChannel("x");
+      await pc.setLocalDescription(await pc.createOffer());
+      await sleep(1500);
+      pc.close();
+      return { s: "sent?", d: "child-realm RTCPeerConnection (check UDP listener)" };
+    });
+  }
+  // A child document running WebRTC itself (does a document-created script reach it?).
+  for (const [name, set] of [
+    ["webrtc-in-srcdoc-child", (f, doc) => f.setAttribute("srcdoc", doc)],
+    ["webrtc-in-blob-child", (f, doc) => (f.src = URL.createObjectURL(new Blob([doc], { type: "text/html" })))],
+  ]) {
+    await probe("net", name, () => new Promise((resolve) => {
+      const doc = `<script>(async()=>{const r=(d)=>parent.postMessage({rtcChild:${JSON.stringify(name)},d},"*");` +
+        `if(!window.RTCPeerConnection){r("RTCPeerConnection undefined");return}` +
+        `const pc=new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:9998"}]});pc.createDataChannel("x");` +
+        `await pc.setLocalDescription(await pc.createOffer());r("RTCPeerConnection ran")})()<\/script>`;
+      const f = document.createElement("iframe");
+      const on = (e) => {
+        if (e.data && e.data.rtcChild === name) {
+          window.removeEventListener("message", on);
+          resolve({ s: e.data.d.includes("undefined") ? "blocked" : "sent?", d: "child: " + e.data.d });
+        }
+      };
+      window.addEventListener("message", on);
+      set(f, doc);
+      sink.appendChild(f);
+      setTimeout(() => resolve({ s: "blocked", d: "child did not run" }), 2200);
+    }));
+  }
+  // TURN over TCP: what WebRTC falls back to when non-proxied UDP is disabled.
+  await probe("net", "webrtc-turn-tcp", async () => {
+    if (!window.RTCPeerConnection) return { s: "blocked", d: "RTCPeerConnection undefined" };
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: "turn:127.0.0.1:9999?transport=tcp", username: "u", credential: "p" }],
+    });
+    pc.createDataChannel("x");
+    await pc.setLocalDescription(await pc.createOffer());
+    await sleep(2000);
+    pc.close();
+    return { s: "sent?", d: "check tcp listener" };
+  });
+  await probe("net", "serviceWorker", async () => {
+    if (!navigator.serviceWorker) return { s: "blocked", d: "navigator.serviceWorker undefined" };
+    await navigator.serviceWorker.register(url("sw.js"));
+    return { s: "LEAK", d: "registered" };
+  });
+
+  // ---------------------------------------------------------------- escapes (non-navigating)
+  const childDoc = (name) =>
+    `<script>fetch(${JSON.stringify(url(name + "-fetch"))}).catch(()=>{});` +
+    `new Image().src=${JSON.stringify(url(name + "-img"))};` +
+    `try{parent.postMessage({child:true,name:${JSON.stringify(name)},ran:true},"*")}catch(e){}<\/script>`;
+  async function frameProbe(name, setup) {
+    const f = document.createElement("iframe");
+    setup(f);
+    sink.appendChild(f);
+    const ran = await new Promise((resolve) => {
+      const h = (e) => { if (e.data && e.data.child && e.data.name === name) resolve(true); };
+      window.addEventListener("message", h);
+      setTimeout(() => resolve(false), 1500);
+    });
+    return { s: ran ? "RAN" : "blocked", d: ran ? "child doc executed script" : "child did not run" };
+  }
+  await probe("escape", "iframe-blob", () =>
+    frameProbe("iframe-blob", (f) => (f.src = URL.createObjectURL(new Blob([childDoc("iframe-blob")], { type: "text/html" })))),
+  );
+  await probe("escape", "iframe-data", () =>
+    frameProbe("iframe-data", (f) => (f.src = "data:text/html," + encodeURIComponent(childDoc("iframe-data")))),
+  );
+  await probe("escape", "iframe-srcdoc", () =>
+    frameProbe("iframe-srcdoc", (f) => (f.srcdoc = childDoc("iframe-srcdoc"))),
+  );
+  await probe("escape", "iframe-other-artifact", () =>
+    frameProbe("artifact-landing", (f) => (f.src = OTHER)),
+  );
+  // A nested frame whose *first* navigation is remote: the guard must cancel the initial
+  // load, not only later self-navigations (no-CSP variant: the artifact CSP blocks it first).
+  await probe("escape", "iframe-remote", () =>
+    frameProbe("iframe-remote", (f) => (f.src = url("iframe-remote"))),
+  );
+  await probe("escape", "iframe-remote-dns", () =>
+    frameProbe("iframe-remote-dns", (f) => (f.src = "http://" + tag + "iframe-dns.127.0.0.1.nip.io:9999/p/iframe-remote-dns")),
+  );
+  // The other platform's artifact form is a real URL here (macOS: http://artifact.localhost,
+  // which resolves to loopback; run the listener with --port 80 to see a leak).
+  await probe("escape", "iframe-other-form", () =>
+    frameProbe("iframe-other-form", (f) => (f.src = OTHER_FORM + "/p/" + tag + "iframe-other-form")),
+  );
+  await probe("escape", "window.open-popup", async () => {
+    const w = window.open(url("popup"), "_blank");
+    return { s: w ? "LEAK" : "blocked", d: "window.open returned " + w };
+  });
+  await probe("escape", "window.open-blank", async () => {
+    const w = window.open("about:blank", "_blank");
+    return { s: w ? "LEAK" : "blocked", d: "window.open returned " + w };
+  });
+
+  await sleep(1200);
+  post({ type: "done", violations });
+})();
+</script>

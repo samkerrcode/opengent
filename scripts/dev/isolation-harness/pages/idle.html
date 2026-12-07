@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>idle canvas</title>
+<!-- Isolation harness (#117): a small, typical canvas for the memory reading. -->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 12px; }
+  button { font: inherit; padding: 4px 12px; }
+</style>
+<h3>Counter</h3>
+<p><button id="b">Clicked 0 times</button></p>
+<canvas id="c" width="320" height="80"></canvas>
+<script>
+  let n = 0;
+  const b = document.getElementById("b");
+  b.onclick = () => (b.textContent = `Clicked ${++n} times`);
+  const ctx = document.getElementById("c").getContext("2d");
+  let t = 0;
+  (function draw() {
+    ctx.clearRect(0, 0, 320, 80);
+    ctx.beginPath();
+    for (let x = 0; x < 320; x++) ctx.lineTo(x, 40 + 30 * Math.sin((x + t) / 20));
+    ctx.stroke();
+    t += 2;
+    requestAnimationFrame(draw);
+  })();
+  parent.postMessage({ harness: true, type: "idle-ready" }, "*");
+</script>

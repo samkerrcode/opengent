@@ -1,0 +1,71 @@
+name: Isolation harness build
+
+# Manual only. Builds the app with the dev-only canvas isolation harness (#117) on the same
+# runners and SDKs as the release, so a run on another machine tests what ships plus the
+# harness. Uploads workflow artifacts only; never a release. See
+# scripts/dev/isolation-harness/README.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Harness build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS universal
+            os: macos-latest
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
+          - platform: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+    env:
+      VITE_ISOLATION_HARNESS: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.rust_targets }}
+
+      - run: npm ci
+
+      - name: Build (macOS app)
+        if: runner.os == 'macOS'
+        run: |
+          npm run tauri:build -- --target ${{ matrix.target }} --bundles app --features isolation-harness
+          # A tarball keeps the app's permissions and signature (artifact zips drop them).
+          tar -czf harness-macos.tar.gz -C target/${{ matrix.target }}/release/bundle/macos .
+
+      - name: Build (Windows exe)
+        if: runner.os == 'Windows'
+        run: |
+          npm run tauri:build -- --target ${{ matrix.target }} --no-bundle --features isolation-harness
+          # tauri may name the binary after the product; take whichever it wrote.
+          $exe = Get-ChildItem target/${{ matrix.target }}/release/*.exe |
+            Where-Object { $_.Name -in 'OpenGent.exe', 'opengent-desktop.exe' } | Select-Object -First 1
+          if (-not $exe) { throw "no app binary" }
+          Copy-Item $exe.FullName harness-opengent-desktop.exe
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: isolation-harness-${{ matrix.target }}
+          path: |
+            harness-macos.tar.gz
+            harness-opengent-desktop.exe
+          if-no-files-found: error
+          retention-days: 14

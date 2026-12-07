@@ -183,6 +183,13 @@ maintainers only), download the assets and check:
   shows *Unavailable* with a reason and *Run commands without a sandbox* is offered. The
   BaseContainer API is undocumented, so a Windows or SDK update can change what
   `crates/agent-core/src/sandbox/mxc.rs` allows or breaks
+- [ ] macOS and Windows: canvases. On the oldest supported macOS (12), on each macOS major
+  version released since the last release, on Windows 11, and after any Tauri/wry bump, the
+  [canvas isolation harness](../scripts/dev/isolation-harness/README.md) passes. Build it
+  with **Actions → Isolation harness build** from the release commit. At minimum, the app
+  launches and a `status` run reports isolation enforced, or source-only with a reason. A new
+  WebKit or WebView2 can remove an SPI the hardening relies on (canvases then fall back to
+  source-only) or reopen a channel
 - [ ] the app reports the expected version; existing `~/.opengent` data opens
 - [ ] `SHA256SUMS.txt` matches the downloaded files
 - [ ] the generated notes read correctly

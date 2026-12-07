@@ -157,7 +157,11 @@ pub fn handle(
             }
             _ => None,
         };
-        responder.respond(response(html, &csp));
+        #[cfg(feature = "isolation-harness")]
+        let response = crate::harness::override_csp(request.uri(), response(html, &csp));
+        #[cfg(not(feature = "isolation-harness"))]
+        let response = response(html, &csp);
+        responder.respond(response);
     });
 }
 

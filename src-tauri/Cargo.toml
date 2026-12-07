@@ -10,6 +10,11 @@ description = "Desktop host (Tauri) for the agent runtime"
 name = "opengent_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Dev-only canvas isolation harness (`src/harness`, `scripts/dev/isolation-harness`): a canary
+# command, a CSP override and report plumbing. Never enabled in a shipped build.
+isolation-harness = []
+
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 
