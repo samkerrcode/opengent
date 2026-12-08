@@ -129,6 +129,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `term::note`; untrusted text shown on a terminal passes `term::sanitize`. A run's exit code comes from the stored
   reply (`chats::message_status`), and `run::Interrupt` (Ctrl-C, SIGTERM, SIGHUP) must be listening before anything is
   spawned or stored. Logs go to stderr at `warn` unless `OPENGENT_LOG` (`config::log_env_var`, shared with the app) is set.
+- `scripts/notices` – third-party notices (`src-tauri/THIRD-PARTY-NOTICES.txt`, gitignored, shipped in `licenses/`
+  via the product overlay): a Vite plugin hands the bundle's module ids to `notices.mjs` after `npm run build`, which
+  adds the Rust crates of every workspace binary for each release target (`cargo metadata --locked`) and fails on a
+  license not on `ALLOWED`, a missing text or an untraceable module. `gen:product` writes a placeholder for dev.
 - `src` – Svelte frontend. `src/lib/generated/bindings` are ts-rs outputs from Rust DTOs (committed; CI checks drift).
 
 ## Commands

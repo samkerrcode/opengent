@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import type { ServerOptions } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { thirdPartyNotices } from "./scripts/notices/vite-plugin.mjs";
 import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
@@ -16,7 +17,7 @@ if (host) server.hmr = { protocol: "ws", host, port: 1421 };
 
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), thirdPartyNotices({ root: fileURLToPath(new URL(".", import.meta.url)) })],
   resolve: {
     alias: {
       $lib: fileURLToPath(new URL("./src/lib", import.meta.url)),
@@ -35,7 +36,7 @@ export default defineConfig({
     sourcemap: debug,
   },
   test: {
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "scripts/**/*.test.mjs"],
     environment: "node",
   },
 });

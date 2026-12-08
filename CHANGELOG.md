@@ -16,6 +16,11 @@ under *Unreleased*.
 
 ### Added
 
+- **Platform**: The macOS and Windows installs now include a third-party notices file,
+  `licenses/THIRD-PARTY-NOTICES.txt`, with the license texts of every Rust crate and frontend
+  package built into the app and the CLI, and of the Rust standard library, SQLite and
+  Microsoft's WebView2 loader. It is generated from the lockfiles on every build, which fails
+  on a dependency without a recognised license.
 - **Chat**: A reply that runs out of tool steps now says so and offers **Continue**, which
   picks the task up in the same chat. The explanation is saved with the reply, so it's still
   there after a reload. Previously such a reply just ended as *Done*.
