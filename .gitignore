@@ -15,3 +15,7 @@ node_modules
 # OS / editor
 .DS_Store
 *.log
+
+# Isolation harness runs (scripts/dev/isolation-harness)
+/harness-runs
+__pycache__/

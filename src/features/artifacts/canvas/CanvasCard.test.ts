@@ -73,7 +73,9 @@ describe("CanvasCard", () => {
     button(target, "Run preview")!.click();
     await settle();
     const frame = target.querySelector("iframe")!;
+    // Literal values, not CANVAS_FRAME: a change to the shared constant must fail here too.
     expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
     expect(frame.getAttribute("src")).toBe("artifact://localhost/c1/a/t1");
     unmount(view);
   });

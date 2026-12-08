@@ -71,6 +71,10 @@ Prerequisites and commands are in the [README](README.md#build-from-source). In 
   *what / how to use / how it works / limits* format, written for users) and add an entry
   under *Unreleased* in [CHANGELOG.md](CHANGELOG.md), in the matching group (*Added*,
   *Changed*, *Fixed*, *Security*).
+- If you bump Tauri or wry (`tauri`, `tauri-build`, `wry`, `webview2-com`, `objc2-web-kit`),
+  run the [canvas isolation harness](scripts/dev/isolation-harness/README.md) on macOS and
+  Windows and post the summary in the PR. A bump can switch canvases to source-only or reopen
+  a channel a canvas could leave through.
 - Keep PRs focused: one issue per PR.
 
 ## Conventions

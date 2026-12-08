@@ -14,6 +14,7 @@
   import { nav } from "$lib/state/nav.svelte";
   import type { ArtifactRef } from "../artifacts";
   import { artifactStore } from "../artifact-store.svelte";
+  import { CANVAS_FRAME } from "./frame";
   import { isolationStore } from "./isolation.svelte";
   import { canvasKey, canvasRunner } from "./runner.svelte";
   import { sourceView } from "./source";
@@ -149,8 +150,8 @@
   <div class="pane" hidden={tab !== "preview"}>
     {#if running}
       <div class="frame">
-        <!-- Exactly `allow-scripts`: never same-origin, popups, top navigation or forms. -->
-        <iframe sandbox="allow-scripts" src={running.url} {title} referrerpolicy="no-referrer"></iframe>
+        <!-- CANVAS_FRAME: exactly `allow-scripts`, no referrer (shared with the harness). -->
+        <iframe {...CANVAS_FRAME} src={running.url} {title}></iframe>
       </div>
     {:else if isolation.kind === "unavailable"}
       <p class="note">

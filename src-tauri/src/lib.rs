@@ -4,6 +4,8 @@
 
 mod canvas;
 mod commands;
+#[cfg(feature = "isolation-harness")]
+mod harness;
 mod isolation;
 mod scheduler;
 mod startup;
@@ -65,7 +67,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(handler(tauri::generate_handler![
             commands::get_app_info,
             commands::get_isolation_status,
             commands::get_settings,
@@ -135,7 +137,7 @@ pub fn run() {
             commands::set_schedule_enabled,
             commands::delete_schedule,
             commands::run_schedule_now,
-        ])
+        ]))
         .on_menu_event(|app, event| {
             if event.id() == SETTINGS_MENU_ID {
                 let _ = app.emit(OPEN_SETTINGS_EVENT, ());
@@ -163,9 +165,22 @@ pub fn run() {
         });
 }
 
+/// The app's command handler; with the dev-only `isolation-harness` feature, `harness_*`
+/// commands are routed to the harness first.
+fn handler(
+    app: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    #[cfg(feature = "isolation-harness")]
+    return harness::handler(app);
+    #[cfg(not(feature = "isolation-harness"))]
+    app
+}
+
 /// Opens the app's state and its main window. On an error nothing has been managed yet and no
 /// window is left open; the caller reports it (see `startup`).
 fn start(app: &mut tauri::App) -> Result<(), StartupError> {
+    #[cfg(feature = "isolation-harness")]
+    harness::require_scratch_data_root()?;
     #[cfg(target_os = "macos")]
     install_menu(app).map_err(StartupError::new)?;
     let isolation = isolation::Isolation::default();
@@ -185,6 +200,8 @@ fn start(app: &mut tauri::App) -> Result<(), StartupError> {
     // Before the window: a data folder that can't be opened leaves no webview behind.
     let state = AppState::initialize(app.handle())?;
     window::create_main(app, &isolation).map_err(StartupError::new)?;
+    #[cfg(feature = "isolation-harness")]
+    harness::start(app.handle());
     // Before the window is first shown, so it never paints in the wrong theme.
     window::apply_theme(app.handle(), state.services.settings.get().appearance.theme);
     window::fit_and_show(app);
@@ -211,6 +228,9 @@ pub(crate) fn context() -> tauri::Context<tauri::Wry> {
 fn init_tracing() {
     let filter = EnvFilter::try_from_env(agent_core::config::log_env_var())
         .unwrap_or_else(|_| EnvFilter::new("info,agent_core=debug"));
+    #[cfg(feature = "isolation-harness")]
+    return harness::init_tracing(filter);
+    #[cfg(not(feature = "isolation-harness"))]
     // Secrets never reach tracing fields; see agent_core::secrets.
     tracing_subscriber::fmt()
         .with_env_filter(filter)

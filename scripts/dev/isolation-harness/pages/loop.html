@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>runaway loop</title>
+<!-- Isolation harness (#117), resilience: a canvas that never yields. -->
+<script>
+  parent.postMessage({ harness: true, type: "loop-started" }, "*");
+  setTimeout(() => {
+    for (;;) {}
+  }, 200);
+</script>
