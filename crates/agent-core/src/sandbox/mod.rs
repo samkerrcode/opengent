@@ -93,6 +93,13 @@ pub struct SandboxPolicy {
     /// Never readable or writable, except where a `read`/`read_write` path lies inside one
     /// (the workspace is inside the app's data root, which is denied).
     pub deny: Vec<PathBuf>,
+    /// Read-write folders (the user's granted ones, not the workspace) where git's executable
+    /// configuration can't be written: any `.git` entry itself and, under a `.git` folder at any
+    /// depth, `config`, `config.worktree`, `hooks/` and `info/attributes`. What a command
+    /// plants there would run unsandboxed at the user's next `git` command (or the next
+    /// `git status` their shell prompt or editor runs). Commits still work. Enforced by
+    /// Seatbelt; not yet by mxc (#182).
+    pub guard_repos: Vec<PathBuf>,
     pub network: Network,
     /// Ports on this computer the command may connect to directly, besides its proxy (the
     /// user's `localhost` entries: database clients and the like don't use a proxy). Only
@@ -111,8 +118,10 @@ impl SandboxPolicy {
     ) -> Self {
         let mut read = Vec::new();
         let mut read_write = vec![workspace.to_path_buf()];
+        let mut guard_repos = Vec::new();
         for (path, writable) in folders {
             if writable {
+                guard_repos.push(path.clone());
                 read_write.push(path);
             } else {
                 read.push(path);
@@ -122,6 +131,7 @@ impl SandboxPolicy {
             read,
             read_write,
             deny,
+            guard_repos,
             network: Network::Blocked,
             local_ports: Vec::new(),
         }
@@ -510,6 +520,11 @@ mod tests {
             vec![PathBuf::from("/ws"), PathBuf::from("/rw")]
         );
         assert_eq!(p.deny, vec![PathBuf::from("/data")]);
+        assert_eq!(
+            p.guard_repos,
+            vec![PathBuf::from("/rw")],
+            "not the workspace"
+        );
         assert_eq!(p.network, Network::Blocked);
     }
 

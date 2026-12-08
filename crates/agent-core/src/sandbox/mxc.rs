@@ -1278,6 +1278,7 @@ mod tests {
             read: vec![],
             read_write: vec![],
             deny: vec![],
+            guard_repos: vec![],
             network: Network::Unrestricted,
             local_ports: Vec::new(),
         };
