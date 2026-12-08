@@ -44,9 +44,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
   the profile text; `SandboxPolicy::guard_repos` (read-write granted folders, not the workspace) gets a
-  write deny for git's executable metadata (`REPO_METADATA`: any `.git` entry, and `config`, `config.worktree`,
-  `commondir`, `hooks/`, `info/attributes` in a git dir), fixed case-insensitive regexes ANDed with the grant
-  param; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
+  write deny for git's executable metadata (`REPO_METADATA`: any `.git` entry; `config`, `config.worktree`,
+  `commondir`, `hooks/`, `info/attributes` in a git dir (main, `modules/…`, `worktrees/…`); `info`, `modules`,
+  `worktrees` and every folder inside the latter two except git's working ones (`objects`, `refs`, …), because a
+  moved folder is checked by its own path only), fixed case-insensitive regexes ANDed with the grant param; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
   would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Windows
   (`native-sandbox` feature, default): `mxc` (BaseContainer through `mxc-sdk`; every request is checked with
   `v1::probe` and refused unless it runs in a BaseContainer with no host ACL changes; folders beside the way to a

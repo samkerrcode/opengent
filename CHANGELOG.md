@@ -109,11 +109,8 @@ under *Unreleased*.
 
 ### Security
 
-- **Tools**: On macOS, a sandboxed command can no longer plant git hooks or configuration in a
-  folder you granted read-write, which your own `git` (or your shell prompt or editor running
-  `git status`) would run outside the sandbox. Commits still work there; `git init`, `clone`
-  and `config` don't. `write_file` and `edit_file` can't write inside `.git` in a granted folder
-  on any platform. Windows commands aren't covered yet (#182).
+- **Tools**: Commands (macOS) and file tools can't change git hooks or configuration in a
+  granted folder, which your own `git` would run unsandboxed; see #185 for commit identity.
 - **Tools**: On macOS, `git` works in sandboxed commands: Apple's tool shims couldn't read
   Xcode's license record or a developer folder chosen with `xcode-select --switch`, and
   Homebrew's git couldn't read its system-wide settings.

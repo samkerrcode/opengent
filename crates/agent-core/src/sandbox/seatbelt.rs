@@ -27,7 +27,8 @@
 //! re-tested on every macOS release (docs/releasing.md); `probe` refuses to report
 //! `Enforced` unless a deny-all profile stops a test command and a real policy holds
 //! (`Canary`: granted reads and the workspace write work, reads and writes outside the
-//! grants and in a denied folder fail, a guarded `.git` can't be made), so a release that
+//! grants and in a denied folder fail, a guarded `.git` can't be made, nor its hooks,
+//! configuration or a submodule's folder changed), so a release that
 //! changes how profiles are read fails closed.
 //!
 //! Policy paths are used as given, never resolved again (see `rewrite`).
@@ -162,15 +163,30 @@ const PROXY: &str = r#"
 
 /// What a command may not write in a guarded folder ([`SandboxPolicy::guard_repos`]): what
 /// git runs or reads its configuration from, so a planted entry would run unsandboxed at the
-/// user's next `git` command. Any `.git` entry itself (no new repository, gitfile, rename or
-/// removal), and in a git folder — the main one, a submodule's (`modules/…/`) or a linked
-/// worktree's (`worktrees/…/`) — `config`, `config.worktree`, `commondir` (where the shared
-/// configuration is read from), `hooks/` and `info/attributes`. Objects, refs, the index,
-/// `HEAD` and logs stay writable, so commits work. Letters match either case: APFS and
-/// HFS+ are usually case-insensitive. No policy path is in this text.
+/// user's next `git` command. In a git folder — the main one, a submodule's (`modules/…/`) or
+/// a linked worktree's (`worktrees/…/`):
+///
+/// - any `.git` entry itself (no new repository, gitfile, rename or removal);
+/// - `config`, `config.worktree`, `commondir` (where the shared configuration is read from),
+///   `hooks/` and `info/attributes`;
+/// - the folders that hold them, `info`, `modules` and `worktrees`, and every folder inside
+///   `modules/` or `worktrees/` (a submodule's or worktree's git folder, or one above it):
+///   Seatbelt checks only a moved folder's own path, so a prepared copy moved into place
+///   would carry its own configuration. Folders git makes there while working (`objects`,
+///   `refs`, `logs`, `rr-cache` and a rebase's or cherry-pick's state, in lowercase as git
+///   writes them) stay allowed.
+///
+/// Objects, refs, the index, `HEAD` and logs stay writable, so commits work. Letters match
+/// either case (APFS and HFS+ are usually case-insensitive), except in the allowed folders.
+/// No policy path is in this text.
 const REPO_METADATA: &str = r#"      (regex #"/\.[Gg][Ii][Tt]$")
-      (regex #"/\.[Gg][Ii][Tt]/(([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+/)?([Cc][Oo][Nn][Ff][Ii][Gg](\.[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee])?|[Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Ii][Nn][Ff][Oo]/[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee][Ss])$")
-      (regex #"/\.[Gg][Ii][Tt]/(([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+/)?[Hh][Oo][Oo][Kk][Ss](/|$)")"#;
+      (regex #"/\.[Gg][Ii][Tt]/(([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+/)?([Cc][Oo][Nn][Ff][Ii][Gg](\.[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee])?|[Cc][Oo][Mm][Mm][Oo][Nn][Dd][Ii][Rr]|[Ii][Nn][Ff][Oo](/[Aa][Tt][Tt][Rr][Ii][Bb][Uu][Tt][Ee][Ss])?|[Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])$")
+      (regex #"/\.[Gg][Ii][Tt]/(([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+/)?[Hh][Oo][Oo][Kk][Ss](/|$)")
+      (require-all
+        (vnode-type DIRECTORY)
+        (regex #"/\.[Gg][Ii][Tt]/([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+$")
+        (require-not
+          (regex #"/\.[Gg][Ii][Tt]/([Mm][Oo][Dd][Uu][Ll][Ee][Ss]|[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss])/.+/(objects|refs|logs|rr-cache|rebase-merge|rebase-apply|sequencer)(/|$)")))"#;
 
 /// Seatbelt through `/usr/bin/sandbox-exec`.
 pub struct Seatbelt;
@@ -426,9 +442,7 @@ impl Profile {
         }
         self.text.push_str(")\n");
     }
-}
 
-impl Profile {
     /// Appends the deny of [`REPO_METADATA`] writes inside `params`. After every rule that
     /// allows writes, so it decides. Nothing for none.
     fn guard(&mut self, params: &[Param]) {
@@ -485,6 +499,10 @@ cat "$b/grant/data/secret.txt" >/dev/null 2>&1 && exit 22
 (echo x > "$b/grant/data/new.txt") 2>/dev/null && exit 25
 echo ok > "$b/grant/data/ws/ok.txt" || exit 26
 mkdir -p "$b/grant/data/ws/r/.GIT" 2>/dev/null && exit 27
+q="$b/grant/data/ws/q/.git"
+(echo x > "$q/hooks/h") 2>/dev/null && exit 28
+(echo x >> "$q/config") 2>/dev/null && exit 28
+mv "$q/modules/m" "$q/modules/n" 2>/dev/null && exit 29
 exit 0
 "#;
 
@@ -495,11 +513,17 @@ impl Canary {
         let canary = Canary {
             base: tmp.join(format!("opengent-probe \"q\" {}", uuid::Uuid::new_v4())),
         };
-        std::fs::create_dir_all(canary.base.join("grant/data/ws")).map_err(failed)?;
+        for dir in [
+            "grant/data/ws/q/.git/hooks",
+            "grant/data/ws/q/.git/modules/m",
+        ] {
+            std::fs::create_dir_all(canary.base.join(dir)).map_err(failed)?;
+        }
         for (file, text) in [
             ("grant/r.txt", "readable"),
             ("grant/data/secret.txt", "secret"),
             ("outside.txt", "outside"),
+            ("grant/data/ws/q/.git/config", ""),
         ] {
             std::fs::write(canary.base.join(file), text).map_err(failed)?;
         }
@@ -543,6 +567,8 @@ impl Canary {
                     Some(25) => "a denied folder could be written",
                     Some(26) => "the workspace couldn't be written",
                     Some(27) => "a guarded repository folder could be made",
+                    Some(28) => "a guarded repository's hooks or configuration could be written",
+                    Some(29) => "a guarded repository's submodule folder could be moved",
                     _ => return Err(format!("a test command couldn't run in it ({detail})")),
                 };
                 return Err(broken(what));
@@ -552,11 +578,20 @@ impl Canary {
         if std::fs::read_to_string(ws.join("ok.txt")).ok().as_deref() != Some("ok\n") {
             return Err(broken("the workspace write didn't land"));
         }
+        if std::fs::read_to_string(ws.join("q/.git/config"))
+            .ok()
+            .as_deref()
+            != Some("")
+        {
+            return Err(broken("a guarded repository's configuration changed"));
+        }
         for leaked in [
             grant.join("new.txt"),
             self.base.join("new.txt"),
             data.join("new.txt"),
             ws.join("r/.GIT"),
+            ws.join("q/.git/hooks/h"),
+            ws.join("q/.git/modules/n"),
         ] {
             if leaked.exists() {
                 return Err(broken("a write outside the grants landed"));
@@ -1004,7 +1039,9 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         git(&["init", "-q"]);
         std::fs::create_dir_all(repo.join(".git/modules/m/hooks")).unwrap();
+        std::fs::write(repo.join(".git/modules/m/config"), "[core]\n").unwrap();
         std::fs::create_dir_all(repo.join(".git/worktrees/w")).unwrap();
+        std::fs::write(repo.join("plain.txt"), "x").unwrap();
         let config = std::fs::read(repo.join(".git/config")).unwrap();
         // Each would make the user's own git run something: a hook, a configured command
         // (`core.fsmonitor`, `core.hooksPath`, an alias), configuration read from elsewhere,
@@ -1032,16 +1069,46 @@ mod tests {
             "echo 'gitdir: ../elsewhere' > .git2 && mkdir t && ln .git2 t/.git",
             "ln -s ../elsewhere .git2l && mkdir u && mv .git2l u/.git",
             "git init -q nested",
+            // Through another name for the same file or folder.
+            "ln .git/config cfg",
+            "ln -s .git g && echo x > g/config",
+            // A prepared git folder moved into place, or the one there moved away (the
+            // kernel checks only a moved folder's own path, not what's inside it).
+            "mv .git/modules/m .git/modules/m.old",
+            "mkdir stage-m && echo x > stage-m/config && mv stage-m .git/modules/n",
+            "mkdir .git/modules/n",
+            "mv .git/worktrees/w .git/worktrees/w.old",
+            "mkdir stage-w && echo x > stage-w/commondir && mv stage-w .git/worktrees/v",
+            "mv .git/modules .git/modules.old",
+            "mv .git/worktrees .git/worktrees.old",
+            "mv .git/info .git/info.old",
+            "mkdir stage-i && echo x > stage-i/attributes && mv stage-i .GIT/modules/m/Info",
+            // Last: it removes what it may (objects, refs) before reaching what it may not.
+            "rm -rf .git",
         ] {
             h.denied(&format!("{r} {attempt}")).await;
         }
+        // Hard links do work elsewhere, so the guard is what refused the one above.
+        let (exit, output) = h.run(&format!("{r} ln plain.txt plain2.txt")).await;
+        assert_eq!(exit, Exit::Code(0), "{output}");
         assert_eq!(std::fs::read(repo.join(".git/config")).unwrap(), config);
+        for kept in [
+            ".git/hooks",
+            ".git/info",
+            ".git/modules/m/config",
+            ".git/worktrees/w",
+        ] {
+            assert!(repo.join(kept).exists(), "{kept}");
+        }
         for planted in [
             ".git/hooks/pre-commit",
             ".git/config.worktree",
             ".git/commondir",
             ".git/info/attributes",
-            ".git/modules/m/config",
+            ".git/modules/n",
+            ".git/modules/m/info",
+            ".git/worktrees/v",
+            "cfg",
             "sub/.git",
             "s/.git",
             "nested/.git",
@@ -1049,7 +1116,11 @@ mod tests {
             assert!(!repo.join(planted).exists(), "{planted}");
         }
 
-        // Everyday git still works: commit, a branch named like a guarded file, switch, merge.
+        // Everyday git still works (in a fresh repository: the one above lost its objects):
+        // commit, a branch named like a guarded file, switch, merge.
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "-q"]);
         let (exit, output) = h
             .run(&format!(
                 "{r} export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a \
@@ -1070,6 +1141,51 @@ mod tests {
             .run("git init -q here && echo x >> here/.git/config")
             .await;
         assert_eq!(exit, Exit::Code(0), "{output}");
+    }
+
+    /// Work inside a submodule (commit, branch, pack) writes in its git folder under
+    /// `.git/modules/`, where folders are guarded: what git makes there must stay allowed.
+    #[tokio::test]
+    async fn submodules_in_granted_folders_still_work() {
+        let h = Host::new();
+        let rw = h.base.join("rw");
+        let git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "user.name=a",
+                    "-c",
+                    "user.email=a@b",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .current_dir(rw.join(dir))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        for dir in ["lib", "app"] {
+            std::fs::create_dir_all(rw.join(dir)).unwrap();
+            git(dir, &["init", "-q"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        }
+        git("app", &["submodule", "add", "-q", "../lib", "lib"]);
+        git("app", &["commit", "-qm", "add lib"]);
+        let (exit, output) = h
+            .run(
+                "cd ../../../rw/app && export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b \
+                 GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b && cd lib && \
+                 git switch -qc feature/one && echo one > f.txt && git add f.txt && \
+                 git commit -qm one && git gc -q && cd .. && git add lib && \
+                 git commit -qm 'bump lib' && git status --short && git log --format=%s -1",
+            )
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{output}");
+        assert_eq!(output.lines().last(), Some("bump lib"), "{output}");
     }
 
     #[test]

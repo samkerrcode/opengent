@@ -615,7 +615,8 @@ rather than software are refused as well: `/Library/Application Support`,
 service configuration and data, such as a local database's files). A folder you grant inside
 one of them is still allowed (Xcode's license record in `/Library/Preferences` is readable, so
 `/usr/bin/git` and the other tool shims work when Xcode is installed, and so are Homebrew git's
-system-wide `gitconfig` and `gitattributes`). Every process a command starts stays inside the same sandbox, also
+system-wide `gitconfig` and `gitattributes`, which git stops without — a command can read
+anything kept there, such as an access token in an `http.extraHeader` setting). Every process a command starts stays inside the same sandbox, also
 after it exits. Of the folders above the workspace and granted folders, a command can see
 only the folders themselves (as `pwd` and `realpath` need), not what's in them.
 
@@ -646,11 +647,16 @@ any sandbox — and your shell prompt or editor may run `git status` on its own 
 the folder. So in a folder you granted read-write, a command can't create, rename or delete
 a `.git` folder or file anywhere in it, and inside one can't write `config`,
 `config.worktree`, `commondir`, `hooks/` or `info/attributes` (also those of submodules
-and linked worktrees), in any letter case. Everything else git needs works: `git add`,
-`commit`, `switch`, `merge`, `rebase`, `stash`. Refused there: `git init` and `git clone`,
-`git config`, `git remote add`, and `git push -u` or `git branch -u` (they save tracking
-settings in the configuration) — run those yourself. The chat's workspace has no such
-limit, so a command can clone or set up a repository there.
+and linked worktrees), in any letter case. Nor can it create, move or delete the folders
+that hold them (`info`, `modules`, `worktrees`, and a submodule's or worktree's own git
+folder), so a prepared copy can't be swapped in. Everything else git needs works: `git add`,
+`commit`, `switch`, `merge`, `rebase`, `stash`, also inside submodules. Refused there:
+`git init` and `git clone`, `git config`, `git remote add`, `git submodule add`,
+`git worktree add` and `prune`, and `git push -u` or `git branch -u` (they save tracking
+settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
+named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
+limit, so a command can clone or set up a repository there. Commits need an identity
+(`-c user.name=… -c user.email=…`), since a command can't see your own git settings.
 
 #### The Windows sandbox
 
@@ -749,20 +755,26 @@ above and the command lines (not the environment) of your other running programs
 macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. It can
 also tell whether a path outside the sandbox exists (a missing one reads *No such file*, an
 existing one *Operation not permitted*), though not what it contains, and `launchctl print
-gui/<your user id>` lists the services running in your session.
+gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
+started from Finder, that is the system default, so programs installed elsewhere (such as
+Homebrew's) need their full path.
 
 On macOS, git's configuration in read-write granted folders is protected (see [The macOS
 sandbox](#the-macos-sandbox)), but not every way a command can leave something your own
 tools later run: a repository set up in the workspace and then moved into a granted folder,
 a symlink in a granted folder that leads to one in the workspace, or a folder laid out as a
 bare repository (`HEAD`, `objects/`, `refs/`, `config`) — which git uses if you run it inside
-that folder (`git config --global safe.bareRepository explicit` turns that off). Files your
-tools load from a project (`.envrc`, `.vscode/tasks.json`, `package.json` scripts, a
-`Makefile`) can be changed like any other file; they show up in `git diff`. On Windows, git's
-configuration isn't protected yet. Review what a model changed before you run a project's
-tools, and look out for new folders you didn't expect. `PATH` is the app's own:
-started from Finder, that is the system default, so programs installed elsewhere (such as
-Homebrew's) need their full path.
+that folder (`git config --global safe.bareRepository explicit` turns that off). Hooks kept
+outside `.git` stay writable: a repository whose `core.hooksPath` points into the project
+(husky's `.husky/_` is one, and is ignored by git so it doesn't show in `git diff`), or whose
+`.git/hooks` is a link into it. So does an unfinished rebase's to-do list
+(`.git/rebase-merge/git-rebase-todo`), whose `exec` lines run on `git rebase --continue`. On
+a Mac OS Extended (HFS+) volume, which ignores some invisible characters in names, a
+command may be able to make a folder git reads as `.git`; APFS, the default since macOS
+10.13, doesn't. Files your tools load from a project (`.envrc`, `.vscode/tasks.json`,
+`package.json` scripts, a `Makefile`) can be changed like any other file; they show up in
+`git diff`. On Windows, git's configuration isn't protected yet. Review what a model changed
+before you run a project's tools, and look out for new folders you didn't expect.
 
 ### Network for commands
 
