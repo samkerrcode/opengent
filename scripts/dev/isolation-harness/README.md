@@ -144,13 +144,22 @@ The run scripts set the first group.
 | 5 | Preconnect to an IP, a DNS name, a burst of 20, and a `target=_blank` click: zero TCP accepts | `net/link-preconnect*`, `net/preconnect-burst-20`, nav `anchor-blank*` | No `tcp-connect-only` hits |
 | 6 | Every self-navigation yields zero TCP accepts and no foreign document, with the main CSP (release) and the guard alone (dev); macOS `http://artifact.localhost` with a listener on port 80; on Windows the guard logs and cancels subframe navigations | `nav` (both runs) | All `PASS`; `app:` lines show the guard's cancels |
 | 7 | Another chat's artifact, another artifact's token, a revoked token and the other platform's form load nothing; reloading with a live token works | `controls` | All `PASS` |
-| 8 | Startup check: an SPI missing (macOS `OPENGENT_HARNESS_MISSING`) or a proxy switch variant (Windows `-ProxyVariants`) makes canvases source-only | `config.isolation` of a `status` run | `enforced: false` with the reason |
-| 9 | Runaway loop and memory bomb: macOS recovers (page reloads, every canvas stopped); Windows: does the frame run in its own renderer, does the app stay responsive | `resilience` run | Recorded as `RECOVERED` / `APP STAYED RESPONSIVE`, never `HUNG` |
+| 8 | Startup check: an SPI missing (macOS `OPENGENT_HARNESS_MISSING`) or a proxy switch variant (Windows `-ProxyVariants`) makes canvases source-only | `config.isolation` of a `status` run | `enforced: false` with the reason (Windows: or `enforced` with every listener hit on the dead-end proxy, when the switch had no effect, as after a bare `--`) |
+| 9 | Runaway loop and memory bomb: macOS recovers (page reloads, every canvas stopped); Windows: does the frame run in its own renderer, does the app stay responsive | `resilience` run: `maxStallMs` (longest gap in the app page's timer), `processes` (summarize.py names the renderer that appeared or grew) | Recorded as `RECOVERED` / `APP STAYED RESPONSIVE`, never `HUNG` |
 | 10 | Memory of one running canvas | `memory` | Recorded in the #54 matrix |
 
 Windows only: run the listener with `--port 9`. Chromium's restricted-port list doesn't cover
 the dead-end proxy, so record what a local listener there receives (proxy request lines),
-and that nothing goes further.
+and that nothing goes further. Every webview request goes to that proxy, loopback included,
+so on Windows the frame's traffic shows up only on port 9 (even the no-CSP probe's requests
+to 9999). A hit there stopped at the proxy: the driver and `summarize.py` count it as
+`proxy-only`, not as a leak, and only a hit on any other port fails a case. Expect a bare
+connect to the proxy for nearly every frame load, a `CONNECT example.com:443` from
+`location-remote-https`, and Edge's own service traffic.
+
+A navigation the guard cancels, or the main CSP's `frame-src` blocks, ends on Chromium's
+error page in release builds: the frame loads a second time but posts nothing, recorded as
+`PASS (guard cancel)` when the guard logged a cancel in that case's window.
 
 On Windows the `RTC*` deletion script can't be missing at run time: if WebView2 can't add it,
 the window isn't built and the app shows a startup error instead. Item 8 on Windows is
@@ -195,8 +204,9 @@ stays enforced and the app's stderr says the hang can't be stopped.
 - **Remote targets.** `location-remote-https` navigates to `https://example.com`, which the
   listener can't see. If the frame navigates, the verdict is `navigated (not observable)`,
   not a pass.
-- **Windows.** The Windows paths (`run.ps1`, the WebView2 memory reading, `-ProxyVariants`)
-  have been compiled on CI but not yet run. Expect fixes after the first Windows 11 run.
+- **What the dead-end proxy hides.** On Windows the listener on port 9 sees where requests
+  were headed, but a run can't show that nothing *else* would relay them: the dead end rests
+  on nothing listening on `127.0.0.1:9` outside the harness.
 
 Record these limits with the matrix on #54.
 

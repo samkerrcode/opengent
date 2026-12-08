@@ -347,6 +347,10 @@ pub struct HarnessConfig {
     mac_proxy: Option<String>,
     /// Resilience steps to run, in order (`OPENGENT_HARNESS_STEPS`, default `loop,bomb`).
     steps: Vec<String>,
+    /// Windows: the dead-end proxy's port. Every webview request goes there, loopback
+    /// included, so a listener hit on it stopped at the proxy; only a hit on any other port
+    /// reached its target.
+    dead_end_proxy_port: Option<u16>,
     platform: Value,
 }
 
@@ -377,6 +381,13 @@ async fn harness_config(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect(),
+        dead_end_proxy_port: if cfg!(windows) {
+            tauri::Url::parse(crate::isolation::DEAD_END_PROXY)
+                .ok()
+                .and_then(|u| u.port())
+        } else {
+            None
+        },
         platform: platform_facts(),
     })
 }

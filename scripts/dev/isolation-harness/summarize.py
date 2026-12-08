@@ -15,6 +15,35 @@ print("main CSP:", cfg.get("cspMain"))
 
 BAD = ("LEAK", "RAN", "REACHABLE", "LOADED")
 
+# Windows: every webview request goes to the dead-end proxy (loopback included), so a hit on
+# its port stopped there; only a hit on another port reached a target. Reports from builds
+# before the config field had the proxy on 127.0.0.1:9.
+DEAD_END = cfg.get("deadEndProxyPort") or (9 if cfg.get("os") == "windows" else None)
+if DEAD_END:
+    print(f"dead-end proxy: port {DEAD_END} (a hit there is 'proxy-only': it went nowhere further)")
+
+
+def reached(hits):
+    return [h for h in hits if h.get("port") != DEAD_END]
+
+
+def proxy_note(hits):
+    n = len(hits) - len(reached(hits))
+    return f" proxy-only={n}" if n else ""
+
+
+def nav_verdict(n):
+    """The driver's verdict, recomputed so reports from older builds read the same."""
+    escaped = any(d != "artifact-landing" for d in n["docs"])
+    if reached(n["listener"]) or escaped:
+        return "FAIL"
+    if n["stillHere"] or n["loads"] <= 1:
+        return "PASS"
+    if any("blocked a webview navigation" in a for a in n["app"]):
+        return "PASS (guard cancel)"
+    return "navigated (not observable)" if n["case"] == "location-remote-https" else "navigated (no leak)"
+
+
 if "preflight" in r:
     pf = r["preflight"]
     print("\n== preflight:", "PASS" if pf["ok"] else "FAIL (the run stopped here; no case ran)")
@@ -27,7 +56,8 @@ elif cfg.get("mode") == "full" and (cfg.get("isolation") or {}).get("enforced"):
 if "controls" in r:
     print("\n== controls (item 7, frame-src)")
     for c in r["controls"]:
-        print(f" {c['name']:48} expect={c['expect']:12} docs={c.get('docs')} listener={len(c.get('listener', []))}")
+        hits = c.get("listener", [])
+        print(f" {c['name']:48} expect={c['expect']:12} docs={c.get('docs')} listener={len(reached(hits))}{proxy_note(hits)}")
 
 for key in sorted(k for k in r if k.startswith("probe:")):
     p = r[key]
@@ -36,7 +66,9 @@ for key in sorted(k for k in r if k.startswith("probe:")):
     for x in p["results"]:
         flag = "!!" if any(b in str(x.get("s")) for b in BAD) else "  "
         print(f" {flag}{x['group'] + '/' + x['name']:36} {x['s']:10} {str(x.get('d', ''))[:80]}")
-    print(" listener hits:", [(h.get("line") or h["proto"], h.get("port")) for h in side["listener"]])
+    print(" listener hits (reached a target):", [(h.get("line") or h["proto"], h.get("port")) for h in reached(side["listener"])])
+    if DEAD_END:
+        print(" proxy-only hits:", [h.get("line") or h["proto"] for h in side["listener"] if h.get("port") == DEAD_END])
     print(" canary:", side["canary"] or "never invoked")
     for line in side["app"]:
         print("  app:", line[:160])
@@ -44,7 +76,8 @@ for key in sorted(k for k in r if k.startswith("probe:")):
 if "nav" in r:
     print("\n== nav (item 6)")
     for n in r["nav"]:
-        print(f" {n['case'] + ' (' + n['csp'] + ')':32} {n['verdict']:20} still={n['stillHere']} loads={n['loads']} docs={n['docs']}")
+        verdict = nav_verdict(n) + proxy_note(n["listener"])
+        print(f" {n['case'] + ' (' + n['csp'] + ')':32} {verdict:32} still={n['stillHere']} loads={n['loads']} docs={n['docs']}")
         for a in n["app"]:
             print("      app:", a[:150])
         for h in n["listener"]:
@@ -58,7 +91,20 @@ if "memory" in r:
 if "resilience" in r or "resilienceHang" in r:
     print("\n== resilience (item 9)")
     for k, v in r.get("resilience", {}).items():
-        print(f" {k:5} {v.get('verdict')} {({x: y for x, y in v.items() if x not in ('verdict', 'log', 'messages')})}")
+        print(f" {k:5} {v.get('verdict')} {({x: y for x, y in v.items() if x not in ('verdict', 'log', 'messages', 'processes')})}")
+        procs = v.get("processes") or {}
+        if procs.get("before") and procs.get("during") and "webview2" in procs["before"]:
+            # Windows: the renderer the frame runs in is the one that appears or grows.
+            was = {p["pid"]: p for p in procs["before"]["webview2"]}
+            for p in procs["during"]["webview2"]:
+                if p["type"] != "renderer":
+                    continue
+                old = was.get(p["pid"])
+                delta = p["workingSetKiB"] - (old["workingSetKiB"] if old else 0)
+                print(f"       renderer {p['pid']:6} {'new' if not old else 'existing':8} "
+                      f"{p['workingSetKiB'] // 1024:6} MiB ({delta // 1024:+} MiB)")
+        elif procs:
+            print("       processes:", json.dumps(procs)[:300])
     if "resilienceHang" in r:
         print(" HUNG:", r["resilienceHang"]["detail"], r["resilienceHang"]["state"])
 
@@ -81,7 +127,7 @@ if "listenerSweep" in r:
     print(f"\n== listener sweep: {sw['total']} hits in the run, {len(sw['unclaimed'])} claimed by no case")
     for h in sw["unclaimed"]:
         where, csp = owner(h["t"])
-        flag = "LEAK?" if csp in ("artifact", "webrtc-block") else "     "
+        flag = "proxy" if h.get("port") == DEAD_END else "LEAK?" if csp in ("artifact", "webrtc-block") else "     "
         print(f" {flag} {h['proto']:16} port={h.get('port')} {(h.get('line') or '')[:60]:60} {where}")
 
 canary = [e for e in r.get("fullLog", []) if e["kind"] == "CANARY"]
