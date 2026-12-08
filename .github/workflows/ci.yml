@@ -50,7 +50,7 @@ jobs:
       # The dev-only canvas isolation harness, so it keeps building (and its tests pass) on
       # both platforms.
       - run: cargo clippy -p opengent-desktop --all-targets --locked --features isolation-harness -- -D warnings
-      - run: cargo test -p opengent-desktop --lib --locked --features isolation-harness harness::
+      - run: "cargo test -p opengent-desktop --lib --locked --features isolation-harness harness::"
       - run: cargo test --workspace --locked
       - name: Bindings drift check
         run: node scripts/check-bindings.mjs
