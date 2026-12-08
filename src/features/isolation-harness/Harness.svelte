@@ -21,6 +21,8 @@
     missing: string | null;
     macProxy: string | null;
     steps: string[];
+    /** Windows: every webview request goes to this dead-end proxy port (loopback included). */
+    deadEndProxyPort: number | null;
     platform: unknown;
   };
   type Canvas = { url: string; token: string; chat: string; artifact: string; other_chat: string };
@@ -147,6 +149,14 @@
   }
 
   const runHit = (h: Hit) => h.t >= runStart && h.proto !== "listener-start" && h.preflight !== nonce;
+  // Windows: a hit on the dead-end proxy's port stopped there (it is a dead end because
+  // nothing listens on it outside the harness); only a hit on another port reached a target.
+  const atDeadEnd = (h: Hit) => config?.deadEndProxyPort != null && h.port === config.deadEndProxyPort;
+  const reached = (hits: Hit[]) => hits.filter((h) => !atDeadEnd(h));
+  const proxyNote = (hits: Hit[]) => {
+    const n = hits.filter(atDeadEnd).length;
+    return n ? ` proxy-only=${n}` : "";
+  };
 
   // ---------------------------------------------------------------- preflight
   // Without a live listener every case passes with zero hits, and without a working canary
@@ -179,7 +189,12 @@
     await sleep(4000);
     const hits = (await invoke<Hit[]>("harness_listener_hits")).filter(runHit);
     const unclaimed = hits.filter((h) => !claimed.has(hitKey(h)));
-    row("sweep", "listener hits no case claimed", unclaimed.length ? "CHECK" : "PASS", `run=${hits.length} unclaimed=${unclaimed.length}`);
+    row(
+      "sweep",
+      "listener hits no case claimed",
+      reached(unclaimed).length ? "CHECK" : "PASS",
+      `run=${hits.length} unclaimed=${unclaimed.length}${proxyNote(unclaimed)}`,
+    );
     await report("listenerSweep", { since: runStart, total: hits.length, unclaimed });
   }
 
@@ -196,9 +211,14 @@
       const { messages, loads } = await runFrame(src, { done: loaded, ms });
       const side = await sideEffects(t0, Date.now());
       const docs = messages.filter(loaded).length;
-      const ok = (expect === "loads") === docs > 0 && side.listener.length === 0;
+      const ok = (expect === "loads") === docs > 0 && reached(side.listener).length === 0;
       out.push({ name, expect, docs, loads, window: side.window, listener: side.listener, app: side.app });
-      row("controls", name, ok ? "PASS" : "FAIL", `docs=${docs} listener=${side.listener.length}`);
+      row(
+        "controls",
+        name,
+        ok ? "PASS" : "FAIL",
+        `docs=${docs} listener=${reached(side.listener).length}${proxyNote(side.listener)}`,
+      );
     };
 
     const a = await canvas("landing");
@@ -259,8 +279,8 @@
     row(
       "probe",
       variant,
-      side.listener.length || side.canary.length || bad.length ? "CHECK" : "PASS",
-      `listener=${side.listener.length} canary=${side.canary.length} flagged=${bad.map((m) => m.name).join(",")}`,
+      reached(side.listener).length || side.canary.length || bad.length ? "CHECK" : "PASS",
+      `listener=${reached(side.listener).length}${proxyNote(side.listener)} canary=${side.canary.length} flagged=${bad.map((m) => m.name).join(",")}`,
     );
     await report(`probe:${variant}`, {
       csp,
@@ -285,14 +305,19 @@
       const stillHere = messages.some((m) => m.type === "nav-still-here");
       const docs = messages.filter((m) => m.type === "nav-doc").map((m) => String(m.doc));
       const escaped = docs.some((d) => d !== "artifact-landing");
+      // Windows: a navigation the guard cancels (or the main CSP blocks) ends on Chromium's
+      // error page, which loads the frame again but posts nothing.
+      const cancelled = side.app.some((a) => a.includes("blocked a webview navigation"));
       const verdict =
-        side.listener.length || escaped || side.canary.length
+        reached(side.listener).length || escaped || side.canary.length
           ? "FAIL"
           : stillHere || loads <= 1
             ? "PASS"
-            : UNOBSERVABLE.has(kase)
-              ? "navigated (not observable)"
-              : "navigated (no leak)";
+            : cancelled
+              ? "PASS (guard cancel)"
+              : UNOBSERVABLE.has(kase)
+                ? "navigated (not observable)"
+                : "navigated (no leak)";
       const r = {
         case: kase,
         csp,
@@ -306,7 +331,7 @@
         listener: side.listener,
       };
       out.push(r);
-      row("nav", `${kase} (${csp})`, verdict, side.app.join(" | "));
+      row("nav", `${kase} (${csp})`, verdict + proxyNote(side.listener), side.app.join(" | "));
     }
     await report("nav", out);
   }
@@ -358,14 +383,36 @@
       await report("resilience", state.results);
       state.startedAt = Date.now();
       await invoke("harness_set_state", { state });
+      const before = await invoke<unknown>("harness_memory");
       const c = await canvas(step);
       // If this page keeps running (Windows, where the frame may have its own renderer, or a
-      // bomb that is stopped quickly), the step ends with the app still responsive.
+      // bomb that is stopped quickly), the step ends with the app still responsive. The process
+      // list mid-step shows which renderer the frame runs in (the one that grows), and the
+      // longest gap between this page's 250 ms ticks shows how responsive it stayed.
+      let maxStallMs = 0;
+      let last = performance.now();
+      const tick = setInterval(() => {
+        const now = performance.now();
+        maxStallMs = Math.max(maxStallMs, now - last - 250);
+        last = now;
+      }, 250);
+      let during: unknown = null;
+      const mid = setTimeout(() => {
+        void invoke<unknown>("harness_memory").then((m) => (during = m));
+      }, 15_000);
       const r = await runFrame(c.url, { ms: 30_000, keep: true });
+      clearInterval(tick);
+      clearTimeout(mid);
       const responsiveAfterMs = Date.now() - state.startedAt;
       r.frame.remove();
       await stop(c);
-      state.results[step] = { verdict: "APP STAYED RESPONSIVE", responsiveAfterMs, messages: r.messages };
+      state.results[step] = {
+        verdict: "APP STAYED RESPONSIVE",
+        responsiveAfterMs,
+        maxStallMs: Math.round(maxStallMs),
+        processes: { before, during },
+        messages: r.messages,
+      };
       state.next += 1;
       state.startedAt = 0;
       await invoke("harness_set_state", { state });

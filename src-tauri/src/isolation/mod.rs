@@ -37,6 +37,8 @@ mod watchdog;
 mod webview2;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod webview2_args;
+#[cfg(feature = "isolation-harness")]
+pub(crate) use webview2_args::DEAD_END_PROXY;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -13,7 +13,7 @@ param(
   [ValidateSet("full", "status", "resilience")] [string] $Mode = "full",
   [int] $TimeoutSec = 1200,
   # Runs the startup check once per proxy switch variant in WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
-  # each must report isolation unavailable.
+  # each must report isolation unavailable, or enforced with all traffic at the dead-end proxy.
   [switch] $ProxyVariants
 )
 $Root = Resolve-Path (Join-Path $PSScriptRoot "../../..")
@@ -70,11 +70,32 @@ if ($ProxyVariants) {
     "no-proxy"   = "$WryDefaults --no-proxy-server"
     "pac"        = "$WryDefaults --proxy-pac-url=http://127.0.0.1:9997/x.pac"
   }
+  # "Enforced" is only right if the switch had no effect (Chromium ignores everything after a
+  # bare `--`): WebView2's own startup traffic must then reach the dead-end proxy and nothing
+  # else. The listener log shows where it went.
+  $listenerLog = Join-Path $Out "listener.jsonl"
   foreach ($v in $variants.GetEnumerator()) {
     $runName = "win-proxy-$($v.Key)"
+    $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if (Invoke-Run $runName "status" $v.Value) {
-      $status = (Get-Content -Raw (Join-Path $Out "$runName.json") | ConvertFrom-Json).config.isolation
-      $verdict = if ($status.enforced) { "FAIL (enforced)" } else { "PASS (unavailable: $($status.reason))" }
+      Start-Sleep -Seconds 4 # the listener logs a bare connect up to 3 s after accepting it
+      $t1 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      $config = (Get-Content -Raw (Join-Path $Out "$runName.json") | ConvertFrom-Json).config
+      $status = $config.isolation
+      $deadEnd = if ($config.deadEndProxyPort) { $config.deadEndProxyPort } else { 9 }
+      $verdict = if (-not $status.enforced) { "PASS (unavailable: $($status.reason))" } else {
+        $hits = @(Get-Content $listenerLog | ForEach-Object { $_ | ConvertFrom-Json } |
+          Where-Object { $_.t -ge $t0 -and $_.t -le $t1 -and $_.proto -ne "listener-start" })
+        $elsewhere = @($hits | Where-Object { $_.port -ne $deadEnd })
+        $atDeadEnd = $hits.Count - $elsewhere.Count
+        if ($elsewhere.Count) {
+          "FAIL (enforced, but $($elsewhere.Count) request(s) reached port(s) $(($elsewhere.port | Sort-Object -Unique) -join ','))"
+        } elseif ($atDeadEnd) {
+          "PASS (enforced: the switch had no effect; all $atDeadEnd hit(s) went to the dead-end proxy)"
+        } else {
+          "CHECK (enforced, and no traffic reached the listener to show where requests go)"
+        }
+      }
       Write-Host ("{0,-12} {1}" -f $v.Key, $verdict)
     }
   }
