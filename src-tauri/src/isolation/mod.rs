@@ -356,12 +356,15 @@ pub fn watch_for_hangs(window: &WebviewWindow, active: impl Fn() -> bool + Send 
                             "the app page stopped answering while a canvas ran; ending its web \
                              content process"
                         );
-                        window.with_webview(|webview| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let delivered = window.with_webview(move |webview| {
                             // SAFETY: wry's live WKWebView, on the main thread.
-                            if !unsafe { macos::kill(webview.inner()) } {
-                                tracing::error!("could not end the web content process");
-                            }
-                        })
+                            let _ = tx.send(unsafe { macos::kill(webview.inner()) });
+                        });
+                        if delivered.is_ok() {
+                            report_kill(rx.recv().ok().flatten());
+                        }
+                        delivered
                     }
                 };
                 if delivered.is_err() {
@@ -372,6 +375,29 @@ pub fn watch_for_hangs(window: &WebviewWindow, active: impl Fn() -> bool + Send 
         });
     if let Err(err) = spawned {
         tracing::error!(error = %err, "could not start the app page watchdog");
+    }
+}
+
+/// Logs whether the watchdog's kill ended the process. Until it does, the page stays hung,
+/// and the watchdog tries again after another `HANG_AFTER`.
+#[cfg(target_os = "macos")]
+fn report_kill(killed: Option<macos::Killed>) {
+    match killed {
+        Some(macos::Killed::Signal(pid)) => {
+            std::thread::sleep(Duration::from_secs(1));
+            if macos::alive(pid) {
+                tracing::error!(
+                    pid,
+                    "the web content process is still running after SIGKILL"
+                );
+            } else {
+                tracing::info!(pid, "ended the web content process");
+            }
+        }
+        Some(macos::Killed::Spi) => {
+            tracing::info!("asked WebKit to end the web content process (no pid to signal)");
+        }
+        None => tracing::error!("could not end the web content process"),
     }
 }
 
