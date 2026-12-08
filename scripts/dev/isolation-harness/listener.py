@@ -12,6 +12,7 @@ The app's preflight sends one request tagged `harness-preflight <nonce>` to ever
 a run; those lines carry `preflight: <nonce>` so the driver can tell them apart.
 
 usage: python3 -I scripts/dev/isolation-harness/listener.py <log.jsonl> [--port N ...]
+The log's folder is created if missing. Stop it with Ctrl-C.
 """
 import argparse
 import asyncio
@@ -24,11 +25,30 @@ parser = argparse.ArgumentParser()
 parser.add_argument("log")
 parser.add_argument("--port", type=int, action="append", default=[])
 args = parser.parse_args()
+
+
+def give_back(path):
+    """Under sudo (for --port 80) what the listener creates would be root's, and a later run
+    without sudo couldn't write to it: give it to the user who ran sudo."""
+    if os.environ.get("SUDO_UID") and hasattr(os, "chown"):
+        os.chown(path, int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
+
+
+def make_parents(path):
+    """Creates the log's missing folders (harness-runs/ on a fresh checkout)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    missing = []
+    while not os.path.isdir(folder):
+        missing.append(folder)
+        folder = os.path.dirname(folder)
+    for folder in reversed(missing):
+        os.mkdir(folder)
+        give_back(folder)
+
+
+make_parents(args.log)
 LOG = open(args.log, "a", buffering=1)
-# Under sudo (for --port 80) the log would be root's, and a later run without sudo couldn't
-# append to it: give it back to the user who ran sudo.
-if os.environ.get("SUDO_UID") and hasattr(os, "chown"):
-    os.chown(args.log, int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
+give_back(args.log)
 
 PREFLIGHT = re.compile(r"harness-preflight[-/ ]([0-9a-f]{32})")
 
@@ -103,4 +123,10 @@ async def main():
     await asyncio.gather(*(s.serve_forever() for s in servers))
 
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    # Ctrl-C is how a listener ends: no traceback.
+    print("listener stopped", flush=True)
+finally:
+    LOG.close()
