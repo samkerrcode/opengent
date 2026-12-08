@@ -98,7 +98,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   model-authored HTML must not run. `Isolation::current()` never waits (use it on request paths, never `status()`);
   `revoke` and a renderer crash run the `on_frames_reset` hooks. macOS: a canvas shares the app page's web content
   process, so `watch_for_hangs` pings the page (`evaluateJavaScript`) while a canvas token is live and ends the process
-  (`_killWebContentProcess`, feature-detected; missing = logged, status unaffected) after `watchdog::HANG_AFTER`
+  (`SIGKILL` to the `_webProcessIdentifier` pid, else `_killWebContentProcess`, which doesn't end it on macOS 26;
+  both feature-detected; missing = logged, status unaffected) after `watchdog::HANG_AFTER`
   without a prompt answer; the crash path then reloads the page. The decision is the pure `watchdog::Liveness`.
 - `src-tauri/src/canvas` – the `artifact` URI scheme and canvas tokens. `mint_canvas_token` (isolation enforced, the
   artifact is that chat's `canvas.v1`) returns `{url, token}`; the scheme serves only

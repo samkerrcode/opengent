@@ -5,8 +5,10 @@
 //! The private SPIs rule out Mac App Store distribution (not a concern for the `.dmg`).
 //!
 //! Also the two calls the hang watchdog (`watchdog`) makes on the live webview: a ping
-//! (`evaluateJavaScript:completionHandler:`) and ending the web content process
-//! (`_killWebContentProcess`, an SPI present since macOS 10.11 and feature-detected).
+//! (`evaluateJavaScript:completionHandler:`) and ending the web content process. That sends
+//! `SIGKILL` to the pid from `_webProcessIdentifier`, and falls back to WebKit's
+//! `_killWebContentProcess`, which returns without ending the process on macOS 26 (#177).
+//! Both SPIs are feature-detected.
 
 use std::ffi::c_void;
 
@@ -137,9 +139,14 @@ pub unsafe fn verify(webview: *mut c_void, store: StoreId) -> Result<(), String>
     check_preferences(&configuration.preferences())
 }
 
-/// The SPI that ends a webview's web content process.
+/// The SPI that asks WebKit to end a webview's web content process.
 fn kill_selector() -> Sel {
     sel!(_killWebContentProcess)
+}
+
+/// The SPI that gives the pid of a webview's web content process.
+fn pid_selector() -> Sel {
+    sel!(_webProcessIdentifier)
 }
 
 /// Whether `webview` can end its web content process (the watchdog's recovery).
@@ -147,10 +154,10 @@ fn kill_selector() -> Sel {
 /// # Safety
 /// `webview` must be wry's live `WKWebView`, and this must run on the main thread.
 pub unsafe fn can_kill(webview: *mut c_void) -> bool {
-    webview
-        .cast::<WKWebView>()
-        .as_ref()
-        .is_some_and(|w| responds(w.respondsToSelector(kill_selector()), kill_selector()))
+    webview.cast::<WKWebView>().as_ref().is_some_and(|w| {
+        responds(w.respondsToSelector(pid_selector()), pid_selector())
+            || responds(w.respondsToSelector(kill_selector()), kill_selector())
+    })
 }
 
 /// Evaluates a trivial script in the app page; `answered` runs (on the main thread) once the
@@ -169,19 +176,75 @@ pub unsafe fn ping(webview: *mut c_void, answered: impl Fn() + 'static) -> bool 
     true
 }
 
+/// How [`kill`] went about ending the web content process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Killed {
+    /// `SIGKILL` was sent to this pid.
+    Signal(i32),
+    /// WebKit was asked (`_killWebContentProcess`): there was no pid, or the signal failed.
+    Spi,
+}
+
 /// Ends the web content process of `webview`, taking the app page and every frame with it.
-/// WebKit then reports the termination to the navigation delegate (the crash path reloads
-/// the page). Returns whether it was ended.
+/// WebKit then sees the process end, as on a crash, and reports it to the navigation delegate
+/// (the crash path reloads the page). `None` if neither way is available.
+///
+/// A signal comes first. On macOS 26 `_killWebContentProcess` returns without ending the
+/// process (#177), while a process the OS ends (the memory bomb) is recovered from.
 ///
 /// # Safety
 /// `webview` must be wry's live `WKWebView`, and this must run on the main thread.
-pub unsafe fn kill(webview: *mut c_void) -> bool {
-    if !can_kill(webview) {
-        return false;
+pub unsafe fn kill(webview: *mut c_void) -> Option<Killed> {
+    let webview = webview.cast::<WKWebView>().as_ref()?;
+    if let Some(pid) = web_process_id(webview) {
+        match signal(pid, SIGKILL) {
+            Ok(()) => return Some(Killed::Signal(pid)),
+            Err(err) => tracing::warn!(
+                pid,
+                error = %err,
+                "could not signal the web content process; asking WebKit to end it"
+            ),
+        }
     }
-    let webview = &*webview.cast::<WKWebView>();
-    let _: () = msg_send![webview, _killWebContentProcess];
-    true
+    if responds(webview.respondsToSelector(kill_selector()), kill_selector()) {
+        let _: () = msg_send![webview, _killWebContentProcess];
+        return Some(Killed::Spi);
+    }
+    None
+}
+
+/// The pid of `webview`'s web content process, if WebKit gives one that can't be this app
+/// or a system process.
+unsafe fn web_process_id(webview: &WKWebView) -> Option<i32> {
+    if !responds(webview.respondsToSelector(pid_selector()), pid_selector()) {
+        return None;
+    }
+    let pid: i32 = msg_send![webview, _webProcessIdentifier];
+    (pid > 1 && u32::try_from(pid).ok() != Some(std::process::id())).then_some(pid)
+}
+
+const SIGKILL: i32 = 9;
+const EPERM: i32 = 1;
+
+/// Whether process `pid` still exists (signal 0 checks without sending anything).
+pub fn alive(pid: i32) -> bool {
+    match signal(pid, 0) {
+        Ok(()) => true,
+        Err(err) => err.raw_os_error() == Some(EPERM),
+    }
+}
+
+fn signal(pid: i32, sig: i32) -> std::io::Result<()> {
+    extern "C" {
+        #[link_name = "kill"]
+        fn sys_kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: kill(2) takes two integers and touches no memory of ours.
+    if unsafe { sys_kill(pid, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 unsafe fn check_preferences(preferences: &WKPreferences) -> Result<(), String> {
@@ -237,4 +300,29 @@ fn missing(selector: Sel) -> String {
         "this WebKit version has no {}",
         selector.name().to_string_lossy()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigkill_ends_a_process_and_alive_sees_it() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        assert!(alive(pid));
+        signal(pid, SIGKILL).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(!alive(pid), "a reaped process is gone");
+    }
+
+    #[test]
+    fn this_process_is_alive_and_a_bad_pid_is_an_error() {
+        assert!(alive(i32::try_from(std::process::id()).unwrap()));
+        assert!(signal(-99_999, 0).is_err());
+    }
 }
