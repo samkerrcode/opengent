@@ -18,3 +18,4 @@ node_modules
 
 # Isolation harness runs (scripts/dev/isolation-harness)
 /harness-runs
+__pycache__/
