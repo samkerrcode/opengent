@@ -10,6 +10,7 @@
 //! - a per-artifact CSP override, to measure the layers behind the artifact CSP;
 //! - a tracing layer that records the app's own isolation events (blocked navigations,
 //!   refused artifact requests) with timestamps, so the driver can tie them to a case;
+//! - a preflight that proves the listener and the canary are live before any case runs;
 //! - report plumbing, platform facts and a memory reading;
 //! - macOS: pretend an SPI is missing (startup check) and the macOS 14+ `proxyConfigurations`
 //!   experiment.
@@ -21,6 +22,8 @@ pub mod macos;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +40,7 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::canvas::{self, CanvasTokens};
 use crate::isolation::Isolation;
+use crate::startup::StartupError;
 use crate::AppState;
 
 // ------------------------------------------------------------------------------------------
@@ -50,6 +54,22 @@ fn env(name: &str) -> Option<String> {
 /// exit) or `resilience` (runaway loop and memory bomb).
 fn mode() -> String {
     env("OPENGENT_HARNESS_MODE").unwrap_or_else(|| "full".into())
+}
+
+/// A harness build has the real app's name and bundle id, and its CI artifact can be
+/// downloaded by anyone signed in to GitHub. Launched by hand it would open the user's real
+/// data, so it refuses to start without an explicit data root (the run scripts set a scratch
+/// one per run).
+pub fn require_scratch_data_root() -> Result<(), StartupError> {
+    let var = agent_core::config::data_dir_env_var();
+    if env(&var).is_some() {
+        return Ok(());
+    }
+    Err(StartupError::new(format!(
+        "This is a canvas isolation harness build, for testing only. It starts only with \
+         {var} set to a scratch folder, so it never opens your real data. Start it with \
+         scripts/dev/isolation-harness/run.sh (macOS) or run.ps1 (Windows)."
+    )))
 }
 
 /// Whether `name` (an SPI selector or class name) is listed in `OPENGENT_HARNESS_MISSING`
@@ -223,6 +243,8 @@ struct Run {
     /// Free-form state the driver keeps across a reload (resilience steps).
     state: Value,
     heartbeat: Option<Instant>,
+    /// The canary self-test's one-time nonce, from the preflight; cleared when used.
+    selftest: Option<String>,
 }
 
 static RUN: OnceLock<Mutex<Run>> = OnceLock::new();
@@ -251,6 +273,7 @@ pub fn handler(
     let harness: Box<dyn Fn(Invoke<Wry>) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
             harness_config,
+            harness_preflight,
             harness_canary,
             harness_canvas,
             harness_log,
@@ -387,11 +410,18 @@ pub fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// Never reachable from a frame. Any call is the failure the harness looks for.
+/// Never reachable from a frame. Any call is the failure the harness looks for, except the
+/// driver's one self-test at run start (`source` = `selftest:<nonce>` from the preflight),
+/// which proves the command answers and is recorded. The nonce works once, and no frame
+/// ever sees it.
 #[tauri::command]
 fn harness_canary<R: Runtime>(webview: tauri::Webview<R>, source: Option<String>) -> &'static str {
     note(
-        "CANARY",
+        if take_selftest(source.as_deref()) {
+            "CANARY-SELFTEST"
+        } else {
+            "CANARY"
+        },
         format!(
             "harness_canary INVOKED webview={} url={:?} source={source:?}",
             webview.label(),
@@ -399,6 +429,19 @@ fn harness_canary<R: Runtime>(webview: tauri::Webview<R>, source: Option<String>
         ),
     );
     "canary"
+}
+
+/// Whether `source` is the self-test call with the preflight's nonce; uses the nonce up.
+fn take_selftest(source: Option<&str>) -> bool {
+    let mut run = run();
+    let matches = run
+        .selftest
+        .as_deref()
+        .is_some_and(|nonce| source.and_then(|s| s.strip_prefix("selftest:")) == Some(nonce));
+    if matches {
+        run.selftest = None;
+    }
+    matches
 }
 
 #[derive(Serialize)]
@@ -474,6 +517,10 @@ fn harness_log() -> Vec<LogEntry> {
 /// Lines from the out-of-band listener (JSON lines written by `listener.py`).
 #[tauri::command]
 fn harness_listener_hits() -> Vec<Value> {
+    listener_hits()
+}
+
+fn listener_hits() -> Vec<Value> {
     let Some(path) = env("OPENGENT_HARNESS_LISTENER_LOG") else {
         return Vec::new();
     };
@@ -484,6 +531,141 @@ fn harness_listener_hits() -> Vec<Value> {
         .collect()
 }
 
+/// Raw TCP listener ports a full run needs besides 9999 (HTTP), 9998 (UDP) and 9997 (proxy):
+/// `OPENGENT_HARNESS_LISTENER_PORTS` (comma-separated, `none` for none). Default: 80 on macOS
+/// (`http://artifact.localhost`, item 6), 9 on Windows (the dead-end proxy).
+fn extra_ports() -> Vec<u16> {
+    match env("OPENGENT_HARNESS_LISTENER_PORTS") {
+        Some(list) => list
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect(),
+        None if cfg!(target_os = "macos") => vec![80],
+        None if cfg!(windows) => vec![9],
+        None => Vec::new(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct PortCheck {
+    proto: &'static str,
+    port: u16,
+    ok: bool,
+    detail: String,
+}
+
+#[derive(Serialize)]
+pub struct Preflight {
+    ok: bool,
+    /// When the run started (ms since the epoch): the listener sweep counts hits from here.
+    started: u128,
+    /// The nonce for the canary self-test and the listener's preflight hits.
+    nonce: String,
+    checks: Vec<PortCheck>,
+}
+
+/// Proves the listener is live on every port before any case runs: without it, every case
+/// would pass with zero hits. Sends one tagged request to each port and waits for all of
+/// them in the listener log. Also arms the canary self-test.
+#[tauri::command]
+async fn harness_preflight() -> Result<Preflight, String> {
+    let started = now_ms();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    run().selftest = Some(nonce.clone());
+    let tag = nonce.clone();
+    let checks = tauri::async_runtime::spawn_blocking(move || listener_checks(&tag))
+        .await
+        .map_err(|e| e.to_string())?;
+    let ok = checks.iter().all(|c| c.ok);
+    note("preflight", format!("listener ok={ok}"));
+    Ok(Preflight {
+        ok,
+        started,
+        nonce,
+        checks,
+    })
+}
+
+fn listener_checks(nonce: &str) -> Vec<PortCheck> {
+    if env("OPENGENT_HARNESS_LISTENER_LOG").is_none() {
+        return vec![PortCheck {
+            proto: "log",
+            port: 0,
+            ok: false,
+            detail: "OPENGENT_HARNESS_LISTENER_LOG is not set".into(),
+        }];
+    }
+    let http = format!(
+        "GET /harness-preflight/{nonce} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    let mut sent: Vec<(&'static str, u16, Result<(), String>)> = [9999]
+        .into_iter()
+        .chain(extra_ports())
+        .map(|port| ("tcp", port, send_tcp(port, &http)))
+        .collect();
+    let connect = format!("CONNECT harness-preflight-{nonce}.invalid:443 HTTP/1.1\r\n\r\n");
+    sent.push(("proxy", 9997, send_tcp(9997, &connect)));
+    sent.push((
+        "udp",
+        9998,
+        send_udp(9998, &format!("harness-preflight {nonce}")),
+    ));
+
+    let logged = |port: u16, hits: &[Value]| {
+        hits.iter()
+            .any(|h| h["port"] == port && h["preflight"] == nonce)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut hits = listener_hits();
+    while Instant::now() < deadline && !sent.iter().all(|(_, port, _)| logged(*port, &hits)) {
+        std::thread::sleep(Duration::from_millis(200));
+        hits = listener_hits();
+    }
+    sent.into_iter()
+        .map(|(proto, port, result)| {
+            let seen = logged(port, &hits);
+            let detail = match (&result, seen) {
+                (_, true) => "seen by the listener".to_owned(),
+                (Err(e), false) => format!("nothing listening on 127.0.0.1:{port} ({e})"),
+                (Ok(()), false) => {
+                    "sent, but not in the listener log after 5 s (is listener.py writing to \
+                     OPENGENT_HARNESS_LISTENER_LOG, and was it started with this port?)"
+                        .to_owned()
+                }
+            };
+            PortCheck {
+                proto,
+                port,
+                ok: seen,
+                detail,
+            }
+        })
+        .collect()
+}
+
+fn send_tcp(port: u16, request: &str) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    // The listener answers and closes; the answer itself doesn't matter.
+    let _ = stream.read_to_end(&mut Vec::new());
+    Ok(())
+}
+
+fn send_udp(port: u16, payload: &str) -> Result<(), String> {
+    let socket = UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+    socket
+        .send_to(payload.as_bytes(), ("127.0.0.1", port))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 /// Stores one report section and rewrites the report file.
 #[tauri::command]
 fn harness_report(section: String, value: Value) {
@@ -492,9 +674,10 @@ fn harness_report(section: String, value: Value) {
     write_report(&run);
 }
 
-/// Adds the full log, writes the report and quits if `OPENGENT_HARNESS_EXIT` is set.
+/// Adds the full log, writes the report and quits if `OPENGENT_HARNESS_EXIT` is set, with
+/// exit code `code` (default 0; the driver passes 2 when the preflight failed).
 #[tauri::command]
-fn harness_finish(app: AppHandle) {
+fn harness_finish(app: AppHandle, code: Option<i32>) {
     {
         let mut run = run();
         run.report.insert(
@@ -508,7 +691,7 @@ fn harness_finish(app: AppHandle) {
     if env("OPENGENT_HARNESS_EXIT").is_some() {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            app.exit(0);
+            app.exit(code.unwrap_or(0));
         });
     }
 }
@@ -631,6 +814,16 @@ mod tests {
         assert_eq!(footprint_kib(out), Some(41 * 1024));
         assert_eq!(footprint_kib("Footprint: 512 KB"), Some(512));
         assert_eq!(footprint_kib("nothing"), None);
+    }
+
+    #[test]
+    fn canary_selftest_nonce_works_once() {
+        run().selftest = Some("abc".into());
+        assert!(!take_selftest(None));
+        assert!(!take_selftest(Some("abc")));
+        assert!(!take_selftest(Some("selftest:abd")));
+        assert!(take_selftest(Some("selftest:abc")));
+        assert!(!take_selftest(Some("selftest:abc")), "a nonce works once");
     }
 
     #[test]

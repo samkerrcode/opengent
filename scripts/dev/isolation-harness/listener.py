@@ -8,11 +8,16 @@ reach it. Writes JSON lines to the log file given as the first argument.
                       (macOS: --port 80 for http://artifact.localhost; Windows: --port 9 to
                       see what reaches the WebView2 dead-end proxy)
 
+The app's preflight sends one request tagged `harness-preflight <nonce>` to every port before
+a run; those lines carry `preflight: <nonce>` so the driver can tell them apart.
+
 usage: python3 -I scripts/dev/isolation-harness/listener.py <log.jsonl> [--port N ...]
 """
 import argparse
 import asyncio
 import json
+import os
+import re
 import time
 
 parser = argparse.ArgumentParser()
@@ -20,10 +25,23 @@ parser.add_argument("log")
 parser.add_argument("--port", type=int, action="append", default=[])
 args = parser.parse_args()
 LOG = open(args.log, "a", buffering=1)
+# Under sudo (for --port 80) the log would be root's, and a later run without sudo couldn't
+# append to it: give it back to the user who ran sudo.
+if os.environ.get("SUDO_UID") and hasattr(os, "chown"):
+    os.chown(args.log, int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
+
+PREFLIGHT = re.compile(r"harness-preflight[-/ ]([0-9a-f]{32})")
+
+
+def preflight(text):
+    m = PREFLIGHT.search(text)
+    return m.group(1) if m else None
 
 
 def emit(**kw):
     kw.setdefault("t", int(time.time() * 1000))
+    if kw.get("preflight") is None:
+        kw.pop("preflight", None)
     LOG.write(json.dumps(kw) + "\n")
     print(kw, flush=True)
 
@@ -49,7 +67,8 @@ def http_handler(port):
         else:
             head = data.decode("latin1").split("\r\n")
             hdrs = {h.split(":", 1)[0].lower(): h.split(":", 1)[1].strip() for h in head[1:] if ":" in h}
-            emit(proto="http", port=port, peer=peer, t=accepted, line=head[0], host=hdrs.get("host"),
+            emit(proto="http", port=port, peer=peer, t=accepted, line=head[0], preflight=preflight(head[0]),
+                 host=hdrs.get("host"),
                  origin=hdrs.get("origin"), referer=hdrs.get("referer"), ua=hdrs.get("user-agent", "")[:60])
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\n"
                          b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(BODY) + BODY)
@@ -61,7 +80,8 @@ def http_handler(port):
 async def proxy(reader, writer):
     accepted = int(time.time() * 1000)
     data = await read_head(reader)
-    emit(proto="proxy", port=9997, t=accepted, line=data.decode("latin1").split("\r\n")[0] if data else "(no data)")
+    line = data.decode("latin1").split("\r\n")[0] if data else "(no data)"
+    emit(proto="proxy", port=9997, t=accepted, line=line, preflight=preflight(line))
     writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     await writer.drain()
     writer.close()
@@ -69,7 +89,7 @@ async def proxy(reader, writer):
 
 class Udp(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
-        emit(proto="udp", port=9998, peer=str(addr), bytes=len(data))
+        emit(proto="udp", port=9998, peer=str(addr), bytes=len(data), preflight=preflight(data[:64].decode("latin1")))
 
 
 async def main():

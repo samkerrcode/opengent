@@ -14,8 +14,9 @@ or reopen a channel.
 
 The hostile pages in `pages/` are stored as real `canvas.v1` artifacts and started through
 the shipped path: `canvas::mint` returns a token URL, the shipped `artifact` scheme serves it
-with the shipped artifact CSP, the frame is `sandbox="allow-scripts"` like the canvas card,
-and every frame is stopped with the shipped `revoke_canvas_token`. A run therefore tests the
+with the shipped artifact CSP, the frame has the canvas card's own attributes (`CANVAS_FRAME`
+in `src/features/artifacts/canvas/frame.ts`: `sandbox="allow-scripts"`, no referrer), and
+every frame is stopped with the shipped `revoke_canvas_token`. A run therefore tests the
 code that ships. The harness only adds, behind the dev-only `isolation-harness` cargo feature
 and the `VITE_ISOLATION_HARNESS=1` frontend flag (a normal build contains none of it):
 
@@ -33,6 +34,20 @@ and the `VITE_ISOLATION_HARNESS=1` frontend flag (a normal build contains none o
 A probe result is what the page itself saw; the **listener log and the canary are the ground
 truth**. With the artifact CSP on, any listener hit or canary call is a failure.
 
+Zero hits only mean something if the listener and the canary were working, so a full run
+proves both first and checks the whole run at the end:
+
+- **Preflight.** Before any case, the app sends one request tagged with a one-time nonce to
+  every listener port (TCP 9999, UDP 9998, proxy 9997, plus 80 on macOS and 9 on Windows;
+  see `OPENGENT_HARNESS_LISTENER_PORTS`) and waits for each in the listener log. The driver
+  then calls `harness_canary` itself with that nonce, which is recorded as
+  `CANARY-SELFTEST`, not as a canary hit. If anything is missing, the run stops with exit
+  code 2 and the report's `preflight` section says which port.
+- **Sweep.** Each case claims the listener hits inside its own time window. At the end the
+  driver waits out the listener's 3 s read timeout, collects every hit since the preflight
+  and reports the ones no case claimed (`listenerSweep`). `summarize.py` names the case each
+  one most likely came from, and flags it `LEAK?` if that case had the artifact CSP on.
+
 ## Getting a harness build
 
 | Build | How | Use for |
@@ -47,6 +62,12 @@ ships on a newer macOS.
 
 CI artifacts on this public repository can be downloaded by any signed-in GitHub user. The
 harness build holds nothing secret, but delete the artifact from the run page when you're done.
+
+A harness build has the real app's name and bundle id, so it refuses to start unless
+`OPENGENT_DATA_DIR` is set (it shows a startup error instead). The run scripts set a fresh
+scratch folder per run; set one yourself if you start it any other way. Release builds are
+checked for the harness by `scripts/check-no-harness.mjs` (in the release workflow and CI's
+release build), which fails if the canary or the driver is in the binary or `dist/`.
 
 Unpack the macOS build where you'll run it, and clear the quarantine flag (the build is
 unsigned):
@@ -65,7 +86,9 @@ A full run takes about five minutes.
 **macOS**
 
 ```sh
-# terminal 1: sudo only for --port 80 (http://artifact.localhost); without it, drop --port 80
+# terminal 1: sudo only for --port 80 (http://artifact.localhost). Without sudo, drop
+# --port 80 and run with OPENGENT_HARNESS_LISTENER_PORTS=none, or the preflight fails.
+# Under sudo the listener gives its log back to you, so later runs without sudo can append.
 sudo python3 -I scripts/dev/isolation-harness/listener.py harness-runs/listener.jsonl --port 80
 # terminal 2
 scripts/dev/isolation-harness/run.sh mac-rel                                  # local release build
@@ -99,7 +122,9 @@ The run scripts set the first group.
 | `OPENGENT_HARNESS_AUTORUN=1` | Run on start |
 | `OPENGENT_HARNESS_EXIT=1` | Quit once the report is written |
 | `OPENGENT_HARNESS_REPORT=<file>` | Where the JSON report goes (rewritten after every section) |
+| `OPENGENT_DATA_DIR=<folder>` | Scratch data root. Required: a harness build won't start without it |
 | `OPENGENT_HARNESS_LISTENER_LOG=<file>` | The listener's log, read into the report |
+| `OPENGENT_HARNESS_LISTENER_PORTS` | Extra raw TCP listener ports the preflight requires, comma-separated (default `80` on macOS, `9` on Windows; `none` for none) |
 | `OPENGENT_HARNESS_MODE` | `full` (default), `status` (report the startup check and quit), `resilience` (item 9) |
 | `OPENGENT_HARNESS_STEPS` | Resilience: which steps to run, in order (default `loop,bomb`). Run them one at a time where a step can hang the app |
 | `OPENGENT_HARNESS_HANG_SECS` | Resilience: how long the app page may stop answering before the run is recorded as hung (default 90) |
@@ -149,6 +174,23 @@ OPENGENT_HARNESS_MODE=resilience OPENGENT_HARNESS_STEPS=bomb scripts/dev/isolati
 The bomb grows until the OS kills the web content process: close other memory-hungry apps
 first. On macOS the app page shares that process with the canvas, so a loop that WebKit never
 stops shows up as `HUNG` after `OPENGENT_HARNESS_HANG_SECS`.
+
+## What a run can't see
+
+- **DNS-only leaks.** The listener sees connections, not name lookups. A `dns-prefetch`, or a
+  navigation cancelled after its lookup, leaves no hit. On macOS nothing in the harness
+  observes lookups; to check one by hand, watch `sudo tcpdump -i any -n port 53` during the
+  run.
+- **Cases that need the internet.** `iframe-remote-dns` (probe) and `anchor-blank-dns` (nav)
+  use `*.127.0.0.1.nip.io`, which resolves to the listener only if public DNS works. Offline,
+  they show no hit whatever the hardening does.
+- **Remote targets.** `location-remote-https` navigates to `https://example.com`, which the
+  listener can't see. If the frame navigates, the verdict is `navigated (not observable)`,
+  not a pass.
+- **Windows.** The Windows paths (`run.ps1`, the WebView2 memory reading, `-ProxyVariants`)
+  have been compiled on CI but not yet run. Expect fixes after the first Windows 11 run.
+
+Record these limits with the matrix on #54.
 
 ## macOS 14+ (including macOS 26)
 

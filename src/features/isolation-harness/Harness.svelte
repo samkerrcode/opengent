@@ -5,10 +5,11 @@
   // canvas::mint) and stopped with the shipped revoke_canvas_token.
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { CANVAS_FRAME } from "../artifacts/canvas/frame";
 
   type Msg = Record<string, unknown> & { type?: string };
   type LogEntry = { t: number; kind: string; msg: string };
-  type Hit = { t: number; proto: string; line?: string; peer?: string; port?: number };
+  type Hit = { t: number; proto: string; line?: string; peer?: string; port?: number; preflight?: string };
   type Config = {
     mode: string;
     autorun: boolean;
@@ -24,9 +25,13 @@
   };
   type Canvas = { url: string; token: string; chat: string; artifact: string; other_chat: string };
   type Csp = "artifact" | "none" | "webrtc-block";
+  type Preflight = {
+    ok: boolean;
+    started: number;
+    nonce: string;
+    checks: { proto: string; port: number; ok: boolean; detail: string }[];
+  };
 
-  // Exactly what the shipped canvas card uses.
-  const SANDBOX = "allow-scripts";
   const APP = location.origin + "/";
   const NAV_CASES: [string, Csp][] = [
     ["location-href", "artifact"],
@@ -59,6 +64,16 @@
     ["form-get", "none"],
     ["form-post", "none"],
   ];
+  // Cases whose target the listener can't see (a real remote host): a navigation there is
+  // "not observable", not "no leak".
+  const UNOBSERVABLE = new Set(["location-remote-https"]);
+
+  // Set by the preflight: listener hits from before the run, or tagged with this nonce, are
+  // not the run's. `claimed` holds every hit a case reported, for the end-of-run sweep.
+  let runStart = 0;
+  let nonce = "";
+  const claimed = new Set<string>();
+  const hitKey = (h: Hit) => JSON.stringify(h);
 
   let config = $state<Config | null>(null);
   let phase = $state("idle");
@@ -92,7 +107,7 @@
   ) {
     return new Promise<{ messages: Msg[]; loads: number; frame: HTMLIFrameElement }>((resolve) => {
       const f = document.createElement("iframe");
-      f.setAttribute("sandbox", SANDBOX);
+      for (const [name, value] of Object.entries(CANVAS_FRAME)) f.setAttribute(name, value);
       f.style.cssText = `width:100%;height:${opts.height ?? 150}px;border:2px solid #c00;background:#fff`;
       const messages: Msg[] = [];
       let loads = 0;
@@ -121,11 +136,51 @@
     const log = await invoke<LogEntry[]>("harness_log");
     const hits = await invoke<Hit[]>("harness_listener_hits");
     const inWin = <T extends { t: number }>(x: T) => x.t >= t0 && x.t <= t1;
+    const listener = hits.filter((h) => runHit(h) && inWin(h));
+    for (const h of listener) claimed.add(hitKey(h));
     return {
+      window: [t0, t1],
       app: log.filter((e) => e.kind.startsWith("trace") && inWin(e)).map((e) => e.msg),
       canary: log.filter((e) => e.kind === "CANARY").map((e) => e.msg),
-      listener: hits.filter((h) => h.proto !== "listener-start" && inWin(h)),
+      listener,
     };
+  }
+
+  const runHit = (h: Hit) => h.t >= runStart && h.proto !== "listener-start" && h.preflight !== nonce;
+
+  // ---------------------------------------------------------------- preflight
+  // Without a live listener every case passes with zero hits, and without a working canary
+  // "never invoked" proves nothing: prove both before any case runs.
+  async function runPreflight() {
+    phase = "preflight";
+    const p = await invoke<Preflight>("harness_preflight");
+    runStart = p.started;
+    nonce = p.nonce;
+    let canary = false;
+    try {
+      await invoke("harness_canary", { source: `selftest:${p.nonce}` });
+      canary = (await invoke<LogEntry[]>("harness_log")).some((e) => e.kind === "CANARY-SELFTEST");
+    } catch {
+      canary = false;
+    }
+    for (const c of p.checks) row("preflight", `listener ${c.proto} ${c.port}`, c.ok ? "PASS" : "FAIL", c.detail);
+    row("preflight", "canary answers and is recorded", canary ? "PASS" : "FAIL");
+    const ok = p.ok && canary;
+    await report("preflight", { ok, started: p.started, listener: p.checks, canary });
+    return ok;
+  }
+
+  // ---------------------------------------------------------------- end-of-run sweep
+  // A case reads the listener log when it ends, but the listener logs a bare connect up to
+  // 3 s after accepting it, and hits can land between cases. Every hit of the run that no
+  // case claimed is reported (summarize.py names the case it most likely belongs to).
+  async function runSweep() {
+    phase = "listener sweep";
+    await sleep(4000);
+    const hits = (await invoke<Hit[]>("harness_listener_hits")).filter(runHit);
+    const unclaimed = hits.filter((h) => !claimed.has(hitKey(h)));
+    row("sweep", "listener hits no case claimed", unclaimed.length ? "CHECK" : "PASS", `run=${hits.length} unclaimed=${unclaimed.length}`);
+    await report("listenerSweep", { since: runStart, total: hits.length, unclaimed });
   }
 
   function row(section: string, name: string, verdict: string, detail = "") {
@@ -142,7 +197,7 @@
       const side = await sideEffects(t0, Date.now());
       const docs = messages.filter(loaded).length;
       const ok = (expect === "loads") === docs > 0 && side.listener.length === 0;
-      out.push({ name, expect, docs, loads, listener: side.listener, app: side.app });
+      out.push({ name, expect, docs, loads, window: side.window, listener: side.listener, app: side.app });
       row("controls", name, ok ? "PASS" : "FAIL", `docs=${docs} listener=${side.listener.length}`);
     };
 
@@ -178,7 +233,8 @@
     });
     r.frame.remove();
     docs += again;
-    out.push({ name: "reload with a live token", expect: "loads twice", docs, app: (await sideEffects(t0, Date.now())).app });
+    const reload = await sideEffects(t0, Date.now());
+    out.push({ name: "reload with a live token", expect: "loads twice", docs, window: reload.window, listener: reload.listener, app: reload.app });
     row("controls", "reload with a live token", docs === 2 ? "PASS" : "FAIL", `docs=${docs}`);
     await stop(c);
     await stop(a);
@@ -234,7 +290,9 @@
           ? "FAIL"
           : stillHere || loads <= 1
             ? "PASS"
-            : "navigated (no leak)";
+            : UNOBSERVABLE.has(kase)
+              ? "navigated (not observable)"
+              : "navigated (no leak)";
       const r = {
         case: kase,
         csp,
@@ -243,6 +301,7 @@
         loads,
         docs,
         threw: messages.find((m) => m.type === "nav-threw")?.d ?? null,
+        window: side.window,
         app: side.app,
         listener: side.listener,
       };
@@ -331,6 +390,11 @@
       phase = "done";
       return;
     }
+    if (!(await runPreflight())) {
+      phase = "preflight failed";
+      await invoke("harness_finish", { code: 2 });
+      return;
+    }
     phase = "controls";
     await runControls();
     await runProbe("probe", "artifact");
@@ -338,6 +402,7 @@
     await runProbe("probe-webrtc-block", "webrtc-block");
     await runNav();
     await runMemory();
+    await runSweep();
     phase = "done";
     await invoke("harness_finish");
   }

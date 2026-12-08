@@ -15,6 +15,15 @@ print("main CSP:", cfg.get("cspMain"))
 
 BAD = ("LEAK", "RAN", "REACHABLE", "LOADED")
 
+if "preflight" in r:
+    pf = r["preflight"]
+    print("\n== preflight:", "PASS" if pf["ok"] else "FAIL (the run stopped here; no case ran)")
+    for c in pf["listener"]:
+        print(f" {'  ' if c['ok'] else '!!'}listener {c['proto']:5} {c['port']:5} {c['detail']}")
+    print(f" {'  ' if pf['canary'] else '!!'}canary answers and is recorded: {pf['canary']}")
+elif cfg.get("mode") == "full" and (cfg.get("isolation") or {}).get("enforced"):
+    print("\n!! no preflight: the listener and canary were never proven live")
+
 if "controls" in r:
     print("\n== controls (item 7, frame-src)")
     for c in r["controls"]:
@@ -52,6 +61,28 @@ if "resilience" in r or "resilienceHang" in r:
         print(f" {k:5} {v.get('verdict')} {({x: y for x, y in v.items() if x not in ('verdict', 'log', 'messages')})}")
     if "resilienceHang" in r:
         print(" HUNG:", r["resilienceHang"]["detail"], r["resilienceHang"]["state"])
+
+if "listenerSweep" in r:
+    sw = r["listenerSweep"]
+    # Case windows, to name the case an unclaimed hit most likely belongs to (its t is the
+    # listener's accept time).
+    windows = [(f"controls: {c['name']}", "artifact", c["window"]) for c in r.get("controls", []) if "window" in c]
+    windows += [(k, r[k]["csp"], r[k]["side"]["window"]) for k in r if k.startswith("probe:") and "window" in r[k]["side"]]
+    windows += [(f"nav: {n['case']}", n["csp"], n["window"]) for n in r.get("nav", []) if "window" in n]
+    windows.sort(key=lambda w: w[2][0])
+
+    def owner(t):
+        before = [w for w in windows if w[2][0] <= t]
+        if not before:
+            return "before the first case", None
+        name, csp, (t0, t1) = before[-1]
+        return (f"during {name}" if t <= t1 else f"after {name} (+{t - t1} ms)"), csp
+
+    print(f"\n== listener sweep: {sw['total']} hits in the run, {len(sw['unclaimed'])} claimed by no case")
+    for h in sw["unclaimed"]:
+        where, csp = owner(h["t"])
+        flag = "LEAK?" if csp in ("artifact", "webrtc-block") else "     "
+        print(f" {flag} {h['proto']:16} port={h.get('port')} {(h.get('line') or '')[:60]:60} {where}")
 
 canary = [e for e in r.get("fullLog", []) if e["kind"] == "CANARY"]
 print("\n== canary over the whole run:", "NEVER INVOKED" if not canary else canary)

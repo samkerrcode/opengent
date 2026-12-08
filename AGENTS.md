@@ -110,8 +110,11 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   feature (the driver in `src/features/isolation-harness/` only with `VITE_ISOLATION_HARNESS=1`). Its pages
   (`scripts/dev/isolation-harness/pages/`) are stored as real canvases and started through `canvas::mint`, so a run
   tests the shipped scheme, CSP and guard. Hooks into shipped code are `#[cfg(feature = "isolation-harness")]` only
-  (command routing, tracing, the scheme's CSP, the macOS SPI checks). Re-run it on Tauri/wry bumps and new macOS
-  majors; see its README.
+  (command routing, tracing, the scheme's CSP, the macOS SPI checks, the startup refusal without `OPENGENT_DATA_DIR`).
+  The driver's frames use the card's `CANVAS_FRAME` (`src/features/artifacts/canvas/frame.ts`). A full run starts
+  with a preflight (listener ports and the canary must be live) and ends with a sweep of unclaimed listener hits.
+  `scripts/check-no-harness.mjs` fails a release build (release workflow, CI `release-build`) that contains it.
+  Re-run it on Tauri/wry bumps and new macOS majors; see its README.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
   First-party arg parsing, no new deps. It shares the data root with a running app: every host opens the database with
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need

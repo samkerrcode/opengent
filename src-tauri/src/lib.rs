@@ -179,6 +179,8 @@ fn handler(
 /// Opens the app's state and its main window. On an error nothing has been managed yet and no
 /// window is left open; the caller reports it (see `startup`).
 fn start(app: &mut tauri::App) -> Result<(), StartupError> {
+    #[cfg(feature = "isolation-harness")]
+    harness::require_scratch_data_root()?;
     #[cfg(target_os = "macos")]
     install_menu(app).map_err(StartupError::new)?;
     let isolation = isolation::Isolation::default();

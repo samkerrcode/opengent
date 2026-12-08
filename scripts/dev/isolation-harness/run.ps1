@@ -52,6 +52,9 @@ function Invoke-Run([string] $RunName, [string] $RunMode, [string] $ExtraArgs) {
         -RedirectStandardError $log -RedirectStandardOutput "$log.stdout"
     }
     if (-not $p.WaitForExit($TimeoutSec * 1000)) { $p.Kill($true); Write-Host "TIMEOUT" }
+    elseif ($p.ExitCode -eq 2) {
+      Write-Host "PREFLIGHT FAILED: the listener or the canary wasn't live, so no case ran (see the summary)"
+    }
   } finally { Pop-Location }
   $ok = Test-Path $env:OPENGENT_HARNESS_REPORT
   Write-Host "$RunName report=$ok"

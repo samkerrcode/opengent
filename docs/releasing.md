@@ -189,7 +189,9 @@ maintainers only), download the assets and check:
   with **Actions → Isolation harness build** from the release commit. At minimum, the app
   launches and a `status` run reports isolation enforced, or source-only with a reason. A new
   WebKit or WebView2 can remove an SPI the hardening relies on (canvases then fall back to
-  source-only) or reopen a channel
+  source-only) or reopen a channel. A full run that stops at the preflight (exit code 2)
+  hasn't tested anything: start the listener and run it again. The release workflow's
+  *No isolation harness in the build* step must have passed
 - [ ] the app reports the expected version; existing `~/.opengent` data opens
 - [ ] `SHA256SUMS.txt` matches the downloaded files
 - [ ] the generated notes read correctly
