@@ -37,6 +37,9 @@ under *Unreleased*.
   Nothing runs until you click, and only one canvas runs at a time. Where the app can't
   confirm its window is locked down, a canvas shows only its source, with the reason;
   *Settings → General → About* shows this as **Canvas isolation**.
+  On macOS, a canvas stuck in a loop no longer freezes the app for good: when the window
+  stops answering for 10 seconds while a canvas runs, the app restarts the window's web
+  process and reloads it with every canvas stopped.
 - **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
   commands read only system locations (not the machine's data among them, such as
   `/Library/Preferences` or Homebrew's `var` and `etc`), the workspace and granted folders,

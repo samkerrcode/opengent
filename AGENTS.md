@@ -96,7 +96,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `guard.rs` is also the one table of each platform's scheme forms (`app_origin`, `artifact_origin`).
   `IsolationStatus` (`get_isolation_status`) is confirmed once at startup; anything unconfirmed is `Unavailable` and
   model-authored HTML must not run. `Isolation::current()` never waits (use it on request paths, never `status()`);
-  `revoke` and a renderer crash run the `on_frames_reset` hooks.
+  `revoke` and a renderer crash run the `on_frames_reset` hooks. macOS: a canvas shares the app page's web content
+  process, so `watch_for_hangs` pings the page (`evaluateJavaScript`) while a canvas token is live and ends the process
+  (`_killWebContentProcess`, feature-detected; missing = logged, status unaffected) after `watchdog::HANG_AFTER`
+  without a prompt answer; the crash path then reloads the page. The decision is the pure `watchdog::Liveness`.
 - `src-tauri/src/canvas` – the `artifact` URI scheme and canvas tokens. `mint_canvas_token` (isolation enforced, the
   artifact is that chat's `canvas.v1`) returns `{url, token}`; the scheme serves only
   `GET artifact://localhost/<chat>/<artifact>/<token>` (wry hands Windows' `http://artifact.localhost` over in that

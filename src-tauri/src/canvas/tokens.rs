@@ -163,6 +163,13 @@ impl CanvasTokens {
         before - table.len()
     }
 
+    /// Whether a canvas may be running: some token hasn't been revoked. A token past
+    /// [`MAX_AGE`] counts until it is pruned, since its frame may still run.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn any_granted(&self) -> bool {
+        !lock(&self.table).is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn live_count(&self) -> usize {
         lock(&self.table).len()

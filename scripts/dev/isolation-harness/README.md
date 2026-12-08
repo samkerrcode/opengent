@@ -172,8 +172,16 @@ OPENGENT_HARNESS_MODE=resilience OPENGENT_HARNESS_STEPS=bomb scripts/dev/isolati
 ```
 
 The bomb grows until the OS kills the web content process: close other memory-hungry apps
-first. On macOS the app page shares that process with the canvas, so a loop that WebKit never
-stops shows up as `HUNG` after `OPENGENT_HARNESS_HANG_SECS`.
+first. On macOS the app page shares that process with the canvas, and WebKit never stops a
+busy one: the app's watchdog (`isolation::watch_for_hangs`, #177) ends it once the page
+hasn't answered for 10 s, so the loop step should read `RECOVERED` after about 10–15 s,
+with `the app page stopped answering…` and `web content process ended…` in its log. `HUNG`
+after `OPENGENT_HARNESS_HANG_SECS` means the watchdog didn't act (for example, the
+`_killWebContentProcess` SPI is missing: the app logs that at startup).
+
+To check that a missing SPI only takes this recovery away (canvases still run), start a
+`status` run with `OPENGENT_HARNESS_MISSING=_killWebContentProcess`: `config.isolation`
+stays enforced and the app's stderr says the hang can't be stopped.
 
 ## What a run can't see
 
