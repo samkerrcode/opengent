@@ -71,6 +71,7 @@ const BASE: &str = r#"(version 1)
   (literal "/tmp")
   (literal "/var")
   (literal "/private/var/db/xcode_select_link")
+  (literal "/private/var/select/developer_dir")
   (literal "/private/var/select/sh"))
 
 ; Devices.
@@ -129,6 +130,8 @@ const BASE: &str = r#"(version 1)
 ; Except Xcode's license record: with Xcode installed, Apple's tool shims (`/usr/bin/git`, `cc`)
 ; refuse to run unless they can read that the license was accepted.
 (allow file-read* (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))
+; And Homebrew git's system-wide settings: git stops when it can't read them.
+(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/git(config|attributes)$"))
 
 ; User and group names (getpwuid, whoami). No other service: no LaunchServices, Apple events,
 ; pasteboard, keychain, preferences or DNS.
@@ -1120,13 +1123,31 @@ mod tests {
         }
     }
 
-    /// Apple's tool shims check Xcode's license record when Xcode is installed.
+    /// Git runs and reads its settings: Apple's (its shim checks Xcode's license record and
+    /// the developer folder `xcode-select` chose) and, where installed, Homebrew's (it stops
+    /// when it can't read its system-wide `gitconfig`).
     #[tokio::test]
-    async fn apples_git_runs() {
+    async fn git_runs() {
         let h = Host::new();
-        let (exit, output) = h.run("/usr/bin/git --version").await;
-        assert_eq!(exit, Exit::Code(0), "{output}");
-        assert!(output.contains("git version"), "{output}");
+        for git in [
+            "/usr/bin/git",
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+        ] {
+            if !Path::new(git).is_file() {
+                continue;
+            }
+            let (exit, output) = h
+                .run(&format!(
+                    "{git} --version && {git} config --list >/dev/null && echo read"
+                ))
+                .await;
+            assert_eq!(exit, Exit::Code(0), "{git}: {output}");
+            assert!(
+                output.contains("git version") && output.trim_end().ends_with("read"),
+                "{git}: {output}"
+            );
+        }
     }
 
     #[test]

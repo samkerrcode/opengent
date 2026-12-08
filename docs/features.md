@@ -614,7 +614,8 @@ rather than software are refused as well: `/Library/Application Support`,
 `/Library/Keychains`, and Homebrew's `etc` and `var` (`/opt/homebrew/…` and `/usr/local/…`:
 service configuration and data, such as a local database's files). A folder you grant inside
 one of them is still allowed (Xcode's license record in `/Library/Preferences` is readable, so
-`/usr/bin/git` and the other tool shims work when Xcode is installed). Every process a command starts stays inside the same sandbox, also
+`/usr/bin/git` and the other tool shims work when Xcode is installed, and so are Homebrew git's
+system-wide `gitconfig` and `gitattributes`). Every process a command starts stays inside the same sandbox, also
 after it exits. Of the folders above the workspace and granted folders, a command can see
 only the folders themselves (as `pwd` and `realpath` need), not what's in them.
 
