@@ -3,12 +3,18 @@
 //! unavailable, while the window is still built so the app keeps working.
 //!
 //! The private SPIs rule out Mac App Store distribution (not a concern for the `.dmg`).
+//!
+//! Also the two calls the hang watchdog (`watchdog`) makes on the live webview: a ping
+//! (`evaluateJavaScript:completionHandler:`) and ending the web content process
+//! (`_killWebContentProcess`, an SPI present since macOS 10.11 and feature-detected).
 
 use std::ffi::c_void;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2_foundation::{NSError, NSString};
 use objc2_web_kit::{WKPreferences, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 
 /// Identifies the data store installed by [`configuration`], to find it again on the live
@@ -129,6 +135,53 @@ pub unsafe fn verify(webview: *mut c_void, store: StoreId) -> Result<(), String>
         return Err("the webview is not using the hardened data store".into());
     }
     check_preferences(&configuration.preferences())
+}
+
+/// The SPI that ends a webview's web content process.
+fn kill_selector() -> Sel {
+    sel!(_killWebContentProcess)
+}
+
+/// Whether `webview` can end its web content process (the watchdog's recovery).
+///
+/// # Safety
+/// `webview` must be wry's live `WKWebView`, and this must run on the main thread.
+pub unsafe fn can_kill(webview: *mut c_void) -> bool {
+    webview
+        .cast::<WKWebView>()
+        .as_ref()
+        .is_some_and(|w| responds(w.respondsToSelector(kill_selector()), kill_selector()))
+}
+
+/// Evaluates a trivial script in the app page; `answered` runs (on the main thread) once the
+/// page's main thread has run it, or WebKit gave up on it (an error still means the web
+/// content process answered, or ended). Returns whether the ping was sent.
+///
+/// # Safety
+/// `webview` must be wry's live `WKWebView`, and this must run on the main thread.
+pub unsafe fn ping(webview: *mut c_void, answered: impl Fn() + 'static) -> bool {
+    let Some(webview) = webview.cast::<WKWebView>().as_ref() else {
+        return false;
+    };
+    let script = NSString::from_str("0");
+    let done = RcBlock::new(move |_: *mut AnyObject, _: *mut NSError| answered());
+    webview.evaluateJavaScript_completionHandler(&script, Some(&done));
+    true
+}
+
+/// Ends the web content process of `webview`, taking the app page and every frame with it.
+/// WebKit then reports the termination to the navigation delegate (the crash path reloads
+/// the page). Returns whether it was ended.
+///
+/// # Safety
+/// `webview` must be wry's live `WKWebView`, and this must run on the main thread.
+pub unsafe fn kill(webview: *mut c_void) -> bool {
+    if !can_kill(webview) {
+        return false;
+    }
+    let webview = &*webview.cast::<WKWebView>();
+    let _: () = msg_send![webview, _killWebContentProcess];
+    true
 }
 
 unsafe fn check_preferences(preferences: &WKPreferences) -> Result<(), String> {

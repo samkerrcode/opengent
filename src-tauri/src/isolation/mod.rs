@@ -23,10 +23,16 @@
 //! page is then reloaded; it keeps no state across a reload, so nothing a frame was running
 //! starts again. A page that keeps crashing is reloaded at most [`MAX_CRASH_RELOADS`] times
 //! within [`CRASH_WINDOW`], so a renderer that crashes on load doesn't reload forever.
+//!
+//! On macOS a busy frame never ends that process: a canvas stuck in a loop blocks the app
+//! page's main thread for good. While a canvas runs, [`watch_for_hangs`] pings the page and
+//! ends its process when it stops answering, which hands over to the same crash path.
 
 mod guard;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod watchdog;
 #[cfg(windows)]
 mod webview2;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -292,6 +298,94 @@ pub fn on_content_process_terminated(webview: &tauri::Webview) {
         tracing::error!(label = webview.label(), error = %err, "could not reload the app page");
     }
 }
+
+/// Watches the app page for a hang while `active` says a canvas runs, and ends its web
+/// content process when it stops answering (see `watchdog`); the crash path then reloads it
+/// with every canvas stopped. Needs WebKit's `_killWebContentProcess`; without it the app
+/// and its canvases work as before, and only this recovery is missing (logged).
+#[cfg(target_os = "macos")]
+pub fn watch_for_hangs(window: &WebviewWindow, active: impl Fn() -> bool + Send + 'static) {
+    use watchdog::{Action, Liveness, HANG_AFTER, TICK};
+
+    let window = window.clone();
+    let spawned = std::thread::Builder::new()
+        .name("app-page-watchdog".into())
+        .spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let asked = window.with_webview(move |webview| {
+                // SAFETY: wry hands out its live WKWebView, on the main thread.
+                let _ = tx.send(unsafe { macos::can_kill(webview.inner()) });
+            });
+            if asked.is_err() || rx.recv() != Ok(true) {
+                tracing::warn!(
+                    "this WebKit can't end its web content process: a canvas that hangs the \
+                     app page can't be stopped (quit the app to recover)"
+                );
+                return;
+            }
+            let liveness = Arc::new(Mutex::new(Liveness::default()));
+            loop {
+                std::thread::sleep(TICK);
+                let action = liveness_lock(&liveness).tick(Instant::now(), active());
+                let delivered = match action {
+                    Action::Wait => Ok(()),
+                    Action::Ping(seq) => {
+                        let liveness = liveness.clone();
+                        window.with_webview(move |webview| {
+                            let answered = liveness.clone();
+                            // SAFETY: wry's live WKWebView, on the main thread.
+                            let sent = unsafe {
+                                macos::ping(webview.inner(), move || {
+                                    liveness_lock(&answered).answered(seq, Instant::now());
+                                })
+                            };
+                            // The answer can only arrive after this returns (main thread).
+                            let mut liveness = liveness_lock(&liveness);
+                            if sent {
+                                liveness.sent(seq, Instant::now());
+                            } else {
+                                liveness.not_sent(seq);
+                            }
+                        })
+                    }
+                    Action::Kill => {
+                        tracing::warn!(
+                            secs = HANG_AFTER.as_secs(),
+                            "the app page stopped answering while a canvas ran; ending its web \
+                             content process"
+                        );
+                        window.with_webview(|webview| {
+                            // SAFETY: wry's live WKWebView, on the main thread.
+                            if !unsafe { macos::kill(webview.inner()) } {
+                                tracing::error!("could not end the web content process");
+                            }
+                        })
+                    }
+                };
+                if delivered.is_err() {
+                    // The window is gone (the app is quitting).
+                    return;
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!(error = %err, "could not start the app page watchdog");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn liveness_lock(
+    liveness: &Mutex<watchdog::Liveness>,
+) -> std::sync::MutexGuard<'_, watchdog::Liveness> {
+    liveness
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Elsewhere a hang is not detected: on Windows a frame may run in its own renderer process
+/// (the isolation harness records whether it does).
+#[cfg(not(target_os = "macos"))]
+pub fn watch_for_hangs(_window: &WebviewWindow, _active: impl Fn() -> bool + Send + 'static) {}
 
 #[cfg(target_os = "macos")]
 mod platform {

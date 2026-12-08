@@ -185,7 +185,8 @@ fn start(app: &mut tauri::App) -> Result<(), StartupError> {
     install_menu(app).map_err(StartupError::new)?;
     let isolation = isolation::Isolation::default();
     app.manage(isolation.clone());
-    app.manage(canvas::CanvasTokens::new(isolation.clone()));
+    let tokens = canvas::CanvasTokens::new(isolation.clone());
+    app.manage(tokens.clone());
     // Tell the UI to unload its running canvas. Hooks can run inside a webview
     // callback on the main thread, so the emit is posted from another task.
     let handle = app.handle().clone();
@@ -199,7 +200,10 @@ fn start(app: &mut tauri::App) -> Result<(), StartupError> {
     });
     // Before the window: a data folder that can't be opened leaves no webview behind.
     let state = AppState::initialize(app.handle())?;
-    window::create_main(app, &isolation).map_err(StartupError::new)?;
+    let window = window::create_main(app, &isolation).map_err(StartupError::new)?;
+    // A canvas that never yields can hang the app page on macOS (its frame shares the page's
+    // process); while one runs, the page is watched and restarted if it stops answering.
+    isolation::watch_for_hangs(&window, move || tokens.any_granted());
     #[cfg(feature = "isolation-harness")]
     harness::start(app.handle());
     // Before the window is first shown, so it never paints in the wrong theme.

@@ -988,7 +988,17 @@ to the app, WebRTC off, the engine's own connections blocked). Until the check f
 card shows only **Source**, with the reason, and *Settings → General → About* shows
 **Canvas isolation** as *unavailable* with the same reason; include it in bug reports. If
 the lockdown fails later while the app runs (Windows), the running canvas is unloaded and
-canvases switch to source only until the app restarts. In
+canvases switch to source only until the app restarts.
+
+On macOS a canvas runs in the same web process as the app window, so a canvas that never
+pauses (a script stuck in a loop) would freeze the whole window. While a canvas runs, the
+app checks about once a second that the window still answers. If it hasn't answered
+promptly for 10 seconds, the app ends that web process and reloads the window, with every
+canvas stopped. Your chats and settings are kept, but a reply the window was writing
+stops where it got to (scheduled agent runs carry on), and text you had typed and not yet
+sent is lost. A window that is only busy for a few seconds is left alone,
+and nothing is checked while no canvas runs. If the window keeps crashing, the app stops
+reloading it after three times in a minute; restart the app then. In
 the [command line](#command-line-opengent) a canvas is reported as a `[canvas]` line with
 its title; the page itself is never printed.
 
