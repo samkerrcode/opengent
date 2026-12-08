@@ -1,5 +1,5 @@
 {
-  "$comment": "Single source of product identity. displayName may change freely; copyright must match the line in LICENSE-MIT; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration.",
+  "$comment": "Single source of product identity. displayName may change freely; copyright must match the line in LICENSE-MIT and NOTICE; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration.",
   "displayName": "OpenGent",
   "slug": "opengent",
   "dataDirName": ".opengent",

@@ -437,6 +437,7 @@ recommended for contributors. Contributions are welcome on **approved issues onl
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Redistributions under Apache-2.0 must keep the [NOTICE](NOTICE) file (section 4(d)).
 
 OpenGent was created by Sam Kerr ([@samkerrcode](https://github.com/samkerrcode)), co-authored
 with AI. If you use this code in a paid product, attribution to the original creator is

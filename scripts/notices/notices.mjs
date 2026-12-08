@@ -477,8 +477,8 @@ export function render(product, sections) {
   lines.push(
     `${product.displayName} (the desktop app and the ${product.slug} command-line tool) includes the`,
     "third-party software listed below, used under the licenses that follow. The source code of",
-    "each component is available from the locations given for it. OpenGent's own licenses are in",
-    "LICENSE-MIT and LICENSE-APACHE next to this file.",
+    "each component is available from the locations given for it. OpenGent's own licenses and",
+    "notice are in LICENSE-MIT, LICENSE-APACHE and NOTICE next to this file.",
     "",
     "Generated from Cargo.lock and package-lock.json by scripts/notices; do not edit.",
     "",
