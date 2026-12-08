@@ -125,6 +125,9 @@ const BASE: &str = r#"(version 1)
   (subpath "/opt/homebrew/var")
   (subpath "/usr/local/etc")
   (subpath "/usr/local/var"))
+; Except Xcode's license record: with Xcode installed, Apple's tool shims (`/usr/bin/git`, `cc`)
+; refuse to run unless they can read that the license was accepted.
+(allow file-read* (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))
 
 ; User and group names (getpwuid, whoami). No other service: no LaunchServices, Apple events,
 ; pasteboard, keychain, preferences or DNS.
@@ -953,6 +956,15 @@ mod tests {
                 h.denied(&format!("ls '{dir}'")).await;
             }
         }
+    }
+
+    /// Apple's tool shims check Xcode's license record when Xcode is installed.
+    #[tokio::test]
+    async fn apples_git_runs() {
+        let h = Host::new();
+        let (exit, output) = h.run("/usr/bin/git --version").await;
+        assert_eq!(exit, Exit::Code(0), "{output}");
+        assert!(output.contains("git version"), "{output}");
     }
 
     #[test]

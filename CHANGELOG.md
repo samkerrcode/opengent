@@ -109,6 +109,8 @@ under *Unreleased*.
 
 ### Security
 
+- **Tools**: On macOS, `git` and Apple's other tool shims work in sandboxed commands when
+  Xcode is installed (they couldn't read Xcode's license record).
 - **Tools**: On Windows 11 24H2 and later, a failed sandbox check no longer lets commands
   run unsandboxed when **Run commands without a sandbox** is on. Commands are refused while
   *Settings* shows *Check failed*, and the check is retried at most once a minute instead of
