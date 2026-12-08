@@ -29,7 +29,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
   `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
   `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted
-  folder; canonical containment, so symlinks can't escape). Per-chat workspace `<data root>/workspaces/<chat id>/`
+  folder; canonical containment, so symlinks can't escape; writes through a `.git` component in a granted
+  folder are refused, `paths::is_git_name`). Per-chat workspace `<data root>/workspaces/<chat id>/`
   (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
@@ -42,7 +43,11 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   every command, opt-in or not, and is rechecked in the background after `RECHECK_AFTER`; a pass is kept), and `exec` (process group / job object
   via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
-  the profile text; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
+  the profile text; `SandboxPolicy::guard_repos` (read-write granted folders, not the workspace) gets a
+  write deny for git's executable metadata (`REPO_METADATA`: any `.git` entry; `config`, `config.worktree`,
+  `commondir`, `hooks/`, `info/attributes` in a git dir (main, `modules/…`, `worktrees/…`); `info`, `modules`,
+  `worktrees` and every folder inside the latter two except git's working ones (`objects`, `refs`, …), because a
+  moved folder is checked by its own path only), fixed case-insensitive regexes ANDed with the grant param; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
   would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Windows
   (`native-sandbox` feature, default): `mxc` (BaseContainer through `mxc-sdk`; every request is checked with
   `v1::probe` and refused unless it runs in a BaseContainer with no host ACL changes; folders beside the way to a

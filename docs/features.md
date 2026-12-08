@@ -529,7 +529,10 @@ There is no total size limit on a workspace. If the app quits in the middle of a
 hidden `.<name>.<id>.tmp` file can be left next to the target. The file tools don't reach
 the network; running commands is a separate tool (see [Commands](#commands)). Folder access
 is checked when a path is used, so a folder another program swaps for a symlink at that
-very moment is a remaining edge case.
+very moment is a remaining edge case. In a granted folder, nothing inside a `.git` folder
+can be written (in any letter case, and the other spellings git treats as `.git`): git runs
+its hooks and configured commands outside any sandbox. Reading works; the workspace has no
+such limit.
 
 ### Commands
 
@@ -597,7 +600,7 @@ and allow only:
 | | Allowed |
 |---|---|
 | Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
-| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except git's configuration and hooks (see below) |
 | Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
 | Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers, no DNS. With network access *Off*, nothing |
 | Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes; with network access, the system's certificate trust services and Homebrew's certificate bundles, for HTTPS |
@@ -610,7 +613,10 @@ rather than software are refused as well: `/Library/Application Support`,
 `/Library/Preferences` (network configuration among it), `/Library/Logs`,
 `/Library/Keychains`, and Homebrew's `etc` and `var` (`/opt/homebrew/…` and `/usr/local/…`:
 service configuration and data, such as a local database's files). A folder you grant inside
-one of them is still allowed. Every process a command starts stays inside the same sandbox, also
+one of them is still allowed (Xcode's license record in `/Library/Preferences` is readable, so
+`/usr/bin/git` and the other tool shims work when Xcode is installed, and so are Homebrew git's
+system-wide `gitconfig` and `gitattributes`, which git stops without — a command can read
+anything kept there, such as an access token in an `http.extraHeader` setting). Every process a command starts stays inside the same sandbox, also
 after it exits. Of the folders above the workspace and granted folders, a command can see
 only the folders themselves (as `pwd` and `realpath` need), not what's in them.
 
@@ -622,7 +628,7 @@ ask you to grant that folder in the ⚒ Tools menu rather than try command after
 Before the first command, the app checks once that the sandbox works: that it blocks a
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
-read-only folder can't be read or written), and that a command can connect to its proxy's
+read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
 port and to no other. If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
 *Unavailable* with the reason, and commands fall back to the opt-in above. A command is
 never run unsandboxed while the sandbox is on.
@@ -634,6 +640,23 @@ installs (`pip install`, `npm install`) work only once their domains are allowed
 [Network for commands](#network-for-commands)); `brew` can't write its own folders. Apple's tool shims (`/usr/bin/git`,
 `cc`) keep a small lookup cache in the workspace's `.tmp`, so their first call in a chat
 takes a second or two longer.
+
+**Git repositories in granted folders.** Git runs hooks and commands named in a
+repository's configuration (`core.fsmonitor`, `core.hooksPath`, aliases) as you, outside
+any sandbox — and your shell prompt or editor may run `git status` on its own when you open
+the folder. So in a folder you granted read-write, a command can't create, rename or delete
+a `.git` folder or file anywhere in it, and inside one can't write `config`,
+`config.worktree`, `commondir`, `hooks/` or `info/attributes` (also those of submodules
+and linked worktrees), in any letter case. Nor can it create, move or delete the folders
+that hold them (`info`, `modules`, `worktrees`, and a submodule's or worktree's own git
+folder), so a prepared copy can't be swapped in. Everything else git needs works: `git add`,
+`commit`, `switch`, `merge`, `rebase`, `stash`, also inside submodules. Refused there:
+`git init` and `git clone`, `git config`, `git remote add`, `git submodule add`,
+`git worktree add` and `prune`, and `git push -u` or `git branch -u` (they save tracking
+settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
+named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
+limit, so a command can clone or set up a repository there. Commits need an identity
+(`-c user.name=… -c user.email=…`), since a command can't see your own git settings.
 
 #### The Windows sandbox
 
@@ -735,6 +758,23 @@ existing one *Operation not permitted*), though not what it contains, and `launc
 gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
+
+On macOS, git's configuration in read-write granted folders is protected (see [The macOS
+sandbox](#the-macos-sandbox)), but not every way a command can leave something your own
+tools later run: a repository set up in the workspace and then moved into a granted folder,
+a symlink in a granted folder that leads to one in the workspace, or a folder laid out as a
+bare repository (`HEAD`, `objects/`, `refs/`, `config`) — which git uses if you run it inside
+that folder (`git config --global safe.bareRepository explicit` turns that off). Hooks kept
+outside `.git` stay writable: a repository whose `core.hooksPath` points into the project
+(husky's `.husky/_` is one, and is ignored by git so it doesn't show in `git diff`), or whose
+`.git/hooks` is a link into it. So does an unfinished rebase's to-do list
+(`.git/rebase-merge/git-rebase-todo`), whose `exec` lines run on `git rebase --continue`. On
+a Mac OS Extended (HFS+) volume, which ignores some invisible characters in names, a
+command may be able to make a folder git reads as `.git`; APFS, the default since macOS
+10.13, doesn't. Files your tools load from a project (`.envrc`, `.vscode/tasks.json`,
+`package.json` scripts, a `Makefile`) can be changed like any other file; they show up in
+`git diff`. On Windows, git's configuration isn't protected yet. Review what a model changed
+before you run a project's tools, and look out for new folders you didn't expect.
 
 ### Network for commands
 

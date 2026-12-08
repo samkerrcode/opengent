@@ -89,7 +89,8 @@ fn lexical(input: &str) -> PathResult<(Option<&str>, Vec<&str>)> {
 
 impl Roots {
     /// Resolves `input` for `access`. Writes need a writable root and a final component
-    /// that isn't a symlink. Everything that exists along the path must canonicalize to a
+    /// that isn't a symlink, and in a granted folder may not go through a `.git` folder
+    /// ([`is_git_name`]). Everything that exists along the path must canonicalize to a
     /// place under the same root.
     pub fn resolve(&self, input: &str, access: Access) -> PathResult<Resolved<'_>> {
         let (alias, parts) = lexical(input)?;
@@ -162,6 +163,17 @@ impl Roots {
                     "`{display}` is a symlink; write to its target instead"
                 ));
             }
+            // Checked on the resolved path, so a link to `.git` inside the folder is caught.
+            if root.alias.is_some()
+                && path
+                    .strip_prefix(&root.path)
+                    .is_ok_and(|rel| rel.components().any(|c| is_git_name(c.as_os_str())))
+            {
+                return Err(format!(
+                    "`{display}` is in a git folder (`.git`), which can't be written in a granted folder: \
+                     hooks and configuration there would run outside the sandbox"
+                ));
+            }
         }
         Ok(Resolved {
             root,
@@ -169,6 +181,20 @@ impl Roots {
             display,
         })
     }
+}
+
+/// Whether a file name is one git reads as `.git`: any case (APFS, HFS+ and NTFS are
+/// usually case-insensitive), with characters HFS+ ignores in names, with trailing dots
+/// and spaces (dropped by Windows), or as its NTFS short name `git~1`. The same forms git
+/// itself refuses to check out (`core.protectHFS`, `core.protectNTFS`).
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let kept: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'))
+        .collect();
+    let trimmed = kept.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
 }
 
 fn where_(root: &Root) -> String {
@@ -332,6 +358,50 @@ pub(crate) mod tests {
             t.roots.resolve("", Access::Write).is_err(),
             "the root itself"
         );
+    }
+
+    #[test]
+    fn git_folders_in_granted_folders_are_not_written() {
+        let t = tree();
+        std::fs::create_dir_all(t.base.join("rw/.git/hooks")).unwrap();
+        for bad in [
+            "@rw/.git/config",
+            "@rw/.git/hooks/pre-commit",
+            "@rw/.git",
+            "@rw/sub/.git/config",
+            "@rw/.GIT/config",
+            "@rw/.Git/HEAD",
+            "@rw/.git./config",
+            "@rw/.git /config",
+            "@rw/GIT~1/config",
+            "@rw/.g\u{200C}it/config",
+            "@rw/.git\u{FEFF}/config",
+        ] {
+            let e = t.roots.resolve(bad, Access::Write).unwrap_err();
+            assert!(e.contains("git folder"), "{bad:?}: {e}");
+        }
+        // Reading is fine, and so are names that only look alike.
+        assert!(t.roots.resolve("@rw/.git/config", Access::Read).is_ok());
+        for fine in [
+            "@rw/.github/workflows/ci.yml",
+            "@rw/.gitignore",
+            "@rw/git/x",
+            "@rw/a.git",
+        ] {
+            assert!(t.roots.resolve(fine, Access::Write).is_ok(), "{fine}");
+        }
+        // The workspace isn't guarded: a model can set up a repository there.
+        assert!(t.roots.resolve(".git/config", Access::Write).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_git_folder_is_not_written_through() {
+        let t = tree();
+        std::fs::create_dir_all(t.base.join("rw/.git")).unwrap();
+        std::os::unix::fs::symlink(t.base.join("rw/.git"), t.base.join("rw/g")).unwrap();
+        let e = t.roots.resolve("@rw/g/config", Access::Write).unwrap_err();
+        assert!(e.contains("git folder"), "{e}");
     }
 
     #[cfg(unix)]
