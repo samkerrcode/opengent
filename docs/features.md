@@ -746,7 +746,7 @@ the next command. Other differences from macOS:
 |---|---|
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
-| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass` (Windows PowerShell 5.1) on Windows |
+| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` (Windows PowerShell 5.1) on Windows |
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
 escapes the stop at the end; its later output is reported missing (on macOS it stays

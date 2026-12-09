@@ -114,6 +114,9 @@ under *Unreleased*.
 - **Providers**: A tool call cut off by a token limit is never run. Gemini could previously
   run such a call; Anthropic replies sent it to the tool loop, where it failed, and the run
   kept going.
+- **Tools**: On Windows, `run_command` now returns PowerShell's errors, warnings and
+  `Write-Host` output as plain text, as a console shows them. Previously the model got them as
+  serialized CLIXML, which was noisy and used up the output budget.
 
 ### Security
 

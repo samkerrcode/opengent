@@ -174,7 +174,7 @@ const PS_EPILOGUE: &str =
     "\n$__ok = $?\nif (-not $__ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n";
 
 /// A shell command as a launch: `/bin/bash -c` on Unix, `powershell -NoProfile
-/// -NonInteractive -ExecutionPolicy Bypass` on Windows. The environment is the small allowlist
+/// -NonInteractive -ExecutionPolicy Bypass -Command` on Windows. The environment is the small allowlist
 /// above, taken from `inherited`, plus `HOME` (and on Windows the profile folders) and the
 /// temporary directory pointing at `dirs`.
 pub fn shell_launch(
@@ -230,10 +230,15 @@ pub fn shell_launch(
         for name in ["TEMP", "TMP"] {
             env.insert(name.into(), tmp.clone().into_os_string());
         }
-        // `-EncodedCommand` (UTF-16LE, base64) sidesteps command-line quoting entirely.
+        // The script travels as base64 (no quoting to get wrong) inside a fixed `-Command`
+        // that decodes and runs it. Not `-EncodedCommand`: with it, Windows PowerShell writes
+        // the error, warning and information streams to a redirected stderr as CLIXML.
         let script = format!("{PS_PRELUDE}{command}{PS_EPILOGUE}");
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        let bootstrap = format!(
+            ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
+             [Convert]::FromBase64String('{encoded}'))))"
+        );
         Launch {
             program: PathBuf::from(system_root)
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
@@ -245,8 +250,8 @@ pub fn shell_launch(
                 // view of it). The policy is a convenience switch, not a security boundary.
                 "-ExecutionPolicy".into(),
                 "Bypass".into(),
-                "-EncodedCommand".into(),
-                encoded.into(),
+                "-Command".into(),
+                bootstrap.into(),
             ],
             cwd,
             env,
@@ -691,6 +696,29 @@ mod tests {
         )
         .await;
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
+    }
+
+    /// PowerShell's errors, warnings and host output come through as console text, not
+    /// CLIXML (#143); non-ASCII text in the command survives the trip.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_errors_are_plain_text() {
+        let out = sh(
+            "Get-Content missing.txt; Write-Warning wärn; Write-Host höst; Write-Error boom",
+            finishes(),
+        )
+        .await;
+        assert_eq!(out.exit, Exit::Code(1), "{}", report(&out));
+        assert!(!out.output.contains("CLIXML"), "{}", out.output);
+        assert!(!out.output.contains("_x000D_"), "{}", out.output);
+        for text in [
+            "Get-Content : Cannot find path",
+            "WARNING: wärn",
+            "höst",
+            "boom",
+        ] {
+            assert!(out.output.contains(text), "{text}: {}", out.output);
+        }
     }
 
     /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on
