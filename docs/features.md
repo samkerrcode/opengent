@@ -746,7 +746,12 @@ the next command. Other differences from macOS:
 |---|---|
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
-| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass` (Windows PowerShell 5.1) on Windows |
+| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` (Windows PowerShell 5.1) on Windows |
+
+On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
+script before it runs. On a computer where application control (WDAC or AppLocker) puts
+PowerShell in *Constrained Language Mode*, that script may not be allowed to run, and then
+every command fails. This hasn't been tested on such a computer.
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
 escapes the stop at the end; its later output is reported missing (on macOS it stays

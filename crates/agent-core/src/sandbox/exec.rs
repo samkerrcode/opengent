@@ -174,7 +174,7 @@ const PS_EPILOGUE: &str =
     "\n$__ok = $?\nif (-not $__ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n";
 
 /// A shell command as a launch: `/bin/bash -c` on Unix, `powershell -NoProfile
-/// -NonInteractive -ExecutionPolicy Bypass` on Windows. The environment is the small allowlist
+/// -NonInteractive -ExecutionPolicy Bypass -Command` on Windows. The environment is the small allowlist
 /// above, taken from `inherited`, plus `HOME` (and on Windows the profile folders) and the
 /// temporary directory pointing at `dirs`.
 pub fn shell_launch(
@@ -205,7 +205,6 @@ pub fn shell_launch(
     }
     #[cfg(windows)]
     {
-        use base64::Engine as _;
         let system_root = env
             .get(std::ffi::OsStr::new("SystemRoot"))
             .cloned()
@@ -230,10 +229,7 @@ pub fn shell_launch(
         for name in ["TEMP", "TMP"] {
             env.insert(name.into(), tmp.clone().into_os_string());
         }
-        // `-EncodedCommand` (UTF-16LE, base64) sidesteps command-line quoting entirely.
-        let script = format!("{PS_PRELUDE}{command}{PS_EPILOGUE}");
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let bootstrap = ps_bootstrap(&format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"));
         Launch {
             program: PathBuf::from(system_root)
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
@@ -245,13 +241,32 @@ pub fn shell_launch(
                 // view of it). The policy is a convenience switch, not a security boundary.
                 "-ExecutionPolicy".into(),
                 "Bypass".into(),
-                "-EncodedCommand".into(),
-                encoded.into(),
+                "-Command".into(),
+                bootstrap.into(),
             ],
             cwd,
             env,
         }
     }
+}
+
+/// The `-Command` text that runs `script` in Windows PowerShell: the script travels as UTF-8
+/// base64 inside a fixed bootstrap that decodes it and dot-sources it (same scope, and `exit`
+/// still ends the process). Not `-EncodedCommand`: with it, Windows PowerShell writes the
+/// error, warning and information streams to a redirected stderr as CLIXML (#143).
+///
+/// The result never contains `"` or `\` (base64's alphabet can't end the single-quoted
+/// string, and the fixed text has neither), so both Rust's and mxc's command-line quoting
+/// pass it through as one argument with nothing escaped. Compiled for tests on every
+/// platform so that stays checked off Windows too.
+#[cfg(any(windows, test))]
+pub(super) fn ps_bootstrap(script: &str) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    format!(
+        ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
+         [Convert]::FromBase64String('{encoded}'))))"
+    )
 }
 
 /// Windows PowerShell's system module folders, as its own default lists them.
@@ -691,6 +706,80 @@ mod tests {
         )
         .await;
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
+    }
+
+    /// The bootstrap holds the script losslessly and has nothing either command-line quoting
+    /// (Rust's or mxc's) would escape, whatever the script contains.
+    #[test]
+    fn powershell_bootstrap_needs_no_escaping() {
+        use base64::Engine as _;
+        for script in [
+            "",
+            "Write-Output 'it''s'; \"q\" `\"x`\"; C:\\a\\ \\\\server\\share",
+            "if (\n\t$x) { exit 7 }\r\n# ü ж 中文 😀",
+        ] {
+            let bootstrap = ps_bootstrap(script);
+            assert!(!bootstrap.contains(['"', '\\']), "{script:?} → {bootstrap}");
+            let encoded = bootstrap
+                .strip_prefix(
+                    ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
+                     [Convert]::FromBase64String('",
+                )
+                .and_then(|rest| rest.strip_suffix("'))))"))
+                .unwrap_or_else(|| panic!("unexpected shape: {bootstrap}"));
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert_eq!(String::from_utf8(decoded).unwrap(), script);
+        }
+    }
+
+    /// The bootstrap's payload, as it would appear in PowerShell's output if an error's
+    /// location echoed the bootstrap line.
+    #[cfg(windows)]
+    fn payload(command: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"))
+    }
+
+    /// The output is console text: no CLIXML, and none of the bootstrap's base64 (which
+    /// would eat the output budget if an error's location echoed the whole line).
+    #[cfg(windows)]
+    fn assert_plain(command: &str, out: &CommandOutcome) {
+        assert!(!out.output.contains("CLIXML"), "{}", out.output);
+        assert!(!out.output.contains("_x000D_"), "{}", out.output);
+        let payload = payload(command);
+        assert!(!out.output.contains(&payload[..64]), "{}", out.output);
+        assert!(out.output.len() < 4_000, "{}", report(out));
+    }
+
+    /// PowerShell's errors, warnings and host output come through as console text, not
+    /// CLIXML (#143); non-ASCII text in the command survives the trip.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_errors_are_plain_text() {
+        let command =
+            "Get-Content missing.txt; Write-Warning wärn; Write-Host höst; Write-Error boom";
+        let out = sh(command, finishes()).await;
+        assert_eq!(out.exit, Exit::Code(1), "{}", report(&out));
+        assert_plain(command, &out);
+        for text in [
+            "Get-Content : Cannot find path",
+            "WARNING: wärn",
+            "höst",
+            "boom",
+        ] {
+            assert!(out.output.contains(text), "{text}: {}", out.output);
+        }
+
+        // A thrown exception and a parse error in the model's command: exit 1, plain text.
+        for (command, text) in [("throw 'kaböom'", "kaböom"), ("if (", "Missing")] {
+            let out = sh(command, finishes()).await;
+            assert_eq!(out.exit, Exit::Code(1), "{command}: {}", report(&out));
+            assert_plain(command, &out);
+            assert!(out.output.contains(text), "{command}: {}", out.output);
+        }
     }
 
     /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on

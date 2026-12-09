@@ -1134,8 +1134,15 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            line(&["-NoProfile", "-EncodedCommand", "AAB+/=="]),
-            r#""C:\Windows\System32\cmd.exe" -NoProfile -EncodedCommand AAB+/=="#
+            line(&["-NoProfile", "-Command", "AAB+/=="]),
+            r#""C:\Windows\System32\cmd.exe" -NoProfile -Command AAB+/=="#
+        );
+        // `run_command`'s PowerShell bootstrap (spaces, parentheses, single quotes, base64)
+        // is quoted whole, with nothing inside escaped.
+        let bootstrap = super::super::exec::ps_bootstrap("Write-Error \"x\" 'y' C:\\z\\");
+        assert_eq!(
+            line(&["-Command", &bootstrap]),
+            format!(r#""C:\Windows\System32\cmd.exe" -Command "{bootstrap}""#)
         );
         assert_eq!(
             line(&["a b", ""]),
