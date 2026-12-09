@@ -75,6 +75,12 @@ pub(crate) fn def(name: &str) -> Option<&'static files::ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+/// Tools that are Allow only through their own per-tool entry: a group-wide Allow (in Settings,
+/// a chat or an agent) never covers them. `run_command` runs shell commands, possibly unsandboxed.
+pub fn needs_explicit_allow(server_id: &str, tool: &str) -> bool {
+    server_id == NATIVE_SERVER_ID && tool == command::RUN_COMMAND
+}
+
 /// Server ids that belong to built-in tools rather than MCP connections.
 pub fn is_reserved_server(id: &str) -> bool {
     id == NATIVE_SERVER_ID || id == ARTIFACTS_SERVER_ID

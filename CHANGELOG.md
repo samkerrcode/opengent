@@ -120,6 +120,9 @@ under *Unreleased*.
 
 ### Security
 
+- **Agents**: An agent's group-wide *Allow* for native tools no longer covers `run_command`.
+  Like *Settings*, it runs commands without asking only when `run_command` itself is set to
+  *Allow*. The agent editor never offered this, but a saved agent could hold it (#113).
 - **Tools**: Commands (macOS) and file tools can't change git hooks or configuration in a
   granted folder, which your own `git` would run unsandboxed; see #185 for commit identity.
 - **Tools**: On macOS, `git` works in sandboxed commands: Apple's tool shims couldn't read
