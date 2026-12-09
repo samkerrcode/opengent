@@ -1,3 +1,19 @@
-# Generated files are emitted with LF endings; pin them LF on checkout so the
-# CI drift check doesn't flag CRLF worktree copies on Windows runners.
-src/lib/generated/** text eol=lf
+# Store and check out every text file with LF, whatever a contributor's core.autocrlf, so
+# Windows checkouts can't commit CRLF and the CI drift check on generated bindings doesn't
+# flag CRLF copies on Windows runners.
+* text=auto eol=lf
+
+# Never touch binary assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
