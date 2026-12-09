@@ -658,7 +658,9 @@ folder), so a prepared copy can't be swapped in. Everything else git needs works
 settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
 named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
 limit, so a command can clone or set up a repository there. Commits need an identity
-(`-c user.name=… -c user.email=…`), since a command can't see your own git settings.
+(`-c user.name=… -c user.email=…`), since a command can't see your own git settings; models
+are told this, and to ask you for the name and email rather than make one up. This applies on
+Windows too.
 
 #### The Windows sandbox
 
