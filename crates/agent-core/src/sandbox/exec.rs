@@ -1012,39 +1012,60 @@ mod tests {
 
     #[tokio::test]
     async fn a_paused_clock_holds_the_timeout_off() {
-        // The command outlasts its timeout only by the time the clock was paused.
+        // The command outlasts its timeout only by the time the clock was paused. The guard is
+        // released a fixed time after the command has started (it writes `started` first), so
+        // the shell's start-up time (a cold PowerShell takes seconds) can't decide the outcome:
+        // held from before the spawn, it covers start-up and `RELEASE` of the sleep, which leaves
+        // the clock running for the rest of it. Without the paused time credited, the timeout
+        // would fire before the sleep ends.
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        const SLEEP: Duration = Duration::from_secs(4);
+        const RELEASE: Duration = Duration::from_millis(2_500);
+        let (d, base) = dirs();
+        let started = d.cwd.join("started");
         let pause = Arc::new(Pause::default());
         let guard = pause.hold();
         let held = pause.hold();
         drop(held);
         let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            // Gives up eventually, so a command that never starts fails instead of hanging.
+            for _ in 0..1_200 {
+                if started.exists() {
+                    tokio::time::sleep(RELEASE).await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             drop(guard);
         });
-        let out = sh(
-            pick(
-                "sleep 3; echo done",
-                "Start-Sleep -Seconds 3; Write-Output done",
-            ),
+        let command = pick(
+            ": > started; sleep 4; echo done",
+            "New-Item -ItemType File started | Out-Null; Start-Sleep -Seconds 4; Write-Output done",
+        );
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let out = run(
+            Confined::Launch(launch),
             Limits {
-                timeout: Duration::from_secs(2),
+                timeout: TIMEOUT,
                 max_output: 1_000,
                 pause: Some(pause.clone()),
             },
+            &CancellationToken::new(),
         )
-        .await;
-        if cfg!(windows) && out.exit == Exit::TimedOut {
-            // A cold PowerShell can take longer than the pause to start; nothing to learn.
-            return;
-        }
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(base);
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
-        assert!(
-            pause.paused().1,
-            "the guard is held for longer than the command"
-        );
-        release.await.unwrap();
+        assert!(out.output.contains("done"), "{}", report(&out));
+        assert!(out.elapsed >= SLEEP, "{}", report(&out));
         let (total, held) = pause.paused();
-        assert!(total >= Duration::from_secs(4) && !held, "{total:?} {held}");
+        assert!(
+            !held,
+            "the guard was still held when the command ended: {}",
+            report(&out)
+        );
+        assert!(total >= RELEASE, "{total:?}");
+        release.await.unwrap();
 
         // Without a pause, the same command times out.
         let out = sh(
