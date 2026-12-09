@@ -22,19 +22,23 @@
   <img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%C2%B7%20Windows%2010%2B-lightgrey" alt="Platform: macOS 12+ · Windows 10+" />
 </p>
 
-OpenGent is an open-source, native desktop AI agent that connects any model to built-in file
-tools and the [MCP](https://modelcontextprotocol.io) tools you trust — and works for you, not
-for a model vendor. Plug in a local model running on your laptop or a frontier model behind
-your company's gateway, and stay in control of every action it takes. The model proposes; you
-decide; Rust enforces.
+OpenGent is an open-source desktop AI agent for macOS and Windows. Give it a task and it gets
+to work — calling external tools, reading/editing files, running commands, charting data and building interactive
+pages. Use any model from frontier hosted to fully local. It works for you, not for a model vendor.
 
-It's built to be equally at home on a personal machine and in a business setting:
+**Let it act without handing over your machine.** Every command the agent runs is locked in
+the operating system's own sandbox (Seatbelt on macOS, kernel-enforced container on
+Windows 11). It sees only its private workspace and the folders you grant, and reaches
+only the domains you allow — anything else, it asks first. Every tool sits behind *Allow / Ask
+/ Disable* permissions enforced in Rust, below the UI. The model proposes; you decide; Rust
+enforces.
 
-- **For individuals** — run fully local with Ollama or LM Studio: no account, no cloud, no
-  telemetry. Chats stay on your disk; API keys stay in your OS keychain.
-- **For teams and businesses** — point it at an approved OpenAI-compatible gateway, gate every
-  tool with *Allow / Ask / Disable* permissions enforced below the UI, and build reusable
-  **agents** that run on schedules. The source is open, auditable, and permissively licensed.
+- **For individuals** — your own AI agent with no account, no subscription and no lock in.
+  Bring your own API key for GPT, Claude, Gemini, Grok, or run any local model fully offline using a OpenAI compatible API such as Ollama, Llama.app, or LM Studio. Switch models, tools, or permissions mid-chat. Chats stay on your disk and keys in your OS keychain.
+- **For teams and businesses** — connect only the models, gateways and
+  MCP servers you've approved, set tool permissions a model
+  can't talk its way around. Turn proven workflows into **agents** that run on a schedule. Run agents from scripts with the `opengent` CLI. Open source and permissively licensed, so your security
+  team can audit every line.
 
 https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
 
