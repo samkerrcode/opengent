@@ -128,10 +128,12 @@ under *Unreleased*.
 - **Tools**: On macOS, `git` works in sandboxed commands: Apple's tool shims couldn't read
   Xcode's license record or a developer folder chosen with `xcode-select --switch`, and
   Homebrew's git couldn't read its system-wide settings.
-- **Tools**: On Windows 11 24H2 and later, a failed sandbox check no longer lets commands
-  run unsandboxed when **Run commands without a sandbox** is on. Commands are refused while
-  *Settings* shows *Check failed*, and the check is retried at most once a minute instead of
-  lasting until the app restarts; *Settings* shows the result without a restart.
+- **Tools**: On macOS and on Windows 11 24H2 and later, a failed sandbox check no longer lets
+  commands run unsandboxed when **Run commands without a sandbox** is on. Commands are refused
+  while *Settings* shows *Check failed*, and the check is retried at most once a minute instead
+  of lasting until the app restarts; *Settings* shows the result without a restart. The switch
+  now applies only where the sandbox is missing (`sandbox-exec` on macOS, the BaseContainer on
+  older Windows).
 - **Tools**: A command's proxy decides each domain before looking up its address. It never
   connects to this computer or a cloud metadata address. It reaches a private network
   address only when an allowed entry is that address or its range, so a domain name alone

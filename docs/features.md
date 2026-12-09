@@ -630,9 +630,15 @@ Before the first command, the app checks once that the sandbox works: that it bl
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
 read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
-port and to no other. If any check fails (for example if a future macOS removes `sandbox-exec`), *Sandbox* shows
-*Unavailable* with the reason, and commands fall back to the opt-in above. A command is
-never run unsandboxed while the sandbox is on.
+port and to no other. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
+*Unavailable* with the reason, and commands fall back to the opt-in above. If it's there but a
+check fails (a busy Mac can make a test command time out), *Sandbox* shows *Check failed* with
+the reason and commands are refused — they never fall back to running unsandboxed, even with
+**Run commands without a sandbox** on. The check runs again in the background, at most once a
+minute, while the app is open or when commands are next used; once it passes, *Settings* and the
+Tools menu update on their own and commands run sandboxed, with no restart needed. A check that
+passed holds until the app quits. If only the proxy check fails, commands run sandboxed with no
+network, and the reason is logged. A command is never run unsandboxed while the sandbox is on.
 
 What this means in practice: tools that come with macOS, the Xcode command line tools and
 Homebrew work, but programs installed in your home folder (nvm, pyenv, rustup, `~/.local`)

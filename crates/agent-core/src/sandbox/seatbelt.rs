@@ -196,27 +196,11 @@ impl SandboxBackend for Seatbelt {
         "seatbelt"
     }
 
+    /// `Unavailable` only where `sandbox-exec` is missing; it ships with every supported
+    /// macOS, so any other failure is `Failed` and the user's unsandboxed opt-in is never
+    /// used as a fallback here.
     fn probe(&self) -> Probe {
-        if !Path::new(SANDBOX_EXEC).is_file() {
-            return unavailable(format!("{SANDBOX_EXEC} is missing"));
-        }
-        // A profile that allows nothing must stop a program, or nothing is enforced…
-        let deny_all: Vec<OsString> =
-            ["-p", "(version 1)\n(deny default)\n", "--", "/usr/bin/true"]
-                .map(OsString::from)
-                .into();
-        match attempt(SANDBOX_EXEC.as_ref(), &deny_all, Path::new("/")) {
-            Ok(Ran::Failed { .. }) => {}
-            Ok(Ran::Succeeded) => return unavailable("it didn't stop a test command".into()),
-            Err(e) => return unavailable(e),
-        }
-        // …and a real policy must hold: what it grants works, what it doesn't is refused.
-        // This makes a macOS release that changes rule ordering or `(param …)` handling
-        // fail closed instead of running commands under rules that no longer hold.
-        match Canary::new().and_then(|c| c.check()) {
-            Ok(()) => Probe::Enforced,
-            Err(e) => unavailable(e),
-        }
+        probe_with(Path::new(SANDBOX_EXEC))
     }
 
     fn confine(&self, mut launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
@@ -235,6 +219,34 @@ impl SandboxBackend for Seatbelt {
                 false
             }
         }
+    }
+}
+
+/// [`Seatbelt::probe`] with `exec` standing in for `sandbox-exec` in the deny-all check.
+fn probe_with(exec: &Path) -> Probe {
+    if !exec.is_file() {
+        return Probe::Unavailable {
+            reason: format!(
+                "the macOS sandbox isn't available: {} is missing",
+                exec.display()
+            ),
+        };
+    }
+    // A profile that allows nothing must stop a program, or nothing is enforced…
+    let deny_all: Vec<OsString> = ["-p", "(version 1)\n(deny default)\n", "--", "/usr/bin/true"]
+        .map(OsString::from)
+        .into();
+    match attempt(exec, &deny_all, Path::new("/")) {
+        Ok(Ran::Failed { .. }) => {}
+        Ok(Ran::Succeeded) => return failed("it didn't stop a test command".into()),
+        Err(e) => return failed(e),
+    }
+    // …and a real policy must hold: what it grants works, what it doesn't is refused.
+    // This makes a macOS release that changes rule ordering or `(param …)` handling
+    // fail closed instead of running commands under rules that no longer hold.
+    match Canary::new().and_then(|c| c.check()) {
+        Ok(()) => Probe::Enforced,
+        Err(e) => failed(e),
     }
 }
 
@@ -329,9 +341,9 @@ fn rewrite(launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
     Ok(())
 }
 
-fn unavailable(detail: String) -> Probe {
-    Probe::Unavailable {
-        reason: format!("the macOS sandbox (sandbox-exec) isn't working: {detail}"),
+fn failed(detail: String) -> Probe {
+    Probe::Failed {
+        reason: format!("the macOS sandbox (sandbox-exec) failed its check: {detail}"),
     }
 }
 
@@ -1289,6 +1301,19 @@ mod tests {
         assert_eq!(canary.check(), Ok(()));
         drop(canary);
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn only_a_missing_sandbox_exec_is_unavailable() {
+        assert!(matches!(
+            probe_with(Path::new("/nonexistent/sandbox-exec")),
+            Probe::Unavailable { .. }
+        ));
+        // A stand-in that runs the deny-all test command instead of stopping it.
+        let Probe::Failed { reason } = probe_with(Path::new("/usr/bin/true")) else {
+            panic!("a sandbox that doesn't stop a command must be Failed");
+        };
+        assert!(reason.contains("didn't stop a test command"), "{reason}");
     }
 
     #[test]
