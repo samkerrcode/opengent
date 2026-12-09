@@ -102,6 +102,9 @@ under *Unreleased*.
   Settings, a chat or an agent carry over, and older chats keep showing their charts.
 - **Tools**: *Settings → Artifacts* hides the tool permissions while artifacts are off,
   since they have no effect then.
+- **Tools**: Models are told that git in a sandboxed command has no identity, and to commit
+  with a name and email you give them instead of failing the first commit or inventing one
+  (#185).
 
 ### Fixed
 

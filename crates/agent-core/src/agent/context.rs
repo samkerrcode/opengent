@@ -220,7 +220,9 @@ const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the wor
     granted folders, and write only to the workspace and read-write folders. `~` and `$HOME` \
     are a private folder in the workspace, not the user's home. Anything else fails with \
     \"Operation not permitted\"; don't retry it another way. Prefer the file tools for \
-    reading and editing files.";
+    reading and editing files. Git sees none of the user's settings, so it has no identity: \
+    commit with `git -c user.name=… -c user.email=… commit`, using a name and email the user \
+    gave you (ask; don't invent one), rather than saving them with `git config`.";
 #[cfg(windows)]
 const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
     `workdir`) in a sandbox: they can read Windows and the programs installed for all users, \
@@ -228,7 +230,10 @@ const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the wor
     Programs installed only for the user (under their AppData or home folder) can't run. `~`, \
     `$HOME` and `$env:USERPROFILE` are a private folder in the workspace, not the user's home. \
     Anything else fails with \"Access is denied\" or a similar access error; don't retry it \
-    another way. Prefer the file tools for reading and editing files.";
+    another way. Prefer the file tools for reading and editing files. Git sees none of the \
+    user's settings, so it has no identity: commit with `git -c user.name=… -c user.email=… \
+    commit`, using a name and email the user gave you (ask; don't invent one), rather than \
+    saving them with `git config`.";
 
 /// Allowed domains listed in the system prompt; the rest are counted.
 const PROMPT_DOMAINS: usize = 30;
