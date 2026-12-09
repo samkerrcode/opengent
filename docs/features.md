@@ -563,7 +563,8 @@ output. It is one more native tool, with the *Destructive* badge.
 3. Ask for something that needs a command: "count the lines in inputs/log.txt with wc",
    "run the tests in @project". Each call asks for approval by default: **Run command**
    follows *Ask* unless you give it its own permission, whatever the *Default permission*
-   is. You can choose *Allow* per tool, chat or agent like any other tool.
+   in Settings or an agent's *New tools* setting is. You can choose *Allow* for it per tool,
+   chat or agent like any other tool.
 
 While commands run unsandboxed, a red **Not sandboxed** badge is shown on every
 `run_command` card (including while it waits for approval), next to *Native tools* in the
