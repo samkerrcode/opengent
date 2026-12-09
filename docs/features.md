@@ -532,7 +532,8 @@ is checked when a path is used, so a folder another program swaps for a symlink 
 very moment is a remaining edge case. In a granted folder, nothing inside a `.git` folder
 can be written (in any letter case, and the other spellings git treats as `.git`): git runs
 its hooks and configured commands outside any sandbox. Reading works; the workspace has no
-such limit.
+such limit. This holds for the file tools; on Windows, commands can still write there (see
+[Commands](#commands), *Limits*).
 
 ### Commands
 
@@ -670,7 +671,7 @@ everything" and allow only:
 | | Allowed |
 |---|---|
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
-| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — git's configuration and hooks in them included, unlike on macOS (see below) |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
 | Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work |
 | Other | No clipboard, no typing or clicking into other windows |
@@ -711,8 +712,12 @@ such folders can also hold credentials (for example `.cargo\credentials.toml`), 
 commands can then read. Downloads and package installs work only once their domains are
 allowed. A command takes about half a second longer to start than unsandboxed.
 
-What the Windows sandbox can't hide: a command can read (not change) the registry, as any
-program you run can; it can see the size and dates of some files it can't read; and it can
+What the Windows sandbox can't hide: a command can read (not change) the whole registry,
+your own part of it (`HKEY_CURRENT_USER`) included, and everything in `ProgramData`. Both can
+hold private data: some programs keep tokens, license keys or connection strings there, and
+saved sessions and recent-file lists live in your part of the registry. A command can't send
+them anywhere it isn't allowed to reach, but it can print them into the chat, where the model
+(and so its provider) sees them. It can see the size and dates of some files it can't read; and it can
 list folder and file names — not contents — on the drives of the workspace and granted
 folders. In your home folder and the app's data folder it sees only the names of the
 folders along the way to the workspace and granted folders (your home folder's top-level
@@ -764,6 +769,14 @@ existing one *Operation not permitted*), though not what it contains, and `launc
 gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
+
+On Windows, git's configuration in read-write granted folders is **not** protected: a
+command can write a repository's `.git/config` and `.git/hooks` there, or create a new
+repository, and git runs those hooks and configured commands as you, outside any sandbox, the
+next time you, your shell prompt or your editor runs `git` in that folder. The file tools
+refuse writes inside `.git` on every platform, but commands don't. Grant a repository
+read-only unless a command needs to change it, and keep **Run command** on *Ask* in a
+read-write one so you see each command first.
 
 On macOS, git's configuration in read-write granted folders is protected (see [The macOS
 sandbox](#the-macos-sandbox)), but not every way a command can leave something your own

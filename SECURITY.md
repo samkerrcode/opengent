@@ -75,7 +75,11 @@ matter:
   is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)), and a kernel
   bug that breaks Seatbelt itself is Apple's to fix (report it to us too).
 - What the Windows sandbox allows by design: reading Windows, `Program Files`,
-  `Program Files (x86)` and `ProgramData`; reading (not writing) the registry; seeing the
+  `Program Files (x86)` and `ProgramData`; reading (not writing) the whole registry,
+  `HKEY_CURRENT_USER` included — both can hold tokens, license keys and saved sessions, which
+  a command can print into the chat; writing git's hooks and configuration in read-write
+  granted folders, which your own `git` later runs outside the sandbox (protected on macOS
+  only; [listed in docs/features.md](docs/features.md#commands)); seeing the
   size and dates of some files it can't read; and listing names, not contents, on the drives
   of the workspace and granted folders — in the home folder and the app's data folder only
   the folders along the way to a grant, up to about 500 hidden folders, those two folders'
