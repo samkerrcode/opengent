@@ -38,7 +38,8 @@
     ],
     "resources": {
       "../LICENSE-MIT": "licenses/LICENSE-MIT",
-      "../LICENSE-APACHE": "licenses/LICENSE-APACHE"
+      "../LICENSE-APACHE": "licenses/LICENSE-APACHE",
+      "../NOTICE": "licenses/NOTICE"
     },
     "macOS": {
       "minimumSystemVersion": "12.0"

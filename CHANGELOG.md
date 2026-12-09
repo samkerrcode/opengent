@@ -21,6 +21,9 @@ under *Unreleased*.
   package built into the app and the CLI, and of the Rust standard library, SQLite and
   Microsoft's WebView2 loader. It is generated from the lockfiles on every build, which fails
   on a dependency without a recognised license.
+- **Platform**: A `NOTICE` file with OpenGent's copyright, which redistributions under
+  Apache-2.0 must keep. The macOS and Windows installs carry it in their `licenses` folder, and
+  the Windows installers show it on their license page.
 - **Chat**: A reply that runs out of tool steps now says so and offers **Continue**, which
   picks the task up in the same chat. The explanation is saved with the reply, so it's still
   there after a reload. Previously such a reply just ended as *Done*.

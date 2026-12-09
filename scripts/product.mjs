@@ -25,12 +25,19 @@ for (const [key, rule] of Object.entries(rules)) {
   }
 }
 
-// The copyright shown in app metadata must be the one the license is granted under.
+// The copyright shown in app metadata must be the one the license is granted under, and the
+// one the NOTICE file (Apache-2.0 section 4(d)) carries.
 const licenseMit = readFileSync(resolve(root, "LICENSE-MIT"), "utf8");
 const licenseApache = readFileSync(resolve(root, "LICENSE-APACHE"), "utf8");
-if (!licenseMit.split(/\r?\n/).some((line) => line.trim() === product.copyright)) {
-  console.error(`product.json: "copyright" does not match the copyright line in LICENSE-MIT`);
-  process.exit(1);
+const notice = readFileSync(resolve(root, "NOTICE"), "utf8");
+for (const [file, text] of [
+  ["LICENSE-MIT", licenseMit],
+  ["NOTICE", notice],
+]) {
+  if (!text.split(/\r?\n/).some((line) => line.trim() === product.copyright)) {
+    console.error(`product.json: "copyright" does not match the copyright line in ${file}`);
+    process.exit(1);
+  }
 }
 
 const tsOut = resolve(root, "src/lib/generated/product.ts");
@@ -51,16 +58,17 @@ writeFileSync(
 );
 
 // Installer license (bundle.licenseFile): the NSIS license page and the MSI license dialog
-// show a single file, so it carries both licenses. ASCII with CRLF line endings, because the
+// show a single file, so it carries the NOTICE and both licenses. ASCII with CRLF line endings, because the
 // installers display it as-is (WiX converts it to RTF).
 const rule = "=".repeat(78);
 const licenseText =
   `${product.displayName} is dual-licensed under the MIT License or the Apache License,\n` +
-  `Version 2.0, at your option. Both licenses follow; copies are also installed with the\n` +
-  `app in its "licenses" folder.\n\n` +
+  `Version 2.0, at your option. Its notice and both licenses follow; copies are also\n` +
+  `installed with the app in its "licenses" folder.\n\n` +
+  `${notice.trim()}\n\n` +
   `${rule}\n\n${licenseMit.trim()}\n\n${rule}\n\n${licenseApache.trim()}\n`;
 if (!/^[\r\n -~]*$/.test(licenseText)) {
-  console.error("LICENSE-MIT / LICENSE-APACHE: the installer license must be plain ASCII");
+  console.error("NOTICE / LICENSE-MIT / LICENSE-APACHE: the installer license must be plain ASCII");
   process.exit(1);
 }
 writeFileSync(resolve(root, "src-tauri/license.txt"), licenseText.replace(/\r?\n/g, "\r\n"));
