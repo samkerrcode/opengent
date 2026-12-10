@@ -7,9 +7,16 @@
   import ToolCallCard from "./ToolCallCard.svelte";
   import ArtifactView from "$features/artifacts/ArtifactView.svelte";
   import { artifactRefs } from "$features/artifacts/artifacts";
+  import { cutOffDetail, isCutOff } from "./cut-off";
 
-  let { turn, chatId, model, onretry }: { turn: AssistantTurn; chatId: string; model: string; onretry: () => void } =
-    $props();
+  // `oncontinue` is set only where continuing makes sense (the chat's last reply, no run active).
+  let {
+    turn,
+    chatId,
+    model,
+    onretry,
+    oncontinue,
+  }: { turn: AssistantTurn; chatId: string; model: string; onretry: () => void; oncontinue?: (() => void) | undefined } = $props();
 
   const phaseLabel: Record<AssistantTurn["phase"], string> = {
     queued: "Queued",
@@ -56,7 +63,9 @@
     };
   }
   const followThinking = () => thinkingPin?.follow();
-  const truncated = $derived(turn.stopReason === "max_tokens");
+  const truncated = $derived(isCutOff(turn));
+  const truncatedDetail = $derived(truncated ? cutOffDetail(turn) : null);
+  const stepLimited = $derived(turn.phase === "completed" && turn.stopReason === "step_limit");
   // The last segment may end mid-formula while streaming, or when the run was stopped,
   // failed or hit the token limit; render unclosed math there as pending source. Read it
   // through {@const} in the markup: `turn` is a new object on every delta, and an inline
@@ -121,7 +130,18 @@
     {#each turn.notices as notice (notice)}
       <p class="notice">{notice}</p>
     {/each}
-    {#if truncated}<p class="notice">Response was cut off at the output token limit.</p>{/if}
+    {#if truncated}
+      <div class="notice" role="status">
+        <p>
+          Response was cut off: the model reached its output limit or the server's context window.
+          {#if truncatedDetail}<strong>{truncatedDetail}</strong>{/if}
+        </p>
+        <p class="hint">
+          If the server serves a smaller context than this provider's <em>Context window</em> setting
+          (provider settings → Advanced settings), lower the setting to match.
+        </p>
+      </div>
+    {/if}
 
     <div class="body selectable">
       {#each turn.segments as seg, i (i)}
@@ -163,6 +183,13 @@
         <div class="stopped">
           <span>Stopped.</span>
           <button class="btn-ghost btn-sm" onclick={onretry}>Regenerate</button>
+        </div>
+      {:else if stepLimited}
+        <div class="step-limit" role="status">
+          <p>Stopped at the tool step limit before the model finished. It may have more to do.</p>
+          {#if oncontinue}
+            <button class="btn-outline btn-sm" onclick={oncontinue} title="Send “Continue the task.” in this chat">Continue</button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -258,6 +285,17 @@
     background: var(--bg-sunken);
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   }
+  .notice p {
+    margin: 0;
+  }
+  .notice strong {
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .notice .hint {
+    margin-top: 2px;
+    font-size: 12px;
+  }
   .body {
     font-size: 15px;
     line-height: 1.65;
@@ -311,6 +349,22 @@
     margin-top: var(--space-2);
   }
   .error p {
+    margin: 0;
+    flex: 1;
+  }
+  .step-limit {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: 8px 12px;
+    border-left: 2px solid var(--warning);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: var(--bg-sunken);
+    color: var(--fg-muted);
+    font-size: 13.5px;
+    margin-top: var(--space-2);
+  }
+  .step-limit p {
     margin: 0;
     flex: 1;
   }

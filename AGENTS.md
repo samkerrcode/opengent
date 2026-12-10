@@ -29,29 +29,103 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
   `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
   `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted
-  folder; canonical containment, so symlinks can't escape). Per-chat workspace `<data root>/workspaces/<chat id>/`
+  folder; canonical containment, so symlinks can't escape; writes through a `.git` component in a granted
+  folder are refused, `paths::is_git_name`). Per-chat workspace `<data root>/workspaces/<chat id>/`
   (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
   first-party CSV/JSON table reader.
 - `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
-  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`, `confine` rewrites a `Launch` for a `SandboxPolicy`),
-  `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
-  `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
-  Ships only `NullBackend`; platform backends plug in at `Sandbox::platform`. No `crate::` deps, so it builds
-  without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
+  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`/`Failed`; `confine`, on a blocking thread, returns `Confined::Launch`
+  (a rewritten `Launch`) or `Confined::Started` (a tree the backend spawned itself)), `Sandbox::run` (enforce, or run
+  unsandboxed only on `Probe::Unavailable` (no sandbox on this host) with
+  `settings.native_tools.allow_unsandboxed_commands`; `Probe::Failed` (a sandbox the host has failed its check) refuses
+  every command, opt-in or not, and is rechecked in the background after `RECHECK_AFTER`; a pass is kept), and `exec` (process group / job object
+  via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
+  macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
+  the profile text; `SandboxPolicy::guard_repos` (read-write granted folders, not the workspace) gets a
+  write deny for git's executable metadata (`REPO_METADATA`: any `.git` entry; `config`, `config.worktree`,
+  `commondir`, `hooks/`, `info/attributes` in a git dir (main, `modules/…`, `worktrees/…`); `info`, `modules`,
+  `worktrees` and every folder inside the latter two except git's working ones (`objects`, `refs`, …), because a
+  moved folder is checked by its own path only), fixed case-insensitive regexes ANDed with the grant param; policy paths are used as given — already canonical, never re-resolved, or a swapped symlink
+  would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Windows
+  (`native-sandbox` feature, default): `mxc` (BaseContainer through `mxc-sdk`; every request is checked with
+  `v1::probe` and refused unless it runs in a BaseContainer with no host ACL changes; folders beside the way to a
+  grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d).
+  Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
-- `crates/agent-core/src/artifacts` – `create_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
+  Network: `network` (domain rules `DomainRule`/`normalize_domains`, `is_public`) and `proxy` (one loopback HTTP
+  proxy per command: CONNECT + absolute-form HTTP, a `Gate` decides each target before any DNS lookup, connects only
+  to `is_public` addresses, 403/502 otherwise, a `Report` for the result; a pending decision `Pause`s the timeout).
+  A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
+  Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command
+  `Relay` — its own AppContainer profile `opengent.commandrelay.<pid>.<rand>` running a PowerShell TCP listener
+  that pipes each connection over two named pipes (DACL: that AC SID only) to a host `Bridge`, which checks the
+  client PID and connects to the proxy; the command gets egress deny, host loopback off, inbound on and
+  `allowedProxyPeer` = the relay profile, so it reaches only that listener, and the proxy variables are pointed
+  at the relay's port. The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  ports and the internet are refused; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
+  which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect
+  to a command's listener where the firewall allows its program (#167; documented limit), and lets Windows' DNS client
+  resolve any name, so `network_resolves_names` is true for mxc and `NativeTools::commands_network` gives commands
+  network only with `settings.native_tools.allow_name_lookups`, changed only through
+  `SettingsStore::set_name_lookups` (the app's `set_name_lookups` after a native dialog), never `update`. Addresses: `AddressKind`
+  (public / private / loopback / reserved); a private address is reached only via an allowed IP or range entry
+  (`DomainRule::grants_address`, `proxy::address_rules`, `Gate::address`), loopback only on a `localhost:<ports>`
+  entry's ports (`Ports`; on macOS also opened directly in the sandbox via `SandboxPolicy::local_ports`, from
+  `CommandGate::local_ports`; on Windows only through the proxy), a reserved one never. `native::network` builds the gate from settings
+  (`CommandNetwork`, allowed/blocked domains), the scope's `NativeToolsConfig::domains` and the run's answers;
+  questions go through `agent::asks` (`RunAsks` to the host, `AskInbox` to the coordinator, `NetworkAsk`/`AskClosed`
+  run events, `RunCoordinator::resolve_ask`). Unattended runs get `RunAsks::unattended()` and never ask.
+- `crates/agent-core/src/artifacts` – `show_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
   model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
   snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a
   text summary plus an `{"type":"artifact",id,kind,version,title}` part that providers never see, `cap_result_with`
   always keeps, and MCP results can't carry (stubbed in `toolset`). The UI fetches it with `get_artifact` and draws it
-  in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`).
+  in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`). `show_canvas` (same group) stores
+  `CanvasSpec` (`canvas.v1`: title + one HTML document ≤ 512 KB, checked for size only); its result never repeats
+  the HTML, and the app never renders it as markup — only `src-tauri/src/canvas` serves it, to a sandboxed frame.
+  The card (`src/features/artifacts/canvas/`): `canvasRunner` keeps one canvas running (mint on Run preview, revoke
+  on Stop/unmount), the frame is exactly `sandbox="allow-scripts"`, Source is built from text nodes and spans
+  (`source.ts`, never `innerHTML`), and `isolationStore` loads `get_isolation_status` in the background (it can
+  wait 10 s; never await it in a render). The host emits `canvas-frames-reset` from `on_frames_reset`.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
+- `src-tauri/src/isolation` – webview hardening for isolated (model-authored) frames. Every webview window must be
+  built through `isolation::build` (`window::create_main` builds `main` in code; it isn't in `tauri.conf.json`):
+  navigation guard (`navigation_allowed`, the one allow list — add anything newly embedded there), macOS WebKit SPIs
+  (WebRTC, DNS prefetch, server preconnect off on a persistent data store), WebView2 dead-end proxy +
+  `RTC*` removal + raw subframe/external-scheme hooks. The guard takes a `FrameKind`: on Windows the top frame
+  (wry's hook) may load only the app and subframes (`Frame2` hooks) only artifacts; macOS can't tell (`Any`).
+  `guard.rs` is also the one table of each platform's scheme forms (`app_origin`, `artifact_origin`).
+  `IsolationStatus` (`get_isolation_status`) is confirmed once at startup; anything unconfirmed is `Unavailable` and
+  model-authored HTML must not run. `Isolation::current()` never waits (use it on request paths, never `status()`);
+  `revoke` and a renderer crash run the `on_frames_reset` hooks. macOS: a canvas shares the app page's web content
+  process, so `watch_for_hangs` pings the page (`evaluateJavaScript`) while a canvas token is live and ends the process
+  (`SIGKILL` to the `_webProcessIdentifier` pid, else `_killWebContentProcess`, which doesn't end it on macOS 26;
+  both feature-detected; missing = logged, status unaffected) after `watchdog::HANG_AFTER`
+  without a prompt answer; the crash path then reloads the page. The decision is the pure `watchdog::Liveness`.
+- `src-tauri/src/canvas` – the `artifact` URI scheme and canvas tokens. `mint_canvas_token` (isolation enforced, the
+  artifact is that chat's `canvas.v1`) returns `{url, token}`; the scheme serves only
+  `GET artifact://localhost/<chat>/<artifact>/<token>` (wry hands Windows' `http://artifact.localhost` over in that
+  form) for a live token of exactly that chat and artifact, checking isolation on every request; anything else is
+  an empty 404. Every response has the artifact CSP (`frame-ancestors` = this platform's app origin, + dev server
+  in dev builds), `no-store` and `no-referrer`. Tokens live in memory, last as long as the frame (reloads work),
+  are revoked by `revoke_canvas_token` (Stop/unmount), `delete_chat`, isolation reset, or `tokens::MAX_AGE`, and
+  are never logged (`CanvasToken`'s `Debug` is redacted). The main CSP's `frame-src` is per platform in
+  `tauri.macos.conf.json` / `tauri.windows.conf.json` (a test checks the compiled config).
+- `src-tauri/src/harness` – the canvas isolation harness (#117), compiled only with the dev-only `isolation-harness`
+  feature (the driver in `src/features/isolation-harness/` only with `VITE_ISOLATION_HARNESS=1`). Its pages
+  (`scripts/dev/isolation-harness/pages/`) are stored as real canvases and started through `canvas::mint`, so a run
+  tests the shipped scheme, CSP and guard. Hooks into shipped code are `#[cfg(feature = "isolation-harness")]` only
+  (command routing, tracing, the scheme's CSP, the macOS SPI checks, the startup refusal without `OPENGENT_DATA_DIR`).
+  The driver's frames use the card's `CANVAS_FRAME` (`src/features/artifacts/canvas/frame.ts`). A full run starts
+  with a preflight (listener ports and the canary must be live) and ends with a sweep of unclaimed listener hits.
+  `scripts/check-no-harness.mjs` fails a release build (release workflow, CI `release-build`) that contains it.
+  Re-run it on Tauri/wry bumps and new macOS majors; see its README.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
   First-party arg parsing, no new deps. It shares the data root with a running app: every host opens the database with
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need
@@ -62,6 +136,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `term::note`; untrusted text shown on a terminal passes `term::sanitize`. A run's exit code comes from the stored
   reply (`chats::message_status`), and `run::Interrupt` (Ctrl-C, SIGTERM, SIGHUP) must be listening before anything is
   spawned or stored. Logs go to stderr at `warn` unless `OPENGENT_LOG` (`config::log_env_var`, shared with the app) is set.
+- `scripts/notices` – third-party notices (`src-tauri/THIRD-PARTY-NOTICES.txt`, gitignored, shipped in `licenses/`
+  via the product overlay): a Vite plugin hands the bundle's module ids to `notices.mjs` after `npm run build`, which
+  adds the Rust crates of every workspace binary for each release target (`cargo metadata --locked`) and fails on a
+  license not on `ALLOWED`, a missing text or an untraceable module. `gen:product` writes a placeholder for dev.
 - `src` – Svelte frontend. `src/lib/generated/bindings` are ts-rs outputs from Rust DTOs (committed; CI checks drift).
 
 ## Commands
@@ -99,8 +177,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `node scripts/dev/mock-openai-server.mjs` – fake OpenAI server for manual UI testing (`/v1`, models `mock-fast`, `mock-slow`,
   `mock-vision`, `mock-reasoning`; API key `bad` triggers a 401). Serves Chat Completions (OpenAI-compatible type) and the
   Responses API (OpenAI type); the latter rejects requests with `store` ≠ false, item ids, strict-incompatible tools or
-  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool create_chart" sends a valid inline
-  chart and "use tool create_chart from <file> [x] [y]" charts a workspace file. Responses round trip:
+  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool show_chart" sends a valid inline
+  chart and "use tool show_chart from <file> [x] [y]" charts a workspace file. Responses round trip:
   `OPENGENT_TEST_OPENAI_API_KEY=x OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL=http://localhost:8787/v1
   OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_lists`
   (drop the base URL/model for real OpenAI). xAI speaks the same protocol, so its live test

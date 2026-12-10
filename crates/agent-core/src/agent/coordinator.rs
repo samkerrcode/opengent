@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,11 +14,10 @@ use crate::domain::{
 use crate::providers::{opaque_within_limit, CompletionRequest, ModelProvider, ProviderEvent};
 use crate::{Error, Result};
 
-use super::tools::{cap_result_with, search, RunTools, ToolOutput, FIND_TOOLS};
+use super::asks::{Ask, AskInbox, Question};
+use super::tools::{cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS};
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
-/// Maximum model↔tool round trips in one run; beyond that the run stops with a notice.
-const MAX_TOOL_STEPS: usize = 8;
 /// Maximum tool calls executed from a single model turn; extra calls get an error result.
 const MAX_CALLS_PER_STEP: usize = 16;
 /// How long a tool call may wait for the user's approval before it is auto-denied. Bounds
@@ -57,6 +56,13 @@ pub struct RunRequest {
     pub notices: Vec<String>,
     /// Model to switch to when `provider` fails before producing any output in a step.
     pub fallback: Option<FallbackModel>,
+    /// Tool steps (model turns whose tool calls are run) allowed in this run. Once they are
+    /// used up the run completes with `StopReason::StepLimit` instead of asking the model
+    /// again. The host resolves it (`settings::resolve_tool_steps`); at least 1.
+    pub max_tool_steps: usize,
+    /// Where the questions running tool calls put to the user arrive (`RunAsks`); `None` for
+    /// runs nobody watches.
+    pub asks: Option<AskInbox>,
 }
 
 /// A second model a run may switch to once (user-configured agents).
@@ -76,11 +82,20 @@ struct PendingApproval {
 
 type Approvals = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
+/// The ids of the questions announced to the user and not yet closed, and where their
+/// answers go: to the run's loop, which passes them to the asker.
+#[derive(Clone)]
+struct OpenAsks {
+    ids: Arc<Mutex<HashSet<String>>>,
+    answers: mpsc::UnboundedSender<(String, ApprovalDecision)>,
+}
+
 struct ActiveRun {
     run_id: RunId,
     cancel: CancellationToken,
     /// Tool calls paused on user approval, keyed by tool call id.
     approvals: Approvals,
+    asks: OpenAsks,
 }
 
 /// Owns all in-flight runs. Guarantees at most one active run per chat and bounds the total
@@ -120,6 +135,11 @@ impl RunCoordinator {
     ) -> Result<()> {
         let cancel = CancellationToken::new();
         let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        let (answers, answers_rx) = mpsc::unbounded_channel();
+        let open = OpenAsks {
+            ids: Arc::default(),
+            answers,
+        };
         {
             let mut active = self.active.lock().expect("coordinator lock poisoned");
             if active.contains_key(&request.chat_id) {
@@ -131,6 +151,7 @@ impl RunCoordinator {
                     run_id,
                     cancel: cancel.clone(),
                     approvals: approvals.clone(),
+                    asks: open.clone(),
                 },
             );
         }
@@ -139,7 +160,20 @@ impl RunCoordinator {
         let emitter = RunEmitter::new(sink, request.chat_id, run_id, self.emitter_config);
         self.runtime.spawn(async move {
             let chat_id = request.chat_id;
-            run_loop(request, emitter, cancel, Arc::clone(&this.slots), approvals).await;
+            let asking = Asking {
+                inbox: None,
+                ids: open.ids,
+                answers: answers_rx,
+            };
+            run_loop(
+                request,
+                emitter,
+                cancel,
+                Arc::clone(&this.slots),
+                approvals,
+                asking,
+            )
+            .await;
             this.active
                 .lock()
                 .expect("coordinator lock poisoned")
@@ -188,6 +222,17 @@ impl RunCoordinator {
         }
     }
 
+    /// Answers a question a running tool call asked (`NetworkAsk`). Returns `false` when it
+    /// isn't open (unknown id, already answered or closed, or the run finished).
+    pub fn resolve_ask(&self, run_id: RunId, ask_id: &str, decision: ApprovalDecision) -> bool {
+        let active = self.active.lock().expect("coordinator lock poisoned");
+        let Some(run) = active.values().find(|r| r.run_id == run_id) else {
+            return false;
+        };
+        run.asks.ids.lock().expect("asks lock").remove(ask_id)
+            && run.asks.answers.send((ask_id.to_owned(), decision)).is_ok()
+    }
+
     pub fn active_run(&self, chat_id: ChatId) -> Option<RunId> {
         self.active
             .lock()
@@ -212,6 +257,19 @@ struct Step {
 }
 
 impl Step {
+    /// A step cut off by a token limit never runs its tool calls: the last one's arguments
+    /// may be truncated JSON (some adapters already drop it, others can't tell). With no
+    /// calls left the run completes here; a call is stored only through the `ToolCall` event
+    /// sent when it runs, so none reaches the history. The reply ends as `TruncatedToolCall`
+    /// so the user learns what was lost.
+    fn drop_cut_off_calls(&mut self) {
+        if !self.stop_reason.is_cut_off() || self.calls.is_empty() {
+            return;
+        }
+        self.calls.clear();
+        self.stop_reason = StopReason::TruncatedToolCall;
+    }
+
     fn push_text(&mut self, t: &str) {
         match self.blocks.last_mut() {
             Some(ContentBlock::Text { text }) => text.push_str(t),
@@ -317,6 +375,7 @@ async fn stream_step<S: RunSink>(
                 }
                 Some(ProviderEvent::Done(stop_reason)) => {
                     step.stop_reason = stop_reason;
+                    step.drop_cut_off_calls();
                     return StepEnd::Done(step);
                 }
                 Some(ProviderEvent::Error(message)) => return StepEnd::Failed { message, produced },
@@ -341,13 +400,140 @@ enum CallEnd {
     Abort,
 }
 
+/// The run's questions: where tool calls' questions arrive, which are open, and where the
+/// user's answers come in.
+struct Asking {
+    inbox: Option<AskInbox>,
+    ids: Arc<Mutex<HashSet<String>>>,
+    answers: mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
+}
+
+impl Asking {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            inbox: None,
+            ids: Arc::default(),
+            answers: mpsc::unbounded_channel().1,
+        }
+    }
+
+    /// Drives `call` to its end, announcing each question it asks (tagged with `call_id`)
+    /// and passing the answers back. A question closes when answered, after
+    /// `APPROVAL_TIMEOUT`, or when the call ends. `None` when the run is cancelled or its
+    /// listener went away while a question was open.
+    async fn serve<S: RunSink>(
+        &mut self,
+        mut call: ToolFuture,
+        call_id: &str,
+        emitter: &mut RunEmitter<S>,
+        cancel: &CancellationToken,
+    ) -> Option<ToolOutput> {
+        let Self {
+            inbox,
+            ids,
+            answers,
+        } = self;
+        let mut waiting: HashMap<
+            String,
+            (oneshot::Sender<ApprovalDecision>, tokio::time::Instant),
+        > = HashMap::new();
+        let close = |emitter: &mut RunEmitter<S>, id: String, decision| {
+            ids.lock().expect("asks lock").remove(&id);
+            emitter.emit(RunEventPayload::AskClosed {
+                call_id: call_id.to_owned(),
+                id,
+                decision,
+            });
+        };
+        let out = loop {
+            let deadline = waiting.values().map(|(_, at)| *at).min();
+            let was_waiting = !waiting.is_empty();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break None,
+                out = &mut call => break Some(out),
+                ask = next_ask(inbox) => {
+                    let Ask { question, reply } = ask;
+                    // The asker already gave up (its command ended).
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let id = uuid::Uuid::new_v4().to_string();
+                    ids.lock().expect("asks lock").insert(id.clone());
+                    waiting.insert(id.clone(), (reply, tokio::time::Instant::now() + APPROVAL_TIMEOUT));
+                    if !was_waiting {
+                        emitter.emit(RunEventPayload::Phase { phase: RunPhase::AwaitingApproval });
+                    }
+                    let Question::Network { host, port } = question;
+                    emitter.emit(RunEventPayload::NetworkAsk {
+                        call_id: call_id.to_owned(),
+                        id,
+                        host,
+                        port,
+                    });
+                }
+                Some((id, decision)) = answers.recv() => {
+                    if let Some((reply, _)) = waiting.remove(&id) {
+                        let _ = reply.send(decision);
+                        close(emitter, id, Some(decision));
+                    }
+                }
+                _ = async { match deadline { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
+                    let now = tokio::time::Instant::now();
+                    let expired: Vec<String> = waiting
+                        .iter()
+                        .filter(|(_, (_, at))| *at <= now)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in expired {
+                        waiting.remove(&id);
+                        close(emitter, id, None);
+                    }
+                }
+                _ = tokio::time::sleep(APPROVAL_LIVENESS_CHECK), if was_waiting => {
+                    if emitter.is_disconnected() {
+                        cancel.cancel();
+                        break None;
+                    }
+                }
+            }
+            if was_waiting && waiting.is_empty() {
+                emitter.emit(RunEventPayload::Phase {
+                    phase: RunPhase::CallingTools,
+                });
+            }
+        };
+        // Still open: the call ended (or the run stopped) before an answer.
+        for (id, _) in waiting.drain() {
+            close(emitter, id, None);
+        }
+        out
+    }
+}
+
+/// The next question in `inbox`; never, once nothing can ask any more.
+async fn next_ask(inbox: &mut Option<AskInbox>) -> Ask {
+    loop {
+        match inbox {
+            Some(i) => match i.0.recv().await {
+                Some(ask) => return ask,
+                None => *inbox = None,
+            },
+            None => std::future::pending().await,
+        }
+    }
+}
+
 async fn run_loop<S: RunSink>(
-    request: RunRequest,
+    mut request: RunRequest,
     mut emitter: RunEmitter<S>,
     cancel: CancellationToken,
     slots: Arc<Semaphore>,
     approvals: Approvals,
+    mut asking: Asking,
 ) {
+    asking.inbox = request.asks.take();
     emitter.emit(RunEventPayload::Phase {
         phase: RunPhase::Queued,
     });
@@ -377,6 +563,7 @@ async fn run_loop<S: RunSink>(
     let mut tools = request.tools;
     let mut completion = request.completion;
     let mut tool_steps = 0usize;
+    let max_tool_steps = request.max_tool_steps.max(1);
 
     loop {
         // Re-derive the offered definitions each step: on-demand loading adds tools as
@@ -417,20 +604,6 @@ async fn run_loop<S: RunSink>(
             return;
         }
         tool_steps += 1;
-        if tool_steps > MAX_TOOL_STEPS {
-            emitter.emit(RunEventPayload::Notice {
-                message: format!(
-                    "Stopped after {MAX_TOOL_STEPS} tool steps; run the prompt again to continue."
-                ),
-            });
-            emitter.emit(RunEventPayload::Phase {
-                phase: RunPhase::Completed,
-            });
-            emitter.emit(RunEventPayload::Completed {
-                stop_reason: StopReason::EndTurn,
-            });
-            return;
-        }
 
         // Persist the assistant step in the working transcript, in stream order.
         let blocks = step
@@ -475,6 +648,7 @@ async fn run_loop<S: RunSink>(
                 &call,
                 &mut tools,
                 &approvals,
+                &mut asking,
                 &mut emitter,
                 &cancel,
                 &mut first_execute,
@@ -518,6 +692,18 @@ async fn run_loop<S: RunSink>(
             role: Role::Tool,
             blocks: results,
         });
+        // Budget used up: stop before asking the model again, so no tool call it requests
+        // is dropped and the stored reply ends on complete tool results — a new user turn
+        // ("Continue") then replays cleanly on every provider.
+        if tool_steps >= max_tool_steps {
+            emitter.emit(RunEventPayload::Phase {
+                phase: RunPhase::Completed,
+            });
+            emitter.emit(RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit,
+            });
+            return;
+        }
     }
 }
 
@@ -527,6 +713,7 @@ async fn execute_call<S: RunSink>(
     call: &ToolCallInfo,
     tools: &mut Option<RunTools>,
     approvals: &Approvals,
+    asking: &mut Asking,
     emitter: &mut RunEmitter<S>,
     cancel: &CancellationToken,
     first_execute: &mut bool,
@@ -752,10 +939,9 @@ async fn execute_call<S: RunSink>(
         });
     }
     emit_now!(ToolCallStatus::Running);
-    let out = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return CallEnd::Abort,
-        out = host.call(&server_id, &tool_name, parsed, cancel.clone()) => out,
+    let running = host.call(&server_id, &tool_name, parsed, cancel.clone());
+    let Some(out) = asking.serve(running, &call.id, emitter, cancel).await else {
+        return CallEnd::Abort;
     };
     CallEnd::Emit {
         content: cap_result_with(out.content, result_cap),
@@ -794,6 +980,8 @@ mod tests {
             tools: None,
             notices: Vec::new(),
             fallback: None,
+            max_tool_steps: 25,
+            asks: None,
         }
     }
 
@@ -1122,6 +1310,161 @@ mod tests {
         assert!(!wire.contains("sig-") && !wire.contains("test_family"));
     }
 
+    fn tool_step(id: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(format!("step {id}")),
+            ProviderEvent::ToolCall {
+                id: id.into(),
+                name: "fs__read".into(),
+                arguments: "{}".into(),
+            },
+            ProviderEvent::Done(StopReason::ToolUse),
+        ]
+    }
+
+    fn scripted_tool_run(
+        steps: Vec<Vec<ProviderEvent>>,
+        max_tool_steps: usize,
+    ) -> (RunRequest, Arc<Mutex<Vec<CompletionRequest>>>) {
+        use crate::agent::tools::tests as tool_tests;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let catalog = vec![tool_tests::entry("fs", "read", "Read", &mut namer)];
+        let mut req = request(ChatId::new(), Duration::ZERO);
+        req.provider = Arc::new(ScriptedProvider {
+            steps: Mutex::new(steps),
+            requests: requests.clone(),
+        });
+        req.tools = Some(RunTools::new(
+            Arc::new(tool_tests::NoopHost),
+            catalog,
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        req.max_tool_steps = max_tool_steps;
+        (req, requests)
+    }
+
+    #[tokio::test]
+    async fn a_used_up_step_budget_stops_after_the_last_results() {
+        let (req, requests) =
+            scripted_tool_run(vec![tool_step("c1"), tool_step("c2"), tool_step("c3")], 2);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit
+            }
+        );
+        // Both budgeted steps ran their calls; the model was not asked a third time, so no
+        // requested call was dropped unrun.
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                RunEventPayload::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["c1", "c2"]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.payload, RunEventPayload::Notice { .. })),
+            "the stop reason explains itself; no notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_finishes_within_the_budget_ends_normally() {
+        let done = vec![
+            ProviderEvent::TextDelta("all done".into()),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (req, requests) = scripted_tool_run(vec![tool_step("c1"), done], 2);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::EndTurn
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_zero_step_budget_still_allows_one_step() {
+        let (req, requests) = scripted_tool_run(vec![tool_step("c1"), tool_step("c2")], 0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::StepLimit
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_step_cut_off_by_a_token_limit_never_runs_its_calls() {
+        // Adapters like Anthropic's close a tool_use block cut off mid-arguments as a call.
+        let cut = vec![
+            ProviderEvent::ReasoningDelta("I will call the tool".into()),
+            ProviderEvent::ToolCall {
+                id: "c1".into(),
+                name: "fs__read".into(),
+                arguments: "{\"path\": \"a.t".into(),
+            },
+            ProviderEvent::Done(StopReason::MaxTokens),
+        ];
+        let (req, requests) = scripted_tool_run(vec![cut], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::TruncatedToolCall
+            }
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(!events.iter().any(|e| matches!(
+            e.payload,
+            RunEventPayload::ToolCall { .. } | RunEventPayload::ToolResult { .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_step_without_calls_keeps_max_tokens() {
+        let cut = vec![
+            ProviderEvent::TextDelta("partial".into()),
+            ProviderEvent::Done(StopReason::MaxTokens),
+        ];
+        let (req, _) = scripted_tool_run(vec![cut], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed {
+                stop_reason: StopReason::MaxTokens
+            }
+        );
+    }
+
     /// A host whose policy can be tightened while an approval prompt is open. Calling it
     /// changes `target`, which the pending-approval test uses as proof the write did not run.
     struct FlipHost {
@@ -1182,10 +1525,12 @@ mod tests {
             tool: String::new(),
             arguments: serde_json::json!({}),
         };
+        let mut asking = Asking::none();
         let pending = execute_call(
             &call,
             &mut tools,
             &approvals,
+            &mut asking,
             &mut emitter,
             &cancel,
             &mut first,
@@ -1214,6 +1559,129 @@ mod tests {
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// Asks two questions while it runs and returns the answers; gives up on the second
+    /// after a moment, as a command that ends while it waits.
+    struct AskingHost {
+        asks: crate::agent::RunAsks,
+    }
+
+    impl ToolHost for AskingHost {
+        fn policy(&self, _: &str, _: &str) -> ToolPolicy {
+            ToolPolicy::AlwaysAllow
+        }
+        fn set_policy(&self, _: &str, _: &str, _: ToolPolicy) {}
+        fn call(&self, _: &str, _: &str, _: Value, _: CancellationToken) -> ToolFuture {
+            let asks = self.asks.clone();
+            Box::pin(async move {
+                let question = |host: &str, port| Question::Network {
+                    host: host.into(),
+                    port,
+                };
+                let first = asks.ask(question("one.test", 443)).await;
+                let second = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    asks.ask(question("two.test", 8080)),
+                )
+                .await
+                .ok()
+                .flatten();
+                ToolOutput::text(format!("{first:?} {second:?}"), false)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn questions_asked_during_a_call_are_announced_answered_and_closed() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = tool_tests::entry("srv", "fetch", "Fetch", &mut namer);
+        let exposed = entry.spec.name.clone();
+        let (asks, inbox) = crate::agent::RunAsks::interactive();
+        let mut tools = Some(RunTools::new(
+            Arc::new(AskingHost { asks }),
+            vec![entry],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        let (answer, answers) = mpsc::unbounded_channel();
+        let ids: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let mut asking = Asking {
+            inbox: Some(inbox),
+            ids: ids.clone(),
+            answers,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut emitter =
+            RunEmitter::new(tx, ChatId::new(), RunId::new(), EmitterConfig::default());
+        let cancel = CancellationToken::new();
+        let mut first = true;
+        let call = ToolCallInfo {
+            id: "fetch-call".into(),
+            name: exposed,
+            server: None,
+            tool: String::new(),
+            arguments: serde_json::json!({}),
+        };
+        let pending = execute_call(
+            &call,
+            &mut tools,
+            &approvals,
+            &mut asking,
+            &mut emitter,
+            &cancel,
+            &mut first,
+        );
+        tokio::pin!(pending);
+        let id = loop {
+            tokio::select! {
+                _ = &mut pending => panic!("finished before asking"),
+                ev = rx.recv() => {
+                    if let RunEventPayload::NetworkAsk { call_id, id, host, port } = ev.unwrap().payload {
+                        assert_eq!((call_id.as_str(), host.as_str(), port), ("fetch-call", "one.test", 443));
+                        break id;
+                    }
+                }
+            }
+        };
+        // As `resolve_ask` does.
+        assert!(ids.lock().unwrap().remove(&id));
+        answer
+            .send((id.clone(), ApprovalDecision::AllowOnce))
+            .unwrap();
+        // The second question is never answered: it closes when the call ends.
+        let CallEnd::Emit { content, .. } = pending.await else {
+            panic!("aborted");
+        };
+        assert_eq!(content[0]["text"], "Some(AllowOnce) None");
+        assert!(ids.lock().unwrap().is_empty());
+        let mut asked = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev.payload {
+                RunEventPayload::NetworkAsk { host, .. } => asked.push(format!("ask {host}")),
+                RunEventPayload::AskClosed {
+                    call_id,
+                    id: closed,
+                    decision,
+                } => {
+                    assert_eq!(call_id, "fetch-call");
+                    asked.push(format!("closed {} {decision:?}", closed == id));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            asked,
+            [
+                "closed true Some(AllowOnce)",
+                "ask two.test",
+                "closed false None"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1248,6 +1716,7 @@ mod tests {
             &call,
             &mut tools,
             &approvals,
+            &mut Asking::none(),
             &mut emitter,
             &cancel,
             &mut first,
@@ -1291,6 +1760,7 @@ mod tests {
             &disabled,
             &mut tools,
             &approvals,
+            &mut Asking::none(),
             &mut emitter,
             &cancel,
             &mut first,
@@ -1311,6 +1781,7 @@ mod tests {
             &unloaded,
             &mut tools,
             &approvals,
+            &mut Asking::none(),
             &mut emitter,
             &cancel,
             &mut first,
@@ -1349,6 +1820,7 @@ mod tests {
             &unknown,
             &mut tools,
             &approvals,
+            &mut Asking::none(),
             &mut emitter,
             &cancel,
             &mut first,

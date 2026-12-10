@@ -56,6 +56,26 @@ describe("applyRunEvent", () => {
     expect(turnText(t)).toBe("Checking.\n\nDone.");
   });
 
+  it("tracks the questions a running call asks until they close", () => {
+    let t = emptyTurn();
+    const call = { id: "c1", name: "run_command", server: "Native tools", tool: "run_command", arguments: {} };
+    t = applyRunEvent(t, ev(0, { type: "tool_call", call }));
+    t = applyRunEvent(t, ev(1, { type: "network_ask", call_id: "c1", id: "a1", host: "example.com", port: 443 }));
+    t = applyRunEvent(t, ev(2, { type: "network_ask", call_id: "c1", id: "a2", host: "cdn.example.com", port: 8443 }));
+    // A question for a call this turn doesn't have changes nothing.
+    t = applyRunEvent(t, ev(3, { type: "network_ask", call_id: "zz", id: "a3", host: "x.test", port: 80 }));
+    const asks = () => (t.segments[0]?.kind === "tool" ? t.segments[0].asks : null);
+    expect(asks()).toEqual([
+      { id: "a1", host: "example.com", port: 443 },
+      { id: "a2", host: "cdn.example.com", port: 8443 },
+    ]);
+    t = applyRunEvent(t, ev(4, { type: "ask_closed", call_id: "c1", id: "a1", decision: "allow_once" }));
+    expect(asks()?.map((a) => a.id)).toEqual(["a2"]);
+    t = applyRunEvent(t, ev(5, { type: "tool_result", call_id: "c1", content: [], is_error: false, status: "completed" }));
+    expect(asks()).toEqual([]);
+    expect(t.segments).toHaveLength(1);
+  });
+
   it("keeps thinking around tool calls in separate segments", () => {
     let t = emptyTurn();
     t = applyRunEvent(t, ev(0, { type: "thinking_delta", text: "Plan" }));

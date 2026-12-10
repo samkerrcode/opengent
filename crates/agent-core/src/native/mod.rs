@@ -15,6 +15,7 @@ pub(crate) mod files;
 mod folders;
 mod host;
 mod location;
+pub mod network;
 pub(crate) mod paths;
 pub mod preview;
 mod workspace;
@@ -29,7 +30,7 @@ use ts_rs::TS;
 use crate::config::DataRoot;
 use crate::domain::ChatId;
 use crate::mcp::{PermissionScope, ToolInfo};
-use crate::sandbox::{Sandbox, SandboxStatus};
+use crate::sandbox::{Probe, Sandbox, SandboxStatus};
 use crate::settings::NativeToolsSettings;
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
@@ -37,12 +38,12 @@ use crate::Result;
 
 pub use folders::MAX_FOLDERS;
 pub(crate) use host::BuiltinHost;
-pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief};
+pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 pub use location::NativeFileLocation;
 
 /// Reserved server id of the built-in file tools in permission scopes.
 pub const NATIVE_SERVER_ID: &str = "builtin:native";
-/// Reserved server id of the built-in artifact tools (`create_chart`) in permission scopes.
+/// Reserved server id of the built-in artifact tools (`show_chart`) in permission scopes.
 pub const ARTIFACTS_SERVER_ID: &str = "builtin:artifacts";
 /// How the built-in tools are labeled to the user and the model.
 pub const NATIVE_DISPLAY_NAME: &str = "Native tools";
@@ -55,7 +56,8 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "list_files",
     "preview_data",
     "run_command",
-    "create_chart",
+    "show_chart",
+    "show_canvas",
 ];
 
 /// Every native tool, in the order Settings and the Tools menu list them: the file tools,
@@ -73,17 +75,28 @@ pub(crate) fn def(name: &str) -> Option<&'static files::ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
+/// Tools that are Allow only through their own per-tool entry: a group-wide Allow (in Settings,
+/// a chat or an agent) never covers them. `run_command` runs shell commands, possibly unsandboxed.
+pub fn needs_explicit_allow(server_id: &str, tool: &str) -> bool {
+    server_id == NATIVE_SERVER_ID && tool == command::RUN_COMMAND
+}
+
 /// Server ids that belong to built-in tools rather than MCP connections.
 pub fn is_reserved_server(id: &str) -> bool {
     id == NATIVE_SERVER_ID || id == ARTIFACTS_SERVER_ID
 }
 
-/// Folders a chat's or agent's native tools may use besides the workspace.
+/// Folders a chat's or agent's native tools may use besides the workspace, and the domains
+/// its commands may reach besides Settings' allowed domains.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NativeToolsConfig {
     #[serde(default)]
     pub folders: Vec<NativeFolder>,
+    /// Canonical `crate::sandbox::network` rules, changed only through `network`'s
+    /// `add_domain`/`remove_domain` (and an "Always allow" answer).
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 /// A user-granted folder. Picked natively, so `path` never comes from the webview; the
@@ -199,10 +212,34 @@ impl NativeTools {
         &self.sandbox
     }
 
+    /// Runs the sandbox probe now, on its own thread. It starts test processes and waits
+    /// for them, so it shouldn't first run inside a synchronous request or on an async
+    /// worker; whoever needs it before it finishes waits for the same result.
+    pub fn warm_sandbox(self: &Arc<Self>) {
+        let native = self.clone();
+        std::thread::spawn(move || {
+            // Probes the sandbox, then whether it can hold commands to a proxy.
+            native.sandbox.network_available();
+        });
+    }
+
     /// `run_command` may be offered (when native tools are on): a sandbox enforces it on
-    /// this host, or the user opted in to running commands without one.
+    /// this host, or this host has none and the user opted in to running commands without
+    /// one. Not while a sandbox this host has fails its check, opt-in or not.
     pub fn commands_allowed(&self, settings: &NativeToolsSettings) -> bool {
-        self.sandbox.enforced() || settings.allow_unsandboxed_commands
+        match self.sandbox.probe() {
+            Probe::Enforced => true,
+            Probe::Unavailable { .. } => settings.allow_unsandboxed_commands,
+            Probe::Failed { .. } => false,
+        }
+    }
+
+    /// Sandboxed commands may be given a proxy: the sandbox can hold them to it, and where
+    /// they could also look up any domain name (Windows), the user allowed that. Whether
+    /// they then reach anything is `settings.network`'s call. Probes (blocking) on first use.
+    pub fn commands_network(&self, settings: &NativeToolsSettings) -> bool {
+        self.sandbox.network_available()
+            && (settings.allow_name_lookups || !self.sandbox.network_resolves_names())
     }
 
     pub(crate) fn data_root(&self) -> &Path {
@@ -357,5 +394,117 @@ pub(crate) mod test_support {
             root,
             tmp: std::fs::canonicalize(&tmp).unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::resolve_data_root;
+    use crate::sandbox::{Confined, Launch, Probe, SandboxBackend, SandboxPolicy};
+
+    /// Enforces, holds commands to a proxy as told, and may let them look up names.
+    struct Backend {
+        network: bool,
+        resolves: bool,
+    }
+
+    impl SandboxBackend for Backend {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> std::result::Result<Confined, String> {
+            Err("not in this test".into())
+        }
+        fn probe_network(&self) -> bool {
+            self.network
+        }
+        fn network_resolves_names(&self) -> bool {
+            self.resolves
+        }
+    }
+
+    /// Where commands can also look up names, network waits for the user's opt-in.
+    #[test]
+    fn commands_get_network_where_names_resolve_only_after_the_opt_in() {
+        let tmp = std::env::temp_dir().join(format!("opengent-native-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp)).unwrap();
+        let native = |network, resolves| {
+            NativeTools::with_sandbox(
+                &root,
+                Sandbox::with_backend(Arc::new(Backend { network, resolves })),
+            )
+        };
+        let off = NativeToolsSettings::default();
+        let on = NativeToolsSettings {
+            allow_name_lookups: true,
+            ..NativeToolsSettings::default()
+        };
+        for (network, resolves, settings, expected) in [
+            (true, false, &off, true),
+            (true, true, &off, false),
+            (true, true, &on, true),
+            (false, false, &on, false),
+            (false, true, &on, false),
+        ] {
+            assert_eq!(
+                native(network, resolves).commands_network(settings),
+                expected,
+                "network {network}, resolves {resolves}, opted in {}",
+                settings.allow_name_lookups
+            );
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Probes as told.
+    struct Fixed(Probe);
+
+    impl SandboxBackend for Fixed {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            self.0.clone()
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> std::result::Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// The unsandboxed opt-in offers commands only where there's no sandbox, never as a
+    /// fallback for one that failed its check.
+    #[test]
+    fn the_opt_in_offers_commands_only_without_a_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("opengent-native-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp)).unwrap();
+        let reason = || "test".to_owned();
+        let off = NativeToolsSettings::default();
+        let on = NativeToolsSettings {
+            allow_unsandboxed_commands: true,
+            ..NativeToolsSettings::default()
+        };
+        for (probe, settings, expected) in [
+            (Probe::Enforced, &off, true),
+            (Probe::Unavailable { reason: reason() }, &off, false),
+            (Probe::Unavailable { reason: reason() }, &on, true),
+            (Probe::Failed { reason: reason() }, &off, false),
+            (Probe::Failed { reason: reason() }, &on, false),
+        ] {
+            let native = NativeTools::with_sandbox(
+                &root,
+                Sandbox::with_backend(Arc::new(Fixed(probe.clone()))),
+            );
+            assert_eq!(
+                native.commands_allowed(settings),
+                expected,
+                "{probe:?}, opted in {}",
+                settings.allow_unsandboxed_commands
+            );
+        }
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

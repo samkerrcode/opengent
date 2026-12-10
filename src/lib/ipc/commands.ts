@@ -56,9 +56,13 @@ import type { NativeFileLocation } from "$lib/generated/bindings/NativeFileLocat
 import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
 import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSettings";
+import type { CommandNetwork } from "$lib/generated/bindings/CommandNetwork";
 import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
+import type { CanvasFrame } from "$lib/generated/bindings/CanvasFrame";
+import type { IsolationStatus } from "$lib/generated/bindings/IsolationStatus";
+import type { CanvasSpec } from "$lib/generated/bindings/CanvasSpec";
 import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
 import type { ChartSeries } from "$lib/generated/bindings/ChartSeries";
 import type { ChartPoint } from "$lib/generated/bindings/ChartPoint";
@@ -66,6 +70,7 @@ import type { ChartType } from "$lib/generated/bindings/ChartType";
 import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
+  CommandNetwork,
   NativeFileLocation,
   NativeFolder,
   NativeToolsSettings,
@@ -73,6 +78,9 @@ export type {
   SandboxStatus,
   Artifact,
   ArtifactToolsStatus,
+  CanvasFrame,
+  IsolationStatus,
+  CanvasSpec,
   ChartSpec,
   ChartSeries,
   ChartPoint,
@@ -231,11 +239,15 @@ export const commands = {
   setToolSettings: (settings: ToolSettings) => invoke<void>("set_tool_settings", { settings }),
   resolveToolApproval: (runId: RunId, callId: string, decision: ApprovalDecision) =>
     invoke<boolean>("resolve_tool_approval", { runId, callId, decision }),
+  /** Answers a question a running call asked (`network_ask`); false if it's no longer open. */
+  resolveToolAsk: (runId: RunId, askId: string, decision: ApprovalDecision) =>
+    invoke<boolean>("resolve_tool_ask", { runId, askId, decision }),
 
   // Built-in native tools. Folders are picked natively and named by alias, never by path.
   getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
   /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
   setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
+  setNameLookups: (allow: boolean) => invoke<Settings>("set_name_lookups", { allow }),
   listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
   /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
   addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),
@@ -244,15 +256,31 @@ export const commands = {
   removeNativeFolder: (scope: PermissionScope, name: string) =>
     invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
   openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
+  /** A scope's allowed network domains, as Rust stores them (canonical). */
+  listNativeDomains: (scope: PermissionScope) => invoke<string[]>("list_native_domains", { scope }),
+  /** Rust checks and normalizes the entry; rejects with the reason when it can't be allowed. */
+  addNativeDomain: (scope: PermissionScope, domain: string) =>
+    invoke<string[]>("add_native_domain", { scope, domain }),
+  removeNativeDomain: (scope: PermissionScope, domain: string) =>
+    invoke<string[]>("remove_native_domain", { scope, domain }),
   /** Where a native tool call's relative `path` is now (resolved in Rust); `null` if gone. */
   nativeFileLocation: (chatId: ChatId, path: string) =>
     invoke<NativeFileLocation | null>("native_file_location", { chatId, path }),
   /** Reveals that file in the OS file manager; Rust re-resolves the path. */
   revealNativeFile: (chatId: ChatId, path: string) => invoke<void>("reveal_native_file", { chatId, path }),
 
-  // Artifacts (charts) created by built-in tools, rendered from storage.
+  // Artifacts (charts, canvases) created by built-in tools, rendered from storage.
   getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),
   getArtifact: (chatId: ChatId, id: string) => invoke<Artifact>("get_artifact", { chatId, id }),
+  /** Whether canvases can run here. Waits (up to 10 s) for the startup check, so callers
+   *  load it in the background and show a pending state meanwhile. */
+  getIsolationStatus: () => invoke<IsolationStatus>("get_isolation_status"),
+  /** Starts a canvas: a sandboxed frame URL whose token loads only this chat's canvas.
+   *  Refused unless webview isolation is enforced on this computer. */
+  mintCanvasToken: (chatId: ChatId, artifactId: string) =>
+    invoke<CanvasFrame>("mint_canvas_token", { chatId, artifactId }),
+  /** Ends a frame's access (Stop, or its card unmounting); the token never works again. */
+  revokeCanvasToken: (token: string) => invoke<void>("revoke_canvas_token", { token }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

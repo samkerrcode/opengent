@@ -12,10 +12,31 @@ use super::files::ToolDef;
 use super::paths::{Access, PathResult, Roots};
 use super::workspace;
 use crate::domain::ToolAccess;
+use crate::sandbox::proxy::{Refusal, Report};
 use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, ShellDirs};
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// How a sandbox refusal reads in a command's output, lowercase: `EPERM`. Matched anywhere
+/// in the output, so a command that merely prints it gets the note too; the note is worded
+/// for that.
+#[cfg(not(windows))]
+const SANDBOX_DENIALS: &[&str] = &["operation not permitted"];
+/// `ERROR_ACCESS_DENIED` (cmd, Win32 programs, Python's `WinError 5`), .NET's "Access to the
+/// path '…' is denied", Node's `EPERM`/`EACCES`, and `WSAEACCES` for a blocked socket.
+#[cfg(windows)]
+const SANDBOX_DENIALS: &[&str] = &[
+    "access is denied",
+    "access to the path",
+    "operation not permitted",
+    "permission denied",
+    "forbidden by its access permissions",
+];
+/// How the note after a refused command names the error.
+#[cfg(not(windows))]
+const DENIAL_NAME: &str = "\"Operation not permitted\"";
+#[cfg(windows)]
+const DENIAL_NAME: &str = "An access error";
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
 
 #[cfg(windows)]
@@ -136,6 +157,7 @@ pub(crate) fn limits(req: &Request, result_cap: usize) -> Limits {
     Limits {
         timeout: req.timeout,
         max_output: result_cap.saturating_sub(400).clamp(1_000, 100_000),
+        pause: None,
     }
 }
 
@@ -148,9 +170,58 @@ fn seconds(d: Duration) -> String {
     }
 }
 
-/// The model's view of a finished command. A timeout is a tool error that still carries
-/// the output so far.
-pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
+/// Whether `output` shows the kind of refusal the sandbox causes.
+fn denied(output: &str) -> bool {
+    let output = output.to_lowercase();
+    SANDBOX_DENIALS.iter().any(|d| output.contains(d))
+}
+
+/// What a command's proxy let through and refused, for the model.
+fn network_notes(report: &Report) -> String {
+    let mut notes = String::new();
+    if !report.reached.is_empty() {
+        let reached: Vec<String> = report.reached.iter().map(ToString::to_string).collect();
+        notes.push_str(&format!("\n[Network: reached {}.]", reached.join(", ")));
+    }
+    if !report.refused.is_empty() {
+        let refused: Vec<String> = report
+            .refused
+            .iter()
+            .map(|(t, r)| format!("{t} ({})", r.reason()))
+            .collect();
+        let allowable = report.refused.iter().any(|(_, r)| {
+            matches!(
+                r,
+                Refusal::NotAllowed
+                    | Refusal::NoAnswer
+                    | Refusal::TooMany
+                    | Refusal::PrivateAddress
+            )
+        });
+        notes.push_str(&format!(
+            "\n[Network: refused {}. Commands reach the network only through this proxy; \
+             another tool or address won't get around it.{}]",
+            refused.join("; "),
+            if allowable {
+                " If the task needs one of these domains, tell the user: they can allow it \
+                 (⚒ Tools menu → Native tools → Network)."
+            } else {
+                ""
+            }
+        ));
+    }
+    if report.malformed > 0 {
+        notes.push_str(&format!(
+            "\n[Network: the proxy refused {} request(s) it couldn't read.]",
+            report.malformed
+        ));
+    }
+    notes
+}
+
+/// The model's view of a finished command; `network` is its proxy's report, if it had one.
+/// A timeout is a tool error that still carries the output so far.
+pub(crate) fn format(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResult<String> {
     let o = &ran.outcome;
     let output = if o.output.trim().is_empty() {
         "(no output)".to_owned()
@@ -163,6 +234,24 @@ pub(crate) fn format(ran: &Ran, timeout: Duration) -> PathResult<String> {
             "\n[A process that detached itself from the command was not stopped and still \
              held its output open; anything it printed afterwards is missing.]",
         );
+    }
+    // A model that takes a denial for a wrong path keeps probing; say what it is.
+    if ran.enforced && denied(&o.output) {
+        let network = if network.is_some() {
+            "the network only through their proxy"
+        } else {
+            "no network"
+        };
+        notes.push_str(&format!(
+            "\n[{DENIAL_NAME} here most likely means the sandbox blocked it: commands reach \
+             only the workspace, granted folders and system locations, and {network}. Trying \
+             another command or path won't get around it. If the user wants a folder outside \
+             these, ask them to grant it (⚒ Tools menu → Native tools → Folders → Add \
+             folder…).]"
+        ));
+    }
+    if let Some(report) = network {
+        notes.push_str(&network_notes(report));
     }
     match o.exit {
         Exit::TimedOut => Err(format!(
@@ -261,28 +350,109 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_denials_are_explained_once() {
+        let t = Duration::from_secs(30);
+        let denied = if cfg!(windows) {
+            "Get-Content : Access to the path 'C:\\x' is denied.\nAccess is denied."
+        } else {
+            "ls: /Users/x: Operation not permitted\nls: /Users: Operation not permitted"
+        };
+        let mut confined = ran(Exit::Code(1), denied);
+        confined.enforced = true;
+        let text = format(&confined, t, None).unwrap();
+        assert!(
+            text.starts_with("Exit code: 1") && text.contains(denied),
+            "{text}"
+        );
+        assert_eq!(text.matches("the sandbox blocked it").count(), 1, "{text}");
+        assert!(text.contains("Add folder…"), "{text}");
+        // Not for unsandboxed commands, nor for sandboxed ones that weren't refused.
+        assert!(!format(&ran(Exit::Code(1), denied), t, None)
+            .unwrap()
+            .contains("sandbox"));
+        let mut fine = ran(Exit::Code(0), "ok");
+        fine.enforced = true;
+        assert!(!format(&fine, t, None).unwrap().contains("sandbox"));
+    }
+
+    #[test]
+    fn results_say_what_the_network_reached_and_refused() {
+        use crate::sandbox::network::Target;
+        let t = Duration::from_secs(30);
+        let target = |s: &str| Target::parse_authority(s, None).unwrap();
+        let report = Report {
+            reached: vec![target("registry.npmjs.org:443")],
+            refused: vec![
+                (target("evil.example:443"), Refusal::Blocked),
+                (target("cdn.example:443"), Refusal::NotAllowed),
+            ],
+            malformed: 2,
+        };
+        let text = format(&ran(Exit::Code(0), "ok"), t, Some(&report)).unwrap();
+        assert!(
+            text.contains("[Network: reached registry.npmjs.org:443.]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("evil.example:443 (it is on the blocked domains in Settings)")
+                && text.contains("cdn.example:443 (it isn't on the allowed domains)"),
+            "{text}"
+        );
+        assert!(text.contains("they can allow it"), "{text}");
+        assert!(text.contains("refused 2 request(s)"), "{text}");
+        // Blocked alone: nothing the user can allow from the Tools menu.
+        let blocked = Report {
+            reached: vec![],
+            refused: vec![(target("evil.example:443"), Refusal::Blocked)],
+            malformed: 0,
+        };
+        let text = format(&ran(Exit::Code(6), ""), t, Some(&blocked)).unwrap();
+        assert!(
+            !text.contains("reached") && !text.contains("they can allow it"),
+            "{text}"
+        );
+        // Nothing happened on the network: nothing to say.
+        let quiet = format(&ran(Exit::Code(0), "ok"), t, Some(&Report::default())).unwrap();
+        assert_eq!(quiet, "Exit code: 0 (1.2 s)\nok");
+        // The denial note says what the network is.
+        let denied = if cfg!(windows) {
+            "Access is denied."
+        } else {
+            "Operation not permitted"
+        };
+        let mut confined = ran(Exit::Code(1), denied);
+        confined.enforced = true;
+        assert!(format(&confined, t, Some(&Report::default()))
+            .unwrap()
+            .contains("the network only through their proxy"));
+        assert!(format(&confined, t, None)
+            .unwrap()
+            .contains("and no network"));
+    }
+
+    #[test]
     fn results_report_the_exit() {
         let t = Duration::from_secs(30);
         assert_eq!(
-            format(&ran(Exit::Code(0), "hi\n"), t).unwrap(),
+            format(&ran(Exit::Code(0), "hi\n"), t, None).unwrap(),
             "Exit code: 0 (1.2 s)\nhi"
         );
         assert_eq!(
-            format(&ran(Exit::Code(2), ""), t).unwrap(),
+            format(&ran(Exit::Code(2), ""), t, None).unwrap(),
             "Exit code: 2 (1.2 s)\n(no output)"
         );
-        assert!(format(&ran(Exit::Signal(9), "x"), t)
+        assert!(format(&ran(Exit::Signal(9), "x"), t, None)
             .unwrap()
             .starts_with("Killed by signal 9"));
         let mut detached = ran(Exit::TimedOut, "partial");
         detached.outcome.incomplete = true;
-        let e = format(&detached, t).unwrap_err();
+        let e = format(&detached, t, None).unwrap_err();
         assert!(!e.contains("every process"), "{e}");
         assert!(
             e.contains("except one that detached") && e.contains("was not stopped"),
             "{e}"
         );
-        let e = format(&ran(Exit::TimedOut, "partial"), t).unwrap_err();
+        let e = format(&ran(Exit::TimedOut, "partial"), t, None).unwrap_err();
         assert!(e.contains("every process"), "{e}");
         assert!(
             e.starts_with("Timed out after 30 s") && e.ends_with("partial"),

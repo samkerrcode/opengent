@@ -17,6 +17,7 @@ import { applyRunEvent, emptyTurn, isTerminal, type AssistantTurn, type TurnSegm
 import type { ToolCallStatus } from "$lib/ipc/commands";
 import { providerStore } from "$features/providers/provider-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
+import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 import { nav } from "$lib/state/nav.svelte";
 import { blockedReason } from "$lib/attachments";
 
@@ -51,6 +52,9 @@ export interface Chat {
 }
 
 const SEND_DEBOUNCE_MS = 120;
+/** Sent by Continue on a reply stopped at the tool step limit; same text as Rust's
+ * `launcher::CONTINUE_PROMPT` (the CLI suggests it). */
+export const CONTINUE_PROMPT = "Continue the task.";
 
 function fromStored(m: StoredMessage): TurnItem {
   if (m.role === "user") {
@@ -84,6 +88,7 @@ function fromStored(m: StoredMessage): TurnItem {
         status: "completed",
         content: null,
         isError: false,
+        asks: [],
       });
     } else if (b.type === "tool_result") {
       const seg = segments.find(
@@ -106,6 +111,9 @@ function fromStored(m: StoredMessage): TurnItem {
     segments,
     usage: m.usage,
     error: m.error,
+    // Why a completed reply ended (e.g. the tool step limit), so its explanation survives the
+    // post-run refresh and reloads.
+    stopReason: m.end_reason,
     phase:
       m.status === "complete" ? "completed"
       : m.status === "cancelled" ? "cancelled"
@@ -268,6 +276,7 @@ class ChatStore {
       this.error = describeError(e);
       return;
     }
+    artifactStore.forgetChat(id);
     this.chats = this.chats.filter((c) => c.summary.id !== id);
     if (this.activeId === id) {
       this.activeId = this.chats[0]?.summary.id ?? null;
@@ -442,6 +451,20 @@ class ChatStore {
       pages_rendered: a.pages_rendered ?? 0,
     }));
     await this.send(chat, prev.text, replaceFrom);
+  }
+
+  /** Continues a reply that stopped at the tool step limit: a short new turn in the same
+   * chat, so the model picks up from its history instead of starting over. */
+  async continueTurn(chat: Chat) {
+    const last = chat.items.at(-1);
+    if (!last || last.kind !== "assistant" || last.turn.stopReason !== "step_limit" || chat.activeRunId) return;
+    // Files staged in the composer belong to the user's next message, not to Continue:
+    // `send` reads them before its first await, so set them aside just for that part.
+    const staged = chat.pending;
+    chat.pending = [];
+    const sent = this.send(chat, CONTINUE_PROMPT);
+    chat.pending = staged;
+    await sent;
   }
 
   async stop(chat: Chat) {

@@ -3,9 +3,12 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::db::{now_ms, sql_err};
-use crate::domain::{AgentId, ChatId, ContentBlock, Message, Role, RunId, ScheduleId, Usage};
+use crate::artifacts;
+use crate::domain::{
+    AgentId, ChatId, ContentBlock, Message, Role, RunId, ScheduleId, StopReason, Usage,
+};
 use crate::mcp::permissions::ChatToolOverrides;
-use crate::native::NativeToolsConfig;
+use crate::native::{NativeToolsConfig, ARTIFACTS_SERVER_ID};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -75,6 +78,10 @@ pub struct StoredMessage {
     pub run_id: Option<RunId>,
     pub usage: Option<Usage>,
     pub error: Option<String>,
+    /// Why a completed assistant reply ended (e.g. `step_limit`: the tool-step budget ran
+    /// out before the model finished). `None` for user messages, replies that didn't
+    /// complete, and replies stored before this was recorded.
+    pub end_reason: Option<StopReason>,
     #[ts(type = "number")]
     pub created_at: i64,
 }
@@ -286,7 +293,8 @@ pub fn get_chat(conn: &Connection, id: ChatId) -> Result<ChatDetail> {
 pub fn list_messages(conn: &Connection, chat_id: ChatId) -> Result<Vec<StoredMessage>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT id, chat_id, seq, role, blocks, status, model, run_id, usage, error, created_at
+            "SELECT id, chat_id, seq, role, blocks, status, model, run_id, usage, error, created_at,
+                    end_reason
              FROM messages WHERE chat_id = ?1 ORDER BY seq",
         )
         .map_err(sql_err)?;
@@ -304,12 +312,25 @@ pub fn list_messages(conn: &Connection, chat_id: ChatId) -> Result<Vec<StoredMes
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, i64>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })
         .map_err(sql_err)?;
     rows.map(|r| {
-        let (id, chat_id, seq, role, blocks, status, model, run_id, usage, error, created_at) =
-            r.map_err(sql_err)?;
+        let (
+            id,
+            chat_id,
+            seq,
+            role,
+            blocks,
+            status,
+            model,
+            run_id,
+            usage,
+            error,
+            created_at,
+            end_reason,
+        ) = r.map_err(sql_err)?;
         Ok(StoredMessage {
             id,
             chat_id: parse_id(chat_id, "chat")?,
@@ -325,6 +346,7 @@ pub fn list_messages(conn: &Connection, chat_id: ChatId) -> Result<Vec<StoredMes
                 .transpose()
                 .map_err(|e| Error::Internal(e.to_string()))?,
             error,
+            end_reason: end_reason.as_deref().and_then(StopReason::parse),
             created_at,
         })
     })
@@ -369,11 +391,15 @@ pub fn get_tool_overrides(conn: &Connection, id: ChatId) -> Result<ChatToolOverr
         .optional()
         .map_err(sql_err)?
         .ok_or_else(|| Error::NotFound(format!("chat {id}")))?;
-    match raw {
-        Some(s) => serde_json::from_str(&s)
-            .map_err(|e| Error::Internal(format!("corrupt chat tool overrides: {e}"))),
-        None => Ok(ChatToolOverrides::default()),
+    let Some(s) = raw else {
+        return Ok(ChatToolOverrides::default());
+    };
+    let mut o: ChatToolOverrides = serde_json::from_str(&s)
+        .map_err(|e| Error::Internal(format!("corrupt chat tool overrides: {e}")))?;
+    if let Some(artifacts) = o.servers.get_mut(ARTIFACTS_SERVER_ID) {
+        artifacts::migrate_renamed_policies(&mut artifacts.policies);
     }
+    Ok(o)
 }
 
 pub fn set_tool_overrides(conn: &Connection, id: ChatId, o: &ChatToolOverrides) -> Result<()> {
@@ -412,9 +438,10 @@ pub fn get_native_tools(conn: &Connection, id: ChatId) -> Result<Option<NativeTo
     .transpose()
 }
 
-/// Stores a plain chat's native tool folders; an empty config is stored as unset.
+/// Stores a plain chat's native tool folders and allowed domains; an empty config is stored
+/// as unset.
 pub fn set_native_tools(conn: &Connection, id: ChatId, config: &NativeToolsConfig) -> Result<()> {
-    let value = if config.folders.is_empty() {
+    let value = if *config == NativeToolsConfig::default() {
         None
     } else {
         Some(json(config)?)
@@ -479,18 +506,28 @@ pub fn has_streaming(conn: &Connection, chat_id: ChatId) -> Result<bool> {
     .map_err(sql_err)
 }
 
-/// The stored status of one message, or `None` if it no longer exists. How a host learns a
-/// run's durable outcome: read after the terminal event, it is queued behind the run's final
-/// write (see `launcher::launch`).
-pub fn message_status(conn: &Connection, message_id: &str) -> Result<Option<MessageStatus>> {
+/// The stored status of one message and, for a completed reply, why it ended; `None` if
+/// the message no longer exists. How a host learns a run's durable outcome: read after the
+/// terminal event, it is queued behind the run's final write (see `launcher::launch`).
+pub fn message_status(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<(MessageStatus, Option<StopReason>)>> {
     conn.query_row(
-        "SELECT status FROM messages WHERE id = ?1",
+        "SELECT status, end_reason FROM messages WHERE id = ?1",
         params![message_id],
-        |r| r.get::<_, String>(0),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
     )
     .optional()
     .map_err(sql_err)
-    .map(|s| s.map(|s| MessageStatus::parse(&s)))
+    .map(|row| {
+        row.map(|(status, reason)| {
+            (
+                MessageStatus::parse(&status),
+                reason.as_deref().and_then(StopReason::parse),
+            )
+        })
+    })
 }
 
 /// Stores a new turn in one write transaction: after a retry's truncation, the user message
@@ -637,17 +674,32 @@ pub fn checkpoint_assistant_blocks(
     Ok(())
 }
 
+/// Stores a reply's final content and outcome. `end_reason` is kept only for a complete
+/// reply; the other statuses already say why the reply ended.
 pub fn finalize_assistant_message(
     conn: &Connection,
     message_id: &str,
     blocks: &[ContentBlock],
     status: MessageStatus,
+    end_reason: Option<StopReason>,
     usage: Option<Usage>,
     error: Option<&str>,
 ) -> Result<()> {
+    let end_reason = end_reason
+        .filter(|_| status == MessageStatus::Complete)
+        .map(StopReason::as_str);
     conn.execute(
-        "UPDATE messages SET blocks = ?2, status = ?3, usage = ?4, error = ?5, updated_at = ?6 WHERE id = ?1",
-        params![message_id, json(&blocks)?, status.as_str(), usage.map(|u| json(&u)).transpose()?, error, now_ms()],
+        "UPDATE messages SET blocks = ?2, status = ?3, end_reason = ?4, usage = ?5, error = ?6,
+         updated_at = ?7 WHERE id = ?1",
+        params![
+            message_id,
+            json(&blocks)?,
+            status.as_str(),
+            end_reason,
+            usage.map(|u| json(&u)).transpose()?,
+            error,
+            now_ms()
+        ],
     )
     .map_err(sql_err)?;
     if status != MessageStatus::Complete {
@@ -717,14 +769,59 @@ mod tests {
         let id = begin_assistant_message(&mut c, chat.id, RunId::new(), "p", "m").unwrap();
         assert_eq!(
             message_status(&c, &id).unwrap(),
-            Some(MessageStatus::Streaming)
+            Some((MessageStatus::Streaming, None))
         );
-        finalize_assistant_message(&c, &id, &[], MessageStatus::Cancelled, None, None).unwrap();
+        finalize_assistant_message(
+            &c,
+            &id,
+            &[],
+            MessageStatus::Complete,
+            Some(StopReason::StepLimit),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             message_status(&c, &id).unwrap(),
-            Some(MessageStatus::Cancelled)
+            Some((MessageStatus::Complete, Some(StopReason::StepLimit)))
+        );
+        assert_eq!(
+            get_chat(&c, chat.id).unwrap().messages[0].end_reason,
+            Some(StopReason::StepLimit)
+        );
+        // Only a complete reply keeps a reason: the other statuses already say why.
+        finalize_assistant_message(
+            &c,
+            &id,
+            &[],
+            MessageStatus::Cancelled,
+            Some(StopReason::Cancelled),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            message_status(&c, &id).unwrap(),
+            Some((MessageStatus::Cancelled, None))
         );
         assert_eq!(message_status(&c, "missing").unwrap(), None);
+    }
+
+    #[test]
+    fn an_unknown_end_reason_reads_as_unset() {
+        let mut c = conn();
+        let chat = create_chat(&c, "x").unwrap();
+        let id = begin_assistant_message(&mut c, chat.id, RunId::new(), "p", "m").unwrap();
+        c.execute(
+            "UPDATE messages SET status = 'complete', end_reason = 'from_the_future' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        assert_eq!(get_chat(&c, chat.id).unwrap().messages[0].end_reason, None);
+        assert_eq!(
+            message_status(&c, &id).unwrap(),
+            Some((MessageStatus::Complete, None))
+        );
     }
 
     #[test]
@@ -744,6 +841,32 @@ mod tests {
     }
 
     #[test]
+    fn artifact_overrides_saved_under_an_old_tool_name_carry_over() {
+        use crate::domain::ToolPolicy;
+        let c = conn();
+        let chat = create_chat(&c, "x").unwrap();
+        // As 0.3 stored it; an MCP server's tool of the same name is not an artifact tool.
+        let stored = serde_json::json!({ "servers": {
+            "builtin:artifacts": { "off": false, "policies": { "create_chart": "block" } },
+            "charts": { "off": false, "policies": { "create_chart": "ask" } },
+        } });
+        c.execute(
+            "UPDATE chats SET tool_overrides = ?2 WHERE id = ?1",
+            params![chat.id.to_string(), stored.to_string()],
+        )
+        .unwrap();
+        let o = get_tool_overrides(&c, chat.id).unwrap();
+        let artifacts = &o.servers[ARTIFACTS_SERVER_ID].policies;
+        assert_eq!(artifacts.get("show_chart"), Some(&ToolPolicy::Block));
+        assert!(!artifacts.contains_key("create_chart"));
+        assert_eq!(
+            o.servers["charts"].policies.get("create_chart"),
+            Some(&ToolPolicy::Ask)
+        );
+        assert!(!o.servers["charts"].policies.contains_key("show_chart"));
+    }
+
+    #[test]
     fn native_tools_round_trip() {
         use crate::native::NativeFolder;
         let c = conn();
@@ -755,6 +878,7 @@ mod tests {
                 path: "/tmp/src".into(),
                 writable: false,
             }],
+            domains: vec!["example.com".into()],
         };
         set_native_tools(&c, chat.id, &config).unwrap();
         assert_eq!(get_native_tools(&c, chat.id).unwrap(), Some(config));
@@ -804,6 +928,7 @@ mod tests {
                 },
             ],
             MessageStatus::Complete,
+            Some(StopReason::EndTurn),
             Some(Usage::default()),
             None,
         )
@@ -811,6 +936,7 @@ mod tests {
         let detail = get_chat(&c, chat.id).unwrap();
         let last = detail.messages.last().unwrap();
         assert_eq!(last.status, MessageStatus::Complete);
+        assert_eq!(last.end_reason, Some(StopReason::EndTurn));
         assert_eq!(
             last.blocks,
             vec![
@@ -925,6 +1051,7 @@ mod tests {
                 },
             ],
             MessageStatus::Complete,
+            None,
             None,
             None,
         )

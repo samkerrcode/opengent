@@ -12,7 +12,160 @@ Entries are one or two lines, written for users, and start with the area they to
 **Breaking**. How a feature works belongs in the feature guide, not here. New entries go
 under *Unreleased*.
 
-## Unreleased
+## 0.4.0 (Unreleased)
+
+### Added
+
+- **Platform**: The macOS and Windows installs now include a third-party notices file,
+  `licenses/THIRD-PARTY-NOTICES.txt`, with the license texts of every Rust crate and frontend
+  package built into the app and the CLI, and of the Rust standard library, SQLite and
+  Microsoft's WebView2 loader. It is generated from the lockfiles on every build, which fails
+  on a dependency without a recognised license.
+- **Platform**: A `NOTICE` file with OpenGent's copyright, which redistributions under
+  Apache-2.0 must keep. The macOS and Windows installs carry it in their `licenses` folder, and
+  the Windows installers show it on their license page.
+- **Chat**: A reply that runs out of tool steps now says so and offers **Continue**, which
+  picks the task up in the same chat. The explanation is saved with the reply, so it's still
+  there after a reload. Previously such a reply just ended as *Done*.
+- **Tools**: *Tool steps per reply* in *Settings → General* (default 25, up to 100), with an
+  optional per-agent limit in the agent editor. Scheduled runs of an agent without its own
+  limit use at most 8.
+- **Platform**: `opengent run` exits with code `4` when the reply stopped at the tool step
+  limit, and prints the command that continues it on stderr.
+- **Chat**: A reply cut off by a token limit now says what was lost: a tool call that was cut
+  off and not run, or reasoning with no answer. The notice is saved with the reply, so it's
+  still there after a reload.
+- **Tools**: Models can make canvases, interactive pages such as calculators and
+  simulations, with the built-in `show_canvas` tool (*Show canvas*). A canvas is saved with
+  the chat and turned on and off with charts in *Settings → Artifacts*. `opengent run`
+  reports one as a `[canvas]` line.
+- **Chat**: Canvases run in the chat. The canvas card's **Run preview** starts the page in a
+  sandboxed frame, **Stop** unloads it, and **Source** shows its code as highlighted text.
+  The card's maximize button spreads it over the chat area without restarting the page.
+  Nothing runs until you click, and only one canvas runs at a time. Where the app can't
+  confirm its window is locked down, a canvas shows only its source, with the reason;
+  *Settings → General → About* shows this as **Canvas isolation**.
+  On macOS, a canvas stuck in a loop no longer freezes the app for good: when the window
+  stops answering for 10 seconds while a canvas runs, the app restarts the window's web
+  process and reloads it with every canvas stopped.
+- **Tools**: On macOS, `run_command` runs in a Seatbelt sandbox, with no opt-in needed:
+  commands read only system locations (not the machine's data among them, such as
+  `/Library/Preferences` or Homebrew's `var` and `etc`), the workspace and granted folders,
+  write only to the workspace and read-write folders, and have no network. The sandbox is
+  checked against a test policy before the first command and is reported unavailable if it
+  doesn't hold. The *Run commands without a
+  sandbox* switch and the **Not sandboxed** badge now appear only where no sandbox is
+  available. Models are told what they can't reach and ask you to grant a folder instead of
+  probing for it.
+- **Tools**: On Windows 11 24H2 and later, `run_command` runs in a BaseContainer, Windows'
+  kernel-enforced process sandbox (through Microsoft's MXC SDK), with no opt-in needed and
+  the same limits as on macOS, plus no clipboard. It is never run with the weaker isolation
+  that changes your folders' permissions. On Windows 10 and earlier Windows 11 versions,
+  *Settings* says why there is no sandbox and the opt-in remains.
+- **Tools**: On Windows, sandboxed commands can use the network once you turn on **Allow
+  network for commands** in *Settings → Native tools → Commands* and confirm. Windows'
+  sandbox can't stop them from looking up domain names, which can leak small amounts of
+  data, so it's off until you allow it. Ports on this computer are reached only through the
+  proxy there.
+- **Tools**: Sandboxed commands can reach the domains you allow. Each command gets its own
+  proxy, and the sandbox lets it connect to nothing else. Set *Network* in *Settings →
+  Native tools → Commands* (*Off*, *Allowed domains only*, or the default *Allowed domains,
+  ask about others*) along with allowed and blocked domains for every chat. Each chat or agent
+  has its own list in the ⚒ Tools menu → *Native tools* → *Network*.
+- **Chat**: When a command tries a domain no list allows, its card asks **Let this command
+  reach …?** while the command waits, its time limit paused: *Allow* for the rest of the
+  reply, *Always allow* in this chat or for this agent, or *Deny*. Scheduled runs never
+  ask; they reach only the allowed domains.
+- **Tools**: Commands can reach servers on your home or company network: allow the server's
+  name together with its address or range (`192.168.1.20`, `10.0.0.0/8`).
+- **Tools**: Network entries can list ports (`db.example.com:5432,5433`,
+  `example.com:8000-8100`); without ports they still allow only 80 and 443. Under the new
+  collapsed **Advanced** section you can allow services on this computer by port (a local
+  database or dev server). Any program can connect to these, database clients included, and
+  every other port stays closed.
+- **Platform**: `opengent run` asks about such a domain on the terminal and refuses it
+  without one or with `--json`.
+
+### Changed
+
+- **Tools**: On Windows, `run_command` starts PowerShell with its execution policy set to
+  *Bypass* for that process, so script shims such as `npm.ps1` run whatever the machine's
+  policy.
+- **Chat**: The cut-off notice now names both causes — the model's output limit or the
+  server's context window — and points to the provider's *Context window* setting.
+- **Platform**: `opengent run` also exits with code `4` when the reply was cut off by a token
+  limit, with a note on stderr.
+- **Tools**: The default tool step limit rose from 8 to 25. At the limit, the reply now ends
+  after that step's results instead of dropping the calls the model asked for next.
+- **Tools**: The chart tool is renamed from `create_chart` to `show_chart` (*Show chart*),
+  since it only shows the user a chart and changes nothing. Permissions you set for it in
+  Settings, a chat or an agent carry over, and older chats keep showing their charts.
+- **Tools**: *Settings → Artifacts* hides the tool permissions while artifacts are off,
+  since they have no effect then.
+- **Tools**: Models are told that git in a sandboxed command has no identity, and to commit
+  with a name and email you give them instead of failing the first commit or inventing one
+  (#185).
+
+### Fixed
+
+- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
+  limit on high-DPI displays.
+- **Platform**: When the app can't start (for example, its database was made by a newer
+  version, or its data folder can't be read), it now shows the error and the data folder in a
+  dialog, then quits. Previously it closed with no message.
+- **Tools**: A command that reaches one domain over both HTTP and HTTPS at once now asks
+  about it once. Previously it could show two identical questions, and if you allowed one and
+  denied the other, the allow won for the rest of the reply.
+- **Providers**: A tool call cut off by a token limit is never run. Gemini could previously
+  run such a call; Anthropic replies sent it to the tool loop, where it failed, and the run
+  kept going.
+- **Tools**: On Windows, `run_command` now returns PowerShell's errors, warnings and
+  `Write-Host` output as plain text, as a console shows them. Previously the model got them as
+  serialized CLIXML, which was noisy and used up the output budget.
+
+### Security
+
+- **Agents**: An agent's group-wide *Allow* for native tools no longer covers `run_command`.
+  Like *Settings*, it runs commands without asking only when `run_command` itself is set to
+  *Allow*. The agent editor never offered this, but a saved agent could hold it (#113).
+- **Tools**: Commands (macOS) and file tools can't change git hooks or configuration in a
+  granted folder, which your own `git` would run unsandboxed; see #185 for commit identity.
+- **Tools**: On macOS, `git` works in sandboxed commands: Apple's tool shims couldn't read
+  Xcode's license record or a developer folder chosen with `xcode-select --switch`, and
+  Homebrew's git couldn't read its system-wide settings.
+- **Tools**: On macOS and on Windows 11 24H2 and later, a failed sandbox check no longer lets
+  commands run unsandboxed when **Run commands without a sandbox** is on. Commands are refused
+  while *Settings* shows *Check failed*, and the check is retried at most once a minute instead
+  of lasting until the app restarts; *Settings* shows the result without a restart. The switch
+  now applies only where the sandbox is missing (`sandbox-exec` on macOS, the BaseContainer on
+  older Windows).
+- **Tools**: A command's proxy decides each domain before looking up its address. It never
+  connects to this computer or a cloud metadata address. It reaches a private network
+  address only when an allowed entry is that address or its range, so a domain name alone
+  can't be pointed at your router. Blocked domains win over every allowed list, on every
+  port. A command's result names what it reached and what was refused.
+  On Windows, a command can connect only to its own proxy's port: not to other services on
+  the computer, the local network or the internet directly.
+- **Tools**: On Windows, the *Allow network for commands* dialog, *Settings* and the feature
+  guide now say that devices on a private network can connect to a server a command starts
+  when Windows Firewall allows its program. A second device reached one on Windows 11 26H2
+  (`mxc-sdk` 1.0.1); Windows' sandbox requires this for the proxy, so it can't be turned off
+  (#167).
+- **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
+  longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
+  DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content
+  process crashes, the app page reloads instead of staying blank (up to three times a
+  minute, so a page that crashes on load doesn't reload forever). Nothing changes in normal
+  use: the window makes no network requests of its own.
+- **Platform**: Canvases are served only to an isolated frame, from the app's own
+  `artifact` scheme, at a link that opens one chat's canvas and is revoked when the frame
+  stops, closes or its chat is deleted, with a policy that blocks every network request.
+  The window may frame only that scheme, in the platform's own form, and on Windows the app
+  page and its frames are now guarded separately: the page can't load a canvas and a frame
+  can't load the app.
+- **Chat**: The bundled DOMPurify sanitizer is updated to 3.5.0 for CVE-2026-140391 and
+  CVE-2026-144292 (`SAFE_FOR_TEMPLATES` bypasses). OpenGent was not affected: it doesn't
+  use that option, and it sanitizes HTML strings with `<form>` removed.
 
 ## 0.3.0 — 2026-12-03
 
@@ -103,9 +256,6 @@ under *Unreleased*.
   command-line runs as well as schedules.
 
 ### Fixed
-
-- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
-  limit on high-DPI displays.
 
 - **Tools**: Clicking a button in the ⚒ Tools menu, such as a connection's expand arrow, no
   longer sends the message you were typing.

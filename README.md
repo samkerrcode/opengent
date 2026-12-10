@@ -36,7 +36,9 @@ It's built to be equally at home on a personal machine and in a business setting
   tool with *Allow / Ask / Disable* permissions enforced below the UI, and build reusable
   **agents** that run on schedules. The source is open, auditable, and permissively licensed.
 
-https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
+https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
+
+
 
 <p align="center">
   <a href="#install">Install</a> ·
@@ -61,13 +63,22 @@ https://github.com/user-attachments/assets/e552658e-231b-44a2-97c2-7181deb878e3
   read-only until you confirm read-write. Paths are confined in Rust, so `..`, absolute
   paths and symlinks can't escape. When the model saves a file, you can reveal it in
   Finder / Explorer or copy its path. See [native tools](docs/features.md#native-tools--workspace).
-- **Shell commands, opt-in.** With your explicit opt-in, models can run commands in the
-  chat's workspace. Each command asks for approval by default, gets a scrubbed environment,
-  and is stopped together with every process it started. OS sandbox backends are on the
-  [roadmap](#proposed-features). See [commands](docs/features.md#commands).
+- **Sandboxed shell commands.** Models can run commands in the chat's workspace. On macOS
+  and Windows 11 24H2 or later they run in a kernel-enforced sandbox (Seatbelt; a
+  BaseContainer on Windows): no access to your home folder, writes only to the workspace and
+  the folders you grant, and network only to the domains you allow, through a proxy that
+  asks you about any other domain while the command waits. On older Windows versions they
+  need your explicit opt-in. Each command asks for approval by default, gets a
+  scrubbed environment, and is stopped together with every process it started. See
+  [commands](docs/features.md#commands) and [network for
+  commands](docs/features.md#network-for-commands).
 - **Charts in replies.** Models can show line, bar, area, scatter and pie charts. The app
   draws them from validated values, or straight from a CSV / JSON file in the workspace, so
   the data never has to pass through the conversation. See [charts](docs/features.md#charts).
+- **Interactive canvases.** Models can write a small interactive page, such as a calculator
+  or a simulation. It runs only when you click **Run preview**, in a sandboxed frame with no
+  network and no access to the app; **Stop** unloads it and **Source** shows the code. See
+  [canvases](docs/features.md#canvases).
 - **Real tools, real permissions.** Connect [MCP](https://modelcontextprotocol.io) servers over
   stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
   Each tool is *Allow*, *Ask*, or *Disable*. Permissions are enforced in Rust at dispatch,
@@ -224,8 +235,7 @@ numbered phases:
 |---|---|
 | **Encrypted chats** | A lock toggle in the composer prompts for a password. Every message in that chat is encrypted at rest with a strong, ideally quantum-resistant algorithm, and you have to unlock the chat again after navigating away or relaunching. |
 | **Security policies** | A policies menu with configurable data masking. Sensitive values are detected and replaced with placeholder tokens before a prompt leaves the app, the model is told to keep the tokens, and the original values are restored in the response. Each classification (phone numbers, SSN/TIN, email addresses) can be toggled separately. |
-| **Interactive HTML canvas** | Models write self-contained interactive HTML, such as calculators, simulations and small widgets. It runs in an isolated, network-blocked frame inside the chat, and only when you click **Run preview**; Stop unloads it and Source shows the code. Charts were the first artifact; the canvas is next: [#54](https://github.com/samkerrcode/opengent/issues/54), built in [#114](https://github.com/samkerrcode/opengent/issues/114)–[#117](https://github.com/samkerrcode/opengent/issues/117). |
-| **Sandboxed commands & web search** | `run_command` has shipped behind an opt-in. Next come OS sandbox backends (Seatbelt on macOS [#50](https://github.com/samkerrcode/opengent/issues/50), MXC on Windows [#51](https://github.com/samkerrcode/opengent/issues/51)) and a domain-allowlist network proxy ([#52](https://github.com/samkerrcode/opengent/issues/52)), so commands can run confined by default. After that: web search over free, configurable sources and APIs. |
+| **Web search** | Web search over free, configurable sources and APIs. |
 | **Image generation** | Text-to-image, with automatic detection of provider models that support it. |
 
 Also in open issues, at different stages of design:
@@ -258,8 +268,11 @@ start? Try an issue labeled
 - **Command line.** Not in the release downloads yet, so build it from source ([#65](https://github.com/samkerrcode/opengent/issues/65)). It
   can't attach files or change providers, connections or permissions.
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
-  `run_command` has no sandbox yet: commands run only after you opt in, with your account's
-  full permissions (see [Sandboxed commands](#proposed-features)). Per-tool limits are in the
+  `run_command` has no sandbox on Windows 10 or Windows 11 before 24H2: there, commands run
+  only after you opt in, with your account's full permissions. In the Windows sandbox, programs installed only for you (under `AppData` or
+  your home folder) can't run unless you grant their folder, and commands get network only
+  after you turn on *Allow network for commands*, because Windows then also lets them look
+  up any domain name (DNS). Per-tool limits are in the
   [feature guide](docs/features.md#native-tools--workspace).
 - **Context.** When a chat outgrows the model's context window, the oldest turns are
   trimmed; there is no summarization yet.
@@ -288,11 +301,15 @@ regularly. In short:
   Folders come only from the native folder picker, start read-only, and need a native
   confirmation dialog to become read-write; their paths aren't shown to the model. File
   contents a tool reads are sent to your model provider, like the rest of the chat.
-- Shell commands (`run_command`) have no sandbox yet. They are off until you turn on *Run
-  commands without a sandbox* and confirm in a native dialog; then they run with your
-  account's privileges, ask for approval by default, get a scrubbed environment, and are
-  stopped with every process they started when they finish or time out. OS sandbox
-  backends are planned ([#50](https://github.com/samkerrcode/opengent/issues/50), [#51](https://github.com/samkerrcode/opengent/issues/51)).
+- Shell commands (`run_command`) ask for approval by default, get a scrubbed environment,
+  and are stopped with every process they started when they finish or time out. On macOS
+  (Seatbelt) and Windows 11 24H2 or later (a BaseContainer) they run in a deny-by-default
+  sandbox: they read only system locations (not the machine's data folders among them), the
+  workspace and granted folders, write only to the workspace and read-write folders, and
+  reach the network only through a per-command proxy that allows only the domains you
+  allow (servers on your own network only when you also allow their address or range). Where no sandbox is available (Windows 10, earlier Windows 11) they are
+  off until you turn on *Run commands without a sandbox* and confirm in a native dialog;
+  then they run with your account's privileges.
 - Local chat data isn't encrypted at rest (it relies on OS account isolation and disk
   encryption). Per-chat encryption is on the [roadmap](#proposed-features).
 
@@ -369,7 +386,7 @@ Svelte UI  ──typed commands / ordered Channel──▶  Tauri host (src-taur
                                              ├── mcp         rmcp client (stdio, Streamable HTTP)
                                              ├── native      built-in file tools, per-chat workspace
                                              ├── sandbox     run_command launch path, sandbox abstraction
-                                             └── artifacts   create_chart: chart specs, snapshots
+                                             └── artifacts   show_chart, show_canvas: specs, snapshots
 ```
 
 Design rules (contributor conventions live in [AGENTS.md](AGENTS.md)):
@@ -420,6 +437,7 @@ recommended for contributors. Contributions are welcome on **approved issues onl
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Redistributions under Apache-2.0 must keep the [NOTICE](NOTICE) file (section 4(d)).
 
 OpenGent was created by Sam Kerr ([@samkerrcode](https://github.com/samkerrcode)), co-authored
 with AI. If you use this code in a paid product, attribution to the original creator is

@@ -100,6 +100,7 @@ connect to anything or touch the keychain, and they never print secret values.
 | `1` | The run or command failed (the reason is on stderr) |
 | `2` | Usage error: bad arguments, or something named that doesn't exist |
 | `3` | Cancelled: Ctrl-C, a termination signal, or the output was closed |
+| `4` | Incomplete: the reply was stored but stopped before the model finished — at the tool step limit (continue it with `--chat`, see below) or cut off by a token limit (see [Troubleshooting](#troubleshooting)) |
 | `130` | A second Ctrl-C quit without waiting for the cancellation to be saved |
 
 ## Running prompts
@@ -142,6 +143,15 @@ its id is printed on stderr (`chat <id> — continue it with …`). Chats made h
 chats: they appear in the app's sidebar, and a chat started in the app can be continued here.
 A continued chat keeps its model unless `--model` says otherwise, and keeps its agent — an
 agent's chat can only be continued with that agent.
+
+**Long tasks.** A reply may take a limited number of tool steps (*Settings → General → Tool
+steps per reply* in the app, or the agent's own limit; an agent run without a terminal uses
+at most 8 unless the agent sets one). A reply that reaches the limit is stored with what it
+did so far, and `run` exits with `4` and prints how to continue:
+
+```text
+note: stopped at the tool step limit before the model finished — continue with `opengent run --chat <id> "Continue the task."`
+```
 
 **Stopping.** Ctrl-C cancels the run, waits up to ten seconds for the cancellation to be
 saved, and exits with `3`; what was generated so far stays in the chat, marked cancelled.
@@ -201,19 +211,34 @@ line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave nat
 the chat has them.
 
 **Commands.** `run_command` follows the app's stored settings too: it is offered only when
-native tools are on and *Run commands without a sandbox* is turned on in the app's
-*Settings → Native tools* (while no sandbox is available), and it asks before each command
-unless its permission is *Allow*. The command line can't turn that switch on — it needs the
+native tools are on and either the sandbox is available (macOS, Windows 11 24H2 or later)
+or *Run commands without a sandbox* is turned on in the app's *Settings → Native tools*, and it asks before each
+command unless its permission is *Allow*. Sandboxed commands get the same limits as in the
+app (no home folder; network only to the domains you allow, see below). The command line can't turn that switch on — it needs the
 app's confirmation dialog — and has no options for it. Commands run in the chat's
 workspace, and every process a command starts is stopped when it finishes, times out, or
 the run is interrupted (Ctrl-C).
 
-**Charts.** The built-in `create_chart` tool (*Settings → Artifacts*, on by default) follows
+**Network.** A sandboxed command reaches only the domains allowed in the app: in *Settings →
+Native tools → Commands* for every chat, and in the chat's or agent's ⚒ Tools menu →
+*Native tools* → *Network*. When *Network* is set to ask and a command tries a domain no list
+covers, the command line asks on the terminal while the command waits:
+
+```text
+[network] a command wants to reach example.com. Allow it for this reply? [y/N]
+```
+
+`y` allows that domain for the rest of the reply; anything else refuses it for the rest of
+the reply. There is no "always allow" here: add the domain in the app to keep it. Piped,
+scripted and `--json` runs never ask: a domain no list covers is refused at once, and the
+command's result says why (agent runs on a schedule behave the same).
+
+**Charts.** The built-in `show_chart` tool (*Settings → Artifacts*, on by default) follows
 the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
 title and each series' range:
 
 ```text
-[tool] Artifacts/create_chart
+[tool] Artifacts/show_chart
 [chart] Quarterly sales (open the chat in the app to see it)
   - 2026: 4 point(s), min 140 USD, max 190 USD
 ```
@@ -221,6 +246,19 @@ title and each series' range:
 The chart is saved with the chat, so it appears when you open the chat in the app. With
 `--json`, the `tool_result` event's `content` has the summary as a `text` part and an
 `{"type": "artifact", "id", "kind": "chart", "version", "title"}` part.
+
+**Canvases.** The built-in `show_canvas` tool (an interactive HTML page; on and off with
+charts) follows the same rules. A canvas runs only in the app, so stderr gets one
+`[canvas]` line with its title, and its HTML is never printed:
+
+```text
+[tool] Artifacts/show_canvas
+[canvas] Tip calculator (open the chat in the app to see it)
+```
+
+With `--json`, the `tool_result` event has a short `text` part and an artifact part with
+`"kind": "canvas"`. The page is in the `tool_call` event's `arguments`, as the model sent
+it, like any tool call's arguments.
 
 ## Scripting
 
@@ -262,7 +300,9 @@ incompatibly. `payload.type` is one of:
 | `cancelled` | — | Last event of a cancelled run |
 | `failed` | `message` | Last event of a failed run |
 
-Exactly one of the last three ends every stream. With [`jq`](https://jqlang.org):
+Exactly one of the last three ends every stream. The app's `network_ask` and `ask_closed`
+events (a command asking whether it may reach a domain) never appear: with `--json` nobody
+can answer, so commands don't ask. With [`jq`](https://jqlang.org):
 
 ```sh
 # The reply text
@@ -338,9 +378,12 @@ The command line and the app can run at the same time, and so can several comman
 | `the database is in use by an older version` | The running app (or another `opengent`) is older than this binary. Close it, or update it |
 | `denied run_command: its arguments are … characters, too long to review in full here` | The command is longer than a terminal prompt shows in full (20,000 characters), so it can't be approved from the command line |
 | `denied <server>/<tool>: it needs approval and nobody can answer here` | The tool is set to *Ask* and the run isn't on a terminal. Set it to *Allow* in the app, or run it in a terminal without `--json` |
+| A command's result says `refused <domain>:<port> (it isn't on the allowed domains)` | Allow the domain in the app (*Settings → Native tools → Commands*, or the chat's or agent's ⚒ Tools menu → *Native tools* → *Network*), or run in a terminal without `--json` to be asked |
 | `<tool> is set to Allow, but its definition changed or was never reviewed in the app` | Open Connections in the app and review the tool; the command line can't approve a changed definition |
 | `warning: <server> isn't connected (…)` | The reason is in the parentheses. For `sign in to it in the app`, sign in there — the command line can't open a browser sign-in |
 | `<server> is turned off in Connections` | `--mcp` and `--tool` can't turn a connection on; do that in the app |
 | `warning: the OS credential store is unavailable` | The keychain can't be reached (for example in a session without a login keychain), so stored API keys can't be read |
 | A keychain prompt on macOS | Expected for a newly built binary; see [Install](#install) |
+| `stopped at the tool step limit before the model finished` (exit `4`) | The reply used all its tool steps. Run the printed command to continue in the same chat, or raise *Tool steps per reply* in the app (or the agent's limit) |
+| `the reply was cut off by a token limit` (exit `4`) | The model reached its output limit, or the server's context window filled up (local servers report both the same way). If it adds `a tool call was cut off and not run`, the model never got to use the tool. Check that the provider's context window in the app is no larger than what the server actually serves (for llama.cpp, its `--ctx-size` per slot), then send the prompt again or start a new chat |
 | Nothing useful on stderr | Run again with `OPENGENT_LOG=debug` |

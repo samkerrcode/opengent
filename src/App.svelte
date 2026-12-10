@@ -19,6 +19,8 @@
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
+  import { isolationStore } from "$features/artifacts/canvas/isolation.svelte";
+  import { canvasRunner } from "$features/artifacts/canvas/runner.svelte";
   import { agentStore } from "$features/agents/agent-store.svelte";
   import AgentsView from "$features/agents/AgentsView.svelte";
   import AgentEditor from "$features/agents/AgentEditor.svelte";
@@ -30,6 +32,14 @@
   onMount(async () => {
     // macOS sends ⌘, through the native menu (`OPEN_SETTINGS_EVENT`), not the webview.
     void listen("open-settings", () => nav.toggleSettings());
+    // Every canvas frame lost its grant (isolation revoked, or a WebView2 process ended):
+    // unload the running one and re-read whether canvases can still run.
+    void listen("canvas-frames-reset", () => {
+      canvasRunner.reset();
+      void isolationStore.refresh();
+    });
+    // Can wait up to 10 s for the startup check, so it never holds up the first render.
+    void isolationStore.load();
     try {
       appInfo = await loadAppInfo();
       void mcpStore.init();

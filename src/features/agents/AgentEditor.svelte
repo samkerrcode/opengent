@@ -8,6 +8,8 @@
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import { providerStore } from "$features/providers/provider-store.svelte";
   import { product } from "$lib/generated/product";
+  import { settingsStore } from "$features/settings/settings-store.svelte";
+  import { MAX_TOOL_STEPS, parseToolSteps, UNATTENDED_TOOL_STEPS } from "$features/settings/tool-steps";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
   import Switch from "$lib/components/Switch.svelte";
@@ -46,6 +48,9 @@
   let defaultModel = $state<ModelRef | null>(initialModel());
   let fallbackModel = $state<ModelRef | null>(initial?.fallback_model ? { ...initial.fallback_model } : null);
   let systemPrompt = $state(initial?.system_prompt ?? "");
+  // Empty = the global setting. Svelte binds an empty number input as null.
+  let toolSteps = $state<number | null>(initial?.max_tool_steps ?? null);
+  const toolStepsValid = $derived(toolSteps === null || parseToolSteps(toolSteps) !== null);
   // The built-in tools, as one more tool source next to the MCP servers.
   const native = $derived(nativeStore.status ? nativeSource(nativeStore.status) : null);
   const artifactTools = $derived(artifactStore.status ? nativeSource(artifactStore.status) : null);
@@ -78,7 +83,7 @@
   });
 
   const MAX_PROMPT = 32 * 1024;
-  const canSave = $derived(name.trim().length > 0 && defaultModel !== null && !busy);
+  const canSave = $derived(name.trim().length > 0 && defaultModel !== null && toolStepsValid && !busy);
 
   function toggleServer(s: ToolSource, on: boolean) {
     toolsDirty = true;
@@ -135,6 +140,7 @@
         fallback_model: fallbackModel,
         system_prompt: systemPrompt,
         servers: servers(),
+        max_tool_steps: toolSteps,
       });
       toolsDirty = false;
       if (thenChat) {
@@ -301,7 +307,7 @@
               <Switch checked={cur?.on ?? false} onchange={(v) => toggleServer(artifactTools, v)}>
                 <span class="sname">{artifactStore.status.name}</span>
               </Switch>
-              <span class="sstatus">{artifactStore.status.enabled ? "built-in charts" : "off in Settings"}</span>
+              <span class="sstatus">{artifactStore.status.enabled ? "built-in charts and canvases" : "off in Settings"}</span>
               {#if cur?.on}<span class="scount">{selectedCount(artifactTools, cur.access)}</span>{/if}
             </div>
             {#if cur?.on}
@@ -370,6 +376,27 @@
       {#if mcpStore.servers.length === 0}
         <p class="hint">No MCP servers are connected yet. Add one under Connections to give this agent more tools.</p>
       {/if}
+      <label class="steps">
+        <span>Tool steps per reply <small>(optional)</small></span>
+        <input
+          type="number"
+          min="1"
+          max={MAX_TOOL_STEPS}
+          step="1"
+          bind:value={toolSteps}
+          placeholder={`Default (${settingsStore.settings?.general.max_tool_steps ?? "global"})`}
+          aria-invalid={!toolStepsValid}
+        />
+      </label>
+      <p class="hint" class:warn={!toolStepsValid}>
+        {#if toolStepsValid}
+          How many rounds of tool calls one reply may take before it stops and offers Continue. Empty uses the global
+          setting (General → Replies), at most {UNATTENDED_TOOL_STEPS} in scheduled runs; set a number to use exactly that
+          everywhere.
+        {:else}
+          Enter a whole number from 1 to {MAX_TOOL_STEPS}, or leave it empty.
+        {/if}
+      </p>
     </section>
 
     {#if error}<p class="result bad" role="alert">{error}</p>{/if}
@@ -410,6 +437,8 @@
   label { display: grid; gap: 6px; font-size: 13px; color: var(--fg-muted); }
   label small { color: var(--fg-faint); }
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
+  label.steps { margin-top: var(--space-2); }
+  label.steps input { width: 160px; }
   textarea { width: 100%; resize: vertical; min-height: 140px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg); color: var(--fg); line-height: 1.5; user-select: text; -webkit-user-select: text; }
   textarea:focus-visible { border-color: var(--accent); box-shadow: none; }
   .hint { margin: 0; font-size: 12px; color: var(--fg-faint); line-height: 1.5; }

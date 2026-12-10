@@ -10,8 +10,9 @@ use crate::agents::schedule::next_after;
 use crate::agents::{
     Agent, AgentConfigJson, AgentInput, AgentSchedule, ScheduleInput, ScheduleOutcome,
 };
+use crate::artifacts;
 use crate::domain::{AgentId, ChatId, ScheduleId};
-use crate::native::NativeToolsConfig;
+use crate::native::{NativeToolsConfig, ARTIFACTS_SERVER_ID};
 use crate::{Error, Result};
 
 fn from_json<T: DeserializeOwned>(s: &str, what: &str) -> Result<T> {
@@ -25,10 +26,21 @@ fn agent_row(r: &Row<'_>) -> rusqlite::Result<AgentRow> {
 }
 
 fn to_agent((id, name, config, created_at, updated_at): AgentRow) -> Result<Agent> {
+    let mut config = from_json::<AgentConfigJson>(&config, "agent config")?;
+    for s in config
+        .servers
+        .iter_mut()
+        .filter(|s| s.server_id == ARTIFACTS_SERVER_ID)
+    {
+        artifacts::migrate_renamed_policies(&mut s.policies);
+        if let Some(tools) = &mut s.tools {
+            artifacts::migrate_renamed_names(tools);
+        }
+    }
     Ok(Agent::from_parts(
         parse_id(id, "agent")?,
         name,
-        from_json::<AgentConfigJson>(&config, "agent config")?,
+        config,
         created_at,
         updated_at,
     ))
@@ -120,6 +132,7 @@ pub fn set_agent_servers(
             fallback_model: a.fallback_model,
             system_prompt: a.system_prompt,
             servers,
+            max_tool_steps: a.max_tool_steps,
         },
     )
 }
@@ -138,6 +151,7 @@ pub fn set_agent_native_tools(
         system_prompt: a.system_prompt,
         servers: a.servers,
         native_tools,
+        max_tool_steps: a.max_tool_steps,
     };
     write_agent(conn, Some(id), &a.name, &config)
 }
@@ -452,6 +466,7 @@ mod tests {
                 default_policy: None,
                 policies: Default::default(),
             }],
+            max_tool_steps: None,
         }
     }
 
@@ -463,6 +478,51 @@ mod tests {
             recurrence: rec,
             missed_policy: MissedRunPolicy::Skip,
             enabled: true,
+        }
+    }
+
+    #[test]
+    fn artifact_permissions_saved_under_an_old_tool_name_carry_over() {
+        use crate::domain::ToolPolicy;
+        let c = conn();
+        let mut input = agent_input("Analyst");
+        input.servers.push(AgentServerAccess {
+            server_id: ARTIFACTS_SERVER_ID.into(),
+            tools: None,
+            default_policy: Some(ToolPolicy::AlwaysAllow),
+            policies: Default::default(),
+        });
+        let a = save_agent(&c, input).unwrap();
+        // Rewrite the stored config the way 0.3 saved it: the artifact tool blocked, and a
+        // legacy allow-list on both servers naming `create_chart`.
+        let mut config: serde_json::Value = c
+            .query_row(
+                "SELECT config FROM agents WHERE id = ?1",
+                params![a.id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|s| serde_json::from_str(&s).unwrap())
+            .unwrap();
+        config["servers"][0]["tools"] = serde_json::json!(["create_chart"]);
+        config["servers"][1]["policies"] = serde_json::json!({ "create_chart": "block" });
+        config["servers"][1]["tools"] = serde_json::json!(["create_chart", "show_chart"]);
+        c.execute(
+            "UPDATE agents SET config = ?2 WHERE id = ?1",
+            params![a.id.to_string(), config.to_string()],
+        )
+        .unwrap();
+
+        for a in [
+            get_agent(&c, a.id).unwrap(),
+            list_agents(&c).unwrap().remove(0),
+        ] {
+            let artifacts = &a.servers[1];
+            assert_eq!(
+                artifacts.policies,
+                [("show_chart".to_string(), ToolPolicy::Block)].into()
+            );
+            assert_eq!(artifacts.tools, Some(vec!["show_chart".to_string()]));
+            assert_eq!(a.servers[0].tools, Some(vec!["create_chart".to_string()]));
         }
     }
 
@@ -490,6 +550,26 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_step_limit_round_trips_and_survives_partial_edits() {
+        let c = conn();
+        let a = save_agent(&c, agent_input("Plain")).unwrap();
+        assert_eq!(a.max_tool_steps, None, "unset = the global setting");
+        let mut input = agent_input("Tight");
+        input.max_tool_steps = Some(5);
+        let a = save_agent(&c, input).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5));
+        let a = set_agent_servers(&c, a.id, Vec::new()).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5), "a permission edit keeps it");
+        let a = set_agent_native_tools(&c, a.id, NativeToolsConfig::default()).unwrap();
+        assert_eq!(a.max_tool_steps, Some(5), "a folder edit keeps it");
+        for bad in [0, crate::settings::MAX_TOOL_STEPS + 1] {
+            let mut input = agent_input("Bad");
+            input.max_tool_steps = Some(bad);
+            assert!(matches!(save_agent(&c, input), Err(Error::InvalidInput(_))));
+        }
+    }
+
+    #[test]
     fn saving_an_agent_keeps_its_native_folders() {
         use crate::native::NativeFolder;
         let c = conn();
@@ -501,6 +581,7 @@ mod tests {
                 path: "/tmp/repo".into(),
                 writable: true,
             }],
+            domains: vec!["example.com".into()],
         };
         let a = set_agent_native_tools(&c, a.id, config.clone()).unwrap();
         assert_eq!(a.native_tools, config);

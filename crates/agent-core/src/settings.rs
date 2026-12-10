@@ -7,7 +7,8 @@
 //! one is moved aside and defaults are used, so the app still starts.
 //!
 //! Adding a setting: add the field (with its default) to its section, check its range in
-//! the section's `validate`, run `npm run gen:types`. Don't use `skip_serializing_if` on
+//! the section's `validate` (and bring it to canonical form in `normalize`, if it has one),
+//! run `npm run gen:types`. Don't use `skip_serializing_if` on
 //! fields: a partial update only accepts keys that appear in the serialized settings.
 //! Secrets never go here; use `SecretRef` + `SecretStore`.
 
@@ -23,6 +24,7 @@ use ts_rs::TS;
 use crate::config::{write_private, DataRoot};
 use crate::domain::ToolPolicy;
 use crate::mcp::permissions::{clean_tool_name, MAX_SCOPE_TOOLS};
+use crate::sandbox::network::normalize_domains;
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -57,6 +59,18 @@ pub struct NativeToolsSettings {
     /// available. Off by default; only the app turns it on, after a native confirmation
     /// dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
     pub allow_unsandboxed_commands: bool,
+    /// Sandboxed commands may have network where the sandbox can't also stop them looking
+    /// up domain names (Windows: `SandboxStatus::network_resolves_names`); without it they
+    /// get none there. Off by default; only the app turns it on, after a native
+    /// confirmation dialog (`SettingsStore::set_name_lookups`), never a plain settings update.
+    pub allow_name_lookups: bool,
+    /// What sandboxed commands may reach on the network.
+    pub network: CommandNetwork,
+    /// Domains every chat's and agent's commands may reach (`crate::sandbox::network`'s
+    /// rules, canonical), besides the chat's or agent's own.
+    pub allowed_domains: Vec<String>,
+    /// Domains no command may reach, whatever any list says; never asked about.
+    pub blocked_domains: Vec<String>,
 }
 
 impl Default for NativeToolsSettings {
@@ -66,8 +80,29 @@ impl Default for NativeToolsSettings {
             default_policy: ToolPolicy::AlwaysAllow,
             tool_policies: BTreeMap::new(),
             allow_unsandboxed_commands: false,
+            allow_name_lookups: false,
+            network: CommandNetwork::default(),
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
         }
     }
+}
+
+/// What `run_command`'s sandboxed commands may reach on the network. They reach it only
+/// through a proxy of their own, which lets through only allowed domains (and never a
+/// private address). Unsandboxed commands aren't held to any of this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CommandNetwork {
+    /// No network.
+    Off,
+    /// Only the allowed domains: Settings' and the chat's or agent's own.
+    Allowed,
+    /// The allowed domains, and the user is asked about any other while the command waits.
+    /// Runs nobody is watching (schedules, piped CLI runs) can't ask: they get `Allowed`.
+    #[default]
+    Ask,
 }
 
 /// The built-in tool that runs shell commands. Without its own entry in `tool_policies` it
@@ -111,12 +146,49 @@ impl Default for ArtifactSettings {
 }
 
 impl ArtifactSettings {
+    /// Reads policies saved under a tool's old name as its current name's.
+    fn migrate_renamed_tools(&mut self) {
+        crate::artifacts::migrate_renamed_policies(&mut self.tool_policies);
+    }
+
     /// The global policy of one artifact tool, before any chat or agent applies its own.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tool_policies
             .get(tool)
             .copied()
             .unwrap_or(self.default_policy)
+    }
+}
+
+/// Tool steps a reply may take when nothing else is set.
+pub const DEFAULT_TOOL_STEPS: u32 = 25;
+/// Hard ceiling for every tool-step limit (global or per agent): bounds runaway loops and
+/// cost, especially in unattended runs.
+pub const MAX_TOOL_STEPS: u32 = 100;
+/// Unattended runs (schedules, a piped CLI agent run) of an agent without its own limit use
+/// at most this many, whatever the global setting: nobody is watching what they cost.
+pub const UNATTENDED_TOOL_STEPS: u32 = 8;
+
+/// The tool-step budget of one run: the agent's own limit if it has one; otherwise the
+/// global setting, capped at `UNATTENDED_TOOL_STEPS` when nobody is watching. Always within
+/// 1..=`MAX_TOOL_STEPS`.
+pub fn resolve_tool_steps(global: u32, agent: Option<u32>, unattended: bool) -> usize {
+    let steps = match agent {
+        Some(n) => n,
+        None if unattended => global.min(UNATTENDED_TOOL_STEPS),
+        None => global,
+    };
+    steps.clamp(1, MAX_TOOL_STEPS) as usize
+}
+
+/// A tool-step limit is within 1..=`MAX_TOOL_STEPS`.
+pub fn validate_tool_steps(steps: u32) -> Result<()> {
+    if (1..=MAX_TOOL_STEPS).contains(&steps) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "the tool step limit must be 1–{MAX_TOOL_STEPS}"
+        )))
     }
 }
 
@@ -128,12 +200,16 @@ pub struct GeneralSettings {
     /// Send the OS, time zone and each user message's local send time to models
     /// (`agent::environment`). Read when a run starts.
     pub share_environment: bool,
+    /// Tool steps (model turns whose tool calls are run) one reply may take before it stops
+    /// and offers Continue. Agents may set their own. Read when a run starts.
+    pub max_tool_steps: u32,
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             share_environment: true,
+            max_tool_steps: DEFAULT_TOOL_STEPS,
         }
     }
 }
@@ -162,6 +238,11 @@ pub enum Theme {
 /// every update and on load; a stored value that fails it counts as a corrupt file.
 trait Validate {
     fn validate(&self) -> Result<()>;
+    /// Brings values with more than one spelling to their canonical one, before `validate`
+    /// (on update and on load); an `Err` says why a value can't be.
+    fn normalize(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Validate for Settings {
@@ -170,6 +251,10 @@ impl Validate for Settings {
         self.appearance.validate()?;
         self.native_tools.validate()?;
         self.artifacts.validate()
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        self.native_tools.normalize()
     }
 }
 
@@ -197,7 +282,35 @@ fn validate_tool_policies(
 
 impl Validate for NativeToolsSettings {
     fn validate(&self) -> Result<()> {
-        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)
+        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)?;
+        for (what, list) in self.domain_lists() {
+            if normalize_domains(list).as_ref() != Ok(list) {
+                return Err(Error::InvalidInput(format!(
+                    "the {what} domains aren't in canonical form"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        for (what, list) in [
+            ("allowed", &mut self.allowed_domains),
+            ("blocked", &mut self.blocked_domains),
+        ] {
+            *list = normalize_domains(list)
+                .map_err(|e| Error::InvalidInput(format!("{what} domains: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl NativeToolsSettings {
+    fn domain_lists(&self) -> [(&'static str, &Vec<String>); 2] {
+        [
+            ("allowed", &self.allowed_domains),
+            ("blocked", &self.blocked_domains),
+        ]
     }
 }
 
@@ -209,7 +322,7 @@ impl Validate for ArtifactSettings {
 
 impl Validate for GeneralSettings {
     fn validate(&self) -> Result<()> {
-        Ok(())
+        validate_tool_steps(self.max_tool_steps)
     }
 }
 
@@ -246,7 +359,7 @@ impl SettingsStore {
 
     fn load_with(data_root: &DataRoot, read_only: bool) -> Result<Self> {
         let path = data_root.path().join(FILE_NAME);
-        let (settings, raw) = match std::fs::read(&path) {
+        let (mut settings, raw): (Settings, _) = match std::fs::read(&path) {
             Ok(bytes) => decode(&bytes).unwrap_or_else(|e| {
                 let aside = (!read_only).then(|| set_aside(&path)).flatten();
                 tracing::warn!(error = %e, kept = ?aside, "settings file is corrupt; using defaults");
@@ -255,6 +368,8 @@ impl SettingsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(e.into()),
         };
+        // Written back under the new name with the next change to Settings.
+        settings.artifacts.migrate_renamed_tools();
         Ok(Self {
             path,
             state: Mutex::new(State { settings, raw }),
@@ -269,7 +384,8 @@ impl SettingsStore {
     /// Applies a partial update — `{ section: { field: value } }`, each value replacing the
     /// stored one — validates and persists it, and returns the new settings. Unknown keys
     /// and invalid values are rejected; on any error nothing changes. Settings that need a
-    /// confirmation outside the webview (`allow_unsandboxed_commands`) can't be changed here.
+    /// confirmation outside the webview (`allow_unsandboxed_commands`, `allow_name_lookups`)
+    /// can't be changed here.
     pub fn update(&self, patch: &Value) -> Result<Settings> {
         self.apply(|current| {
             let next: Settings = apply_patch(current, patch)?;
@@ -281,6 +397,22 @@ impl SettingsStore {
                         .into(),
                 ));
             }
+            if next.native_tools.allow_name_lookups != current.native_tools.allow_name_lookups {
+                return Err(Error::InvalidInput(
+                    "letting commands look up domain names is changed with its own confirmation"
+                        .into(),
+                ));
+            }
+            Ok(next)
+        })
+    }
+
+    /// Lets commands have network where they can also look up domain names, or stops it.
+    /// The host calls this only after the user confirmed turning it on in a native dialog.
+    pub fn set_name_lookups(&self, allow: bool) -> Result<Settings> {
+        self.apply(|current| {
+            let mut next = current.clone();
+            next.native_tools.allow_name_lookups = allow;
             Ok(next)
         })
     }
@@ -340,7 +472,8 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 fn decode<T: DeserializeOwned + Validate>(bytes: &[u8]) -> Result<(T, Map<String, Value>)> {
     let invalid = |e: serde_json::Error| Error::InvalidInput(e.to_string());
     let raw: Map<String, Value> = serde_json::from_slice(bytes).map_err(invalid)?;
-    let value: T = serde_json::from_value(Value::Object(raw.clone())).map_err(invalid)?;
+    let mut value: T = serde_json::from_value(Value::Object(raw.clone())).map_err(invalid)?;
+    value.normalize()?;
     value.validate()?;
     Ok((value, raw))
 }
@@ -385,8 +518,9 @@ fn apply_patch<T: Serialize + DeserializeOwned + Validate>(
             *slot = value.clone();
         }
     }
-    let next: T = serde_json::from_value(Value::Object(doc))
+    let mut next: T = serde_json::from_value(Value::Object(doc))
         .map_err(|e| invalid(format!("invalid setting: {e}")))?;
+    next.normalize()?;
     next.validate()?;
     Ok(next)
 }
@@ -517,12 +651,17 @@ mod tests {
             serde_json::from_slice(&std::fs::read(tmp.join(FILE_NAME)).unwrap()).unwrap();
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
+        expected["general"]["max_tool_steps"] = json!(DEFAULT_TOOL_STEPS);
         expected["appearance"] = json!({ "theme": "system" });
         expected["native_tools"] = json!({
             "enabled": false,
             "default_policy": "always_allow",
             "tool_policies": {},
-            "allow_unsandboxed_commands": false
+            "allow_unsandboxed_commands": false,
+            "allow_name_lookups": false,
+            "network": "ask",
+            "allowed_domains": [],
+            "blocked_domains": []
         });
         expected["artifacts"] =
             json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
@@ -596,6 +735,109 @@ mod tests {
         assert!(
             ro.set_unsandboxed_commands(true).is_err(),
             "the CLI can't flip it"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn name_lookups_need_their_own_setter() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        let on = json!({ "native_tools": { "allow_name_lookups": true } });
+        assert!(matches!(store.update(&on), Err(Error::InvalidInput(_))));
+        assert!(!store.get().native_tools.allow_name_lookups);
+        let section = serde_json::to_value(&store.get().native_tools).unwrap();
+        store.update(&json!({ "native_tools": section })).unwrap();
+        assert!(
+            store
+                .set_name_lookups(true)
+                .unwrap()
+                .native_tools
+                .allow_name_lookups
+        );
+        assert!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allow_name_lookups,
+            "persisted"
+        );
+        let off = json!({ "native_tools": { "allow_name_lookups": false } });
+        assert!(
+            store.update(&off).is_err(),
+            "turning it off goes through the setter too"
+        );
+        assert!(
+            !store
+                .set_name_lookups(false)
+                .unwrap()
+                .native_tools
+                .allow_name_lookups
+        );
+        let ro = SettingsStore::load_read_only(&root).unwrap();
+        assert!(ro.set_name_lookups(true).is_err(), "the CLI can't flip it");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn domain_lists_are_stored_canonical_and_bad_entries_refused() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        assert_eq!(store.get().native_tools.network, CommandNetwork::Ask);
+        let next = store
+            .update(&json!({ "native_tools": {
+                "network": "allowed",
+                "allowed_domains": ["https://Example.com/path", "*.npmjs.org", "example.com"],
+                "blocked_domains": ["evil.example.com"]
+            } }))
+            .unwrap();
+        assert_eq!(next.native_tools.network, CommandNetwork::Allowed);
+        assert_eq!(
+            next.native_tools.allowed_domains,
+            ["example.com", "*.npmjs.org"]
+        );
+        assert_eq!(
+            SettingsStore::load(&root).unwrap().get().native_tools,
+            next.native_tools,
+            "persisted"
+        );
+        for bad in [
+            json!(["*"]),
+            json!(["localhost"]),
+            json!(["169.254.169.254"]),
+            json!(["8.8.8.0/24"]),
+            json!([1]),
+        ] {
+            let e = store
+                .update(&json!({ "native_tools": { "allowed_domains": bad } }))
+                .unwrap_err();
+            assert!(matches!(e, Error::InvalidInput(_)), "{bad}");
+        }
+        let many: Vec<String> = (0..=crate::sandbox::network::MAX_DOMAINS)
+            .map(|i| format!("d{i}.example.com"))
+            .collect();
+        assert!(store
+            .update(&json!({ "native_tools": { "blocked_domains": many } }))
+            .is_err());
+        assert_eq!(store.get().native_tools, next.native_tools, "unchanged");
+        assert!(store
+            .update(&json!({ "native_tools": { "network": "everything" } }))
+            .is_err());
+
+        // A hand-edited file loads in canonical form.
+        std::fs::write(
+            tmp.join(FILE_NAME),
+            json!({ "native_tools": { "allowed_domains": ["API.github.com."] } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allowed_domains,
+            ["api.github.com"]
         );
         std::fs::remove_dir_all(tmp).unwrap();
     }
@@ -776,17 +1018,110 @@ mod tests {
         assert_eq!(old.artifacts, ArtifactSettings::default());
         let next = apply_patch(
             &base,
-            &json!({ "artifacts": { "enabled": false, "tool_policies": { "create_chart": "ask" } } }),
+            &json!({ "artifacts": { "enabled": false, "tool_policies": { "show_chart": "ask" } } }),
         )
         .unwrap()
         .artifacts;
         assert!(!next.enabled);
-        assert_eq!(next.policy("create_chart"), ToolPolicy::Ask);
+        assert_eq!(next.policy("show_chart"), ToolPolicy::Ask);
         assert!(apply_patch(
             &base,
             &json!({ "artifacts": { "default_policy": "block" } })
         )
         .is_err());
+    }
+
+    #[test]
+    fn artifact_policies_saved_under_an_old_tool_name_carry_over() {
+        for (stored, policy) in [
+            ("block", ToolPolicy::Block),
+            ("ask", ToolPolicy::Ask),
+            ("always_allow", ToolPolicy::AlwaysAllow),
+        ] {
+            let (root, tmp) = root();
+            let file = json!({ "version": 1, "artifacts": {
+                "default_policy": if stored == "always_allow" { "ask" } else { "always_allow" },
+                "tool_policies": { "create_chart": stored, "future_tool": "ask" },
+            } });
+            std::fs::write(tmp.join(FILE_NAME), file.to_string()).unwrap();
+            for store in [
+                SettingsStore::load(&root).unwrap(),
+                SettingsStore::load_read_only(&root).unwrap(),
+            ] {
+                let a = store.get().artifacts;
+                assert_eq!(a.policy("show_chart"), policy, "{stored}");
+                assert!(!a.tool_policies.contains_key("create_chart"));
+                assert_eq!(a.policy("future_tool"), ToolPolicy::Ask, "others kept");
+            }
+
+            // The next write stores it under the new name only.
+            let store = SettingsStore::load(&root).unwrap();
+            store
+                .update(&json!({ "general": { "share_environment": false } }))
+                .unwrap();
+            let on_disk: Value =
+                serde_json::from_slice(&std::fs::read(tmp.join(FILE_NAME)).unwrap()).unwrap();
+            assert_eq!(
+                on_disk["artifacts"]["tool_policies"],
+                json!({ "show_chart": stored, "future_tool": "ask" })
+            );
+            std::fs::remove_dir_all(tmp).unwrap();
+        }
+
+        // A policy already saved under the new name wins.
+        let mut a = ArtifactSettings::default();
+        a.tool_policies
+            .insert("create_chart".into(), ToolPolicy::Block);
+        a.tool_policies.insert("show_chart".into(), ToolPolicy::Ask);
+        a.migrate_renamed_tools();
+        assert_eq!(
+            a.tool_policies,
+            BTreeMap::from([("show_chart".into(), ToolPolicy::Ask)])
+        );
+    }
+
+    #[test]
+    fn tool_step_limit_defaults_and_is_bounded() {
+        let base = Settings::default();
+        assert_eq!(base.general.max_tool_steps, DEFAULT_TOOL_STEPS);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.general.max_tool_steps, DEFAULT_TOOL_STEPS);
+        for ok in [1, 40, MAX_TOOL_STEPS] {
+            let next = apply_patch(&base, &json!({ "general": { "max_tool_steps": ok } })).unwrap();
+            assert_eq!(next.general.max_tool_steps, ok);
+        }
+        for bad in [
+            json!(0),
+            json!(MAX_TOOL_STEPS + 1),
+            json!(-3),
+            json!(2.5),
+            json!("10"),
+        ] {
+            assert!(
+                apply_patch(&base, &json!({ "general": { "max_tool_steps": bad } })).is_err(),
+                "accepted {bad}"
+            );
+        }
+        assert!(decode::<Settings>(br#"{"general":{"max_tool_steps":0}}"#).is_err());
+    }
+
+    #[test]
+    fn tool_steps_resolve_from_agent_then_global_with_an_unattended_cap() {
+        assert_eq!(resolve_tool_steps(25, None, false), 25);
+        assert_eq!(resolve_tool_steps(25, Some(40), false), 40);
+        assert_eq!(resolve_tool_steps(25, None, true), 8, "unattended cap");
+        assert_eq!(resolve_tool_steps(5, None, true), 5, "a lower global wins");
+        assert_eq!(
+            resolve_tool_steps(25, Some(30), true),
+            30,
+            "the agent decides"
+        );
+        assert_eq!(resolve_tool_steps(0, None, false), 1);
+        assert_eq!(
+            resolve_tool_steps(25, Some(1000), false),
+            100,
+            "hard ceiling"
+        );
     }
 
     #[test]

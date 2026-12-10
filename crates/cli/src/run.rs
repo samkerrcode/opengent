@@ -13,12 +13,15 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_core::agent::launcher::{self, RunParams, RunServices, MAX_PROMPT_CHARS};
+use agent_core::agent::launcher::{
+    self, RunParams, RunServices, CONTINUE_PROMPT, MAX_PROMPT_CHARS,
+};
 use agent_core::agent::{RunCoordinator, RunSink};
 use agent_core::agents::{Agent, ModelRef};
 use agent_core::config::{product, resolve_data_root, DataRoot};
 use agent_core::domain::{
-    ApprovalDecision, ChatId, RunEvent, RunEventPayload, ToolCallInfo, ToolCallStatus, ToolPolicy,
+    ApprovalDecision, ChatId, RunEvent, RunEventPayload, StopReason, ToolCallInfo, ToolCallStatus,
+    ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerConfig, McpServerStatus, McpStore, PermissionScope,
@@ -36,7 +39,8 @@ use crate::args::{self, Arg, Args};
 use crate::schedule::find_agent;
 use crate::term::{self, note};
 use crate::{
-    http_client, secret_store, CliError, Result, EXIT_CANCELLED, EXIT_FAILED, EXIT_INTERRUPTED,
+    http_client, secret_store, CliError, Result, EXIT_CANCELLED, EXIT_FAILED, EXIT_INCOMPLETE,
+    EXIT_INTERRUPTED,
 };
 
 /// How long the selected MCP servers get to connect before the run starts without them.
@@ -151,6 +155,9 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
         handle.clone(),
         || {},
     );
+    let native = Arc::new(NativeTools::new(root));
+    // Rather than on the async worker that first builds the tool catalog.
+    native.warm_sandbox();
     Ok(Session {
         services: RunServices {
             db,
@@ -159,7 +166,7 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
             mcp,
             coordinator: RunCoordinator::new(1, handle),
             settings: Arc::new(settings),
-            native: Arc::new(NativeTools::new(root)),
+            native,
         },
         _lock: lock,
     })
@@ -394,6 +401,7 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             replace_from: None,
             // Nobody can answer the agent: it must finish on its own.
             unattended: agent.is_some() && !interactive,
+            can_ask: interactive,
         },
         sink,
         |_| {},
@@ -430,8 +438,33 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             .await?;
     writer.finish(Duration::from_secs(2));
     match status {
-        Some(MessageStatus::Complete) => Ok(()),
-        Some(MessageStatus::Cancelled) => Err(CliError::Exit(EXIT_CANCELLED)),
+        Some((MessageStatus::Complete, Some(StopReason::StepLimit))) => {
+            if !opts.json {
+                note(&format!(
+                    "note: stopped at the tool step limit before the model finished — continue \
+                     with `{bin} run --chat {chat_id} \"{CONTINUE_PROMPT}\"`",
+                    bin = product().slug
+                ));
+            }
+            Err(CliError::Exit(EXIT_INCOMPLETE))
+        }
+        Some((MessageStatus::Complete, Some(reason))) if reason.is_cut_off() => {
+            if !opts.json {
+                let lost = if reason == StopReason::TruncatedToolCall {
+                    "; a tool call was cut off and not run"
+                } else {
+                    ""
+                };
+                note(&format!(
+                    "note: the reply was cut off by a token limit — the model's output limit or \
+                     the server's context window{lost}. If the server's context is smaller than \
+                     the provider's context window setting in the app, lower the setting"
+                ));
+            }
+            Err(CliError::Exit(EXIT_INCOMPLETE))
+        }
+        Some((MessageStatus::Complete, _)) => Ok(()),
+        Some((MessageStatus::Cancelled, _)) => Err(CliError::Exit(EXIT_CANCELLED)),
         _ => Err(CliError::Exit(EXIT_FAILED)),
     }
 }
@@ -863,6 +896,9 @@ impl Writer {
                 call_id,
                 status: ToolCallStatus::PendingApproval,
             } => self.approve(event.run_id, &call_id),
+            RunEventPayload::NetworkAsk { id, host, port, .. } => {
+                self.answer_network(event.run_id, &id, &host, port)
+            }
             RunEventPayload::ToolResult {
                 call_id, status, ..
             } if text_mode && status != ToolCallStatus::Completed => {
@@ -882,7 +918,7 @@ impl Writer {
                 is_error: false,
                 ..
             } if text_mode => {
-                if let Some(text) = chart_note(&content) {
+                if let Some(text) = artifact_note(&content) {
                     note(&text);
                 }
             }
@@ -902,6 +938,50 @@ impl Writer {
                 note(&format!("error: {message}"));
             }
             _ => {}
+        }
+    }
+
+    /// A command asks to reach a domain no allowed list covers: asked on a terminal (yes
+    /// allows it for the rest of this reply), denied when nobody can answer.
+    fn answer_network(
+        &mut self,
+        run_id: agent_core::domain::RunId,
+        id: &str,
+        host: &str,
+        port: u16,
+    ) {
+        // A canonical host name or address; sanitized all the same.
+        let host = term::sanitize(host, false);
+        let target = if port == 80 || port == 443 {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        let decision = if self.interactive {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(
+                err,
+                "[network] a command wants to reach {target}. Allow it for this reply? [y/N] "
+            );
+            let _ = err.flush();
+            drop(err);
+            let mut answer = String::new();
+            match std::io::stdin().read_line(&mut answer) {
+                Ok(n) if n > 0 && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") => {
+                    ApprovalDecision::AllowOnce
+                }
+                _ => ApprovalDecision::Deny,
+            }
+        } else {
+            note(&format!(
+                "[network] refused {target}: it isn't on the allowed domains and nobody can \
+                 answer here (run in a terminal without --json to be asked, or allow it in the \
+                 app)"
+            ));
+            ApprovalDecision::Deny
+        };
+        if !self.coordinator.resolve_ask(run_id, id, decision) && self.interactive {
+            note("the question was no longer open");
         }
     }
 
@@ -981,15 +1061,20 @@ impl Writer {
     }
 }
 
-/// `[chart] <title>` plus each series' range for a result that created a chart (it is drawn
-/// only in the app); `None` for any other result.
-fn chart_note(content: &serde_json::Value) -> Option<String> {
+/// For a result that created an artifact (shown only in the app): `[chart] <title>` plus each
+/// series' range, or `[canvas] <title>` (never its html). `None` for any other result.
+fn artifact_note(content: &serde_json::Value) -> Option<String> {
     let parts = content.as_array()?;
-    let chart = parts
-        .iter()
-        .find(|p| p["type"] == agent_core::artifacts::ARTIFACT_PART && p["kind"] == "chart")?;
-    let title = term::sanitize(chart["title"].as_str().unwrap_or_default(), false);
-    let mut out = format!("[chart] {title} (open the chat in the app to see it)");
+    let artifact = parts.iter().find(|p| {
+        p["type"] == agent_core::artifacts::ARTIFACT_PART
+            && matches!(p["kind"].as_str(), Some("chart" | "canvas"))
+    })?;
+    let kind = artifact["kind"].as_str().unwrap_or_default();
+    let title = term::sanitize(artifact["title"].as_str().unwrap_or_default(), false);
+    let mut out = format!("[{kind}] {title} (open the chat in the app to see it)");
+    if kind != "chart" {
+        return Some(out);
+    }
     let summary = parts
         .iter()
         .filter(|p| p["type"] == "text")
@@ -1006,6 +1091,30 @@ fn chart_note(content: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_notes_name_the_kind_and_keep_canvas_output_to_one_line() {
+        let part = |kind: &str, title: &str| serde_json::json!({ "type": "artifact", "id": "a", "kind": kind, "version": 1, "title": title });
+        let chart = serde_json::json!([
+            { "type": "text", "text": "Created a chart.\n- EU: 2 point(s), min 3, max 5" },
+            part("chart", "Sales"),
+        ]);
+        assert_eq!(
+            artifact_note(&chart).unwrap(),
+            "[chart] Sales (open the chat in the app to see it)\n  - EU: 2 point(s), min 3, max 5"
+        );
+        let canvas = serde_json::json!([
+            { "type": "text", "text": "Saved the canvas.\n- not a range" },
+            part("canvas", "Tip\u{202e}calc"),
+        ]);
+        assert_eq!(
+            artifact_note(&canvas).unwrap(),
+            "[canvas] Tipcalc (open the chat in the app to see it)"
+        );
+        let future = serde_json::json!([part("diagram", "x")]);
+        assert_eq!(artifact_note(&future), None);
+        assert_eq!(artifact_note(&serde_json::json!("text")), None);
+    }
 
     struct Item(&'static str, &'static str);
 

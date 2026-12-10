@@ -8,15 +8,17 @@
   import { agentStore } from "$features/agents/agent-store.svelte";
   import { ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "$features/mcp/permissions";
   import { describeError, type Agent, type AgentServerAccess, type PermissionScope, type ToolInfo, type ToolPolicy } from "$lib/ipc/commands";
-  import { activeBuiltins, commandsUnavailable, commandsUnsandboxed, nativeSource, nativeView, NATIVE_SERVER_ID, RUN_COMMAND } from "./native";
+  import { activeBuiltins, commandsUnavailable, commandsUnavailableHint, commandsUnsandboxed, nativeSource, nativeView, NATIVE_SERVER_ID, RUN_COMMAND } from "./native";
   import { nativeStore } from "./native-store.svelte";
   import UnsandboxedBadge from "./UnsandboxedBadge.svelte";
   import NativeFolders from "./NativeFolders.svelte";
+  import NativeDomains from "./NativeDomains.svelte";
   import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 
   // A built-in tool group in the ⚒ Tools menu: on/off and per-tool permissions in this chat
-  // (or agent), plus the native tools' folders. Turned on app-wide in its Settings section.
+  // (or agent), plus the native tools' folders and their commands' allowed domains. Turned
+  // on app-wide in its Settings section.
   let {
     scope,
     agent = null,
@@ -141,7 +143,7 @@
             {#if isNative && t.name === RUN_COMMAND && !unavailable && commandsUnsandboxed(nativeStore.status)}<UnsandboxedBadge />{/if}
             <ToolAccessBadge access={t.access} />
             {#if unavailable}
-              <span class="ceil" title="Needs a sandbox, or Run commands without a sandbox turned on in {settingsName}">not available</span>
+              <span class="ceil" title={commandsUnavailableHint(nativeStore.status!, `in ${settingsName}`)}>not available</span>
             {:else if ceiling}
               <span class="ceil" title="Disabled in {settingsName} — no chat or agent can turn it on">off in Settings</span>
             {:else if isAgent && own}
@@ -157,6 +159,7 @@
           </div>
         {/each}
         {#if isNative}<NativeFolders {scope} {chatId} />{/if}
+        {#if isNative && nativeStore.status?.commands_allowed}<NativeDomains {scope} />{/if}
       </div>
     {/if}
   </div>
@@ -262,7 +265,8 @@
     font-size: 9px;
     color: var(--accent);
   }
-  .sub :global(.folders) {
+  .sub :global(.folders),
+  .sub :global(.network) {
     margin-top: 4px;
     padding-top: 6px;
     border-top: 1px solid var(--border);

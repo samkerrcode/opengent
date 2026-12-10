@@ -1,8 +1,10 @@
-//! Built-in native tools: status, granted folders and the chat workspace. Folder paths only
-//! ever come from the native folder picker; the webview names folders by alias.
+//! Built-in native tools: status, granted folders, allowed network domains and the chat
+//! workspace. Folder paths only ever come from the native folder picker; the webview names
+//! folders by alias.
 
 use agent_core::domain::ChatId;
 use agent_core::mcp::PermissionScope;
+use agent_core::native::network;
 use agent_core::native::{
     config_for_chat, load_config as load, store_config as store, NativeFileLocation, NativeFolder,
     NativeToolsConfig, NativeToolsStatus, MAX_FOLDERS,
@@ -16,18 +18,21 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use crate::state::AGENTS_CHANGED_EVENT;
 use crate::AppState;
 
+/// Off the main thread: the first call may wait for the sandbox probes (test commands).
 #[tauri::command]
-pub fn get_native_tools_status(state: State<'_, AppState>) -> NativeToolsStatus {
-    state
-        .services
-        .native
-        .status(&state.services.settings.get().native_tools)
+pub async fn get_native_tools_status(
+    state: State<'_, AppState>,
+) -> Result<NativeToolsStatus, Error> {
+    let native = state.services.native.clone();
+    let settings = state.services.settings.get().native_tools;
+    super::blocking(move || Ok(native.status(&settings))).await
 }
 
 /// Turns running commands without a sandbox on or off (Settings → Native tools). Turning it
 /// on must be confirmed in a native dialog, so a compromised webview can't give the model a
 /// shell with the user's privileges; declining returns the settings unchanged. It's only
-/// offered while no sandbox can confine commands. Turning it off needs no confirmation and
+/// offered while this computer has no sandbox (not while one is enforced or failing its
+/// check, when the opt-in doesn't apply). Turning it off needs no confirmation and
 /// applies to running chats at their next call.
 #[tauri::command]
 pub async fn set_unsandboxed_commands(
@@ -41,6 +46,13 @@ pub async fn set_unsandboxed_commands(
         if sandbox.enforced {
             return Err(Error::InvalidInput(
                 "commands already run in a sandbox on this computer".into(),
+            ));
+        }
+        if sandbox.failed {
+            return Err(Error::InvalidInput(
+                "this computer has a sandbox, so commands never run without one; they're \
+                 off until its check passes"
+                    .into(),
             ));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -68,6 +80,57 @@ pub async fn set_unsandboxed_commands(
     super::blocking(move || settings.set_unsandboxed_commands(allow)).await
 }
 
+/// Lets sandboxed commands have network where the sandbox can't also stop them looking up
+/// domain names (Windows), or stops it (Settings → Native tools). Turning it on must be
+/// confirmed in a native dialog, like unsandboxed commands; declining returns the settings
+/// unchanged. Only offered where the sandbox has that limit. Turning it off needs no
+/// confirmation and applies from the next command.
+#[tauri::command]
+pub async fn set_name_lookups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    allow: bool,
+) -> Result<Settings, Error> {
+    let settings = state.services.settings.clone();
+    if allow && !settings.get().native_tools.allow_name_lookups {
+        let native = state.services.native.clone();
+        let sandbox = super::blocking(move || Ok(native.sandbox().status())).await?;
+        if !sandbox.network_resolves_names {
+            return Err(Error::InvalidInput(
+                "commands' network doesn't need this on this computer".into(),
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(
+                "Sandboxed commands will be able to use the network through the app's proxy, \
+                 which reaches only the domains you allow. On this computer the sandbox can't \
+                 also stop them from looking up domain names: a command can look up any name, \
+                 even one it may not connect to.\n\n\
+                 A lookup can carry a little data to whoever runs that name's DNS server, so a \
+                 command could pass small amounts of your data (such as the contents of a file \
+                 in its workspace) to a server it can't otherwise reach.\n\n\
+                 Devices on a private network (home or work) can also connect to a server a \
+                 command starts, if Windows Firewall allows that program, so a command could \
+                 offer your files to them.\n\n\
+                 Only turn this on if you will check what each command does, or trust the \
+                 model you use with the files your chats can read.",
+            )
+            .title("Allow network for sandboxed commands?")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow network".into(),
+                "Cancel".into(),
+            ))
+            .show(move |ok| {
+                let _ = tx.send(ok);
+            });
+        if !rx.await.unwrap_or(false) {
+            return Ok(settings.get());
+        }
+    }
+    super::blocking(move || settings.set_name_lookups(allow)).await
+}
+
 /// Read-modify-write of a scope's folders; returns the stored list. The change applies to
 /// the scope's next run.
 async fn update(
@@ -91,6 +154,60 @@ async fn update(
         let _ = app.emit(AGENTS_CHANGED_EVENT, ());
     }
     Ok(folders)
+}
+
+/// After a scope's allowed domains changed: an agent's are part of the agent. Commands read
+/// the list when they start.
+fn domains_changed(app: &AppHandle, scope: PermissionScope) {
+    if matches!(scope, PermissionScope::Agent(_)) {
+        let _ = app.emit(AGENTS_CHANGED_EVENT, ());
+    }
+}
+
+#[tauri::command]
+pub async fn list_native_domains(
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+) -> Result<Vec<String>, Error> {
+    state
+        .services
+        .db
+        .call(move |c| network::domains(c, scope))
+        .await
+}
+
+/// Adds a domain in any spelling a user might paste (`https://Example.com/x` is stored as
+/// `example.com`); a bad entry is refused with the reason.
+#[tauri::command]
+pub async fn add_native_domain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+    domain: String,
+) -> Result<Vec<String>, Error> {
+    let domains = state
+        .services
+        .db
+        .call(move |c| network::add_domain(c, scope, &domain))
+        .await?;
+    domains_changed(&app, scope);
+    Ok(domains)
+}
+
+#[tauri::command]
+pub async fn remove_native_domain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: PermissionScope,
+    domain: String,
+) -> Result<Vec<String>, Error> {
+    let domains = state
+        .services
+        .db
+        .call(move |c| network::remove_domain(c, scope, &domain))
+        .await?;
+    domains_changed(&app, scope);
+    Ok(domains)
 }
 
 #[tauri::command]

@@ -638,9 +638,13 @@ async fn run_stream(
 
     // Some servers (older Ollama, some vLLM templates) finish with "stop" even when they
     // emitted tool calls, so the presence of calls decides the stop reason. Calls cut off by
-    // the output limit are dropped: their arguments are truncated JSON.
+    // a token limit are dropped: their arguments are truncated JSON. `length` also covers a
+    // full context window on local servers (llama.cpp, …), so the reply says what was lost.
     let mut calls: Vec<PartialCall> = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
     if finish == Some(StopReason::MaxTokens) {
+        if !calls.is_empty() {
+            finish = Some(StopReason::TruncatedToolCall);
+        }
         calls.clear();
     } else if !calls.is_empty() && (finish.is_some() || saw_done) {
         finish = Some(StopReason::ToolUse);

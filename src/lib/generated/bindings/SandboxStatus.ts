@@ -9,11 +9,26 @@ export type SandboxStatus = {
  */
 backend: string, 
 /**
- * Commands run confined. When false, they can only run unsandboxed, after the user
- * opts in.
+ * Commands run confined. When false (and not `failed`), they can only run
+ * unsandboxed, after the user opts in.
  */
 enforced: boolean, 
 /**
- * Why enforcement is unavailable; `None` when enforced.
+ * This computer has a sandbox, but its check failed: commands are refused, even with
+ * the opt-in, until a later check passes (it's retried in the background).
  */
-reason: string | null, };
+failed: boolean, 
+/**
+ * Why enforcement is unavailable or failed; `None` when enforced.
+ */
+reason: string | null, 
+/**
+ * Commands can be given network access to allowed domains through a proxy (the
+ * sandbox lets them reach the proxy and nothing else). False when not enforced.
+ */
+network: boolean, 
+/**
+ * With `network`, commands can also look up any domain name (Windows), so network is
+ * used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+ */
+network_resolves_names: boolean, };

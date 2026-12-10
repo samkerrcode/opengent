@@ -185,6 +185,7 @@ fn params(chat_id: ChatId, prompt: &str) -> RunParams {
         attachment_ids: Vec::new(),
         replace_from: None,
         unattended: false,
+        can_ask: false,
     }
 }
 

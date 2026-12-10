@@ -47,10 +47,16 @@ jobs:
       - run: npm test
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The dev-only canvas isolation harness, so it keeps building (and its tests pass) on
+      # both platforms.
+      - run: cargo clippy -p opengent-desktop --all-targets --locked --features isolation-harness -- -D warnings
+      - run: "cargo test -p opengent-desktop --lib --locked --features isolation-harness harness::"
       - run: cargo test --workspace --locked
       - name: Bindings drift check
         run: node scripts/check-bindings.mjs
 
+      # Also generates the third-party notices, and fails on a dependency whose license isn't
+      # recognised or allowed (scripts/notices).
       - name: Build frontend (production)
         run: npm run build
 
@@ -82,3 +88,13 @@ jobs:
 
       - name: Build desktop app (unsigned, no bundle)
         run: npm run tauri:build -- --no-bundle
+
+      # `npm run build` (the build's beforeBuildCommand) replaces the dev placeholder with the
+      # generated notices; never ship the placeholder.
+      - name: Third-party notices generated
+        shell: bash
+        run: "! grep -q 'Third-party notices placeholder' src-tauri/THIRD-PARTY-NOTICES.txt"
+
+      - name: No isolation harness in the build
+        shell: bash
+        run: node scripts/check-no-harness.mjs dist target/release/opengent-desktop*

@@ -1,15 +1,30 @@
-// Built-in native tools: their status (from Settings) and each scope's granted folders.
-// Rust is authoritative; every mutation returns the stored folder list. Permissions live in
-// the MCP store's scoped views (`builtin:native` is one more server there).
-import { commands, describeError, type NativeFolder, type NativeToolsStatus, type PermissionScope } from "$lib/ipc/commands";
+// Built-in native tools: their status (from Settings) and each scope's granted folders and
+// allowed network domains. Rust is authoritative; every mutation returns the stored list.
+// Permissions live in the MCP store's scoped views (`builtin:native` is one more server there).
+import {
+  commands,
+  describeError,
+  type ApprovalDecision,
+  type NativeFolder,
+  type NativeToolsStatus,
+  type PermissionScope,
+} from "$lib/ipc/commands";
 import { mcpStore, scopeKey } from "$features/mcp/mcp-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
+
+/** While the sandbox's check has failed, how often the status is reloaded. Rust rechecks a
+ * failed check when the status is next asked for after `RECHECK_AFTER` (60 s), so this both
+ * drives the recheck and shows its result without a restart. */
+export const FAILED_RELOAD_MS = 20_000;
 
 class NativeStore {
   status = $state<NativeToolsStatus | null>(null);
   /** Folders per scope, keyed by `scopeKey`. */
   folders = $state<Record<string, NativeFolder[]>>({});
+  /** Allowed network domains per scope, keyed by `scopeKey`. */
+  domains = $state<Record<string, string[]>>({});
   error = $state<string | null>(null);
+  private reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   get enabled(): boolean {
     return this.status?.enabled ?? false;
@@ -21,6 +36,19 @@ class NativeStore {
     } catch (e) {
       this.error = describeError(e);
     }
+    this.scheduleReload();
+  }
+
+  /** A failed sandbox check can pass later, in the background: keep reloading until it
+   * does. One timer at a time; a load in the meantime replaces it. */
+  private scheduleReload() {
+    if (this.reloadTimer !== null) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null;
+    if (!this.status?.sandbox.failed) return;
+    this.reloadTimer = setTimeout(() => {
+      this.reloadTimer = null;
+      void this.load();
+    }, FAILED_RELOAD_MS);
   }
 
   /** Settings → Native tools changed: refresh the status and every tracked scope view. */
@@ -62,6 +90,42 @@ class NativeStore {
 
   removeFolder(scope: PermissionScope, name: string) {
     return this.mutate(scope, commands.removeNativeFolder(scope, name));
+  }
+
+  domainsFor(scope: PermissionScope): string[] | undefined {
+    return this.domains[scopeKey(scope)];
+  }
+
+  async loadDomains(scope: PermissionScope) {
+    try {
+      this.domains[scopeKey(scope)] = await commands.listNativeDomains(scope);
+    } catch (e) {
+      this.error = describeError(e);
+    }
+  }
+
+  /** Rejects with Rust's reason for an entry it can't allow; the caller shows it. */
+  async addDomain(scope: PermissionScope, entry: string) {
+    this.domains[scopeKey(scope)] = await commands.addNativeDomain(scope, entry);
+    if (scope.kind === "agent") await agentStore.load();
+  }
+
+  async removeDomain(scope: PermissionScope, domain: string) {
+    this.domains[scopeKey(scope)] = await commands.removeNativeDomain(scope, domain);
+    if (scope.kind === "agent") await agentStore.load();
+  }
+
+  /** Answers a command's question about a domain. `false`: it had already closed (timed
+   * out, or the command ended). "Always allow" makes the command save the domain to the run's
+   * scope; call `domainsSaved` once the command has ended to show it. */
+  answerAsk(runId: string, askId: string, decision: ApprovalDecision) {
+    return commands.resolveToolAsk(runId, askId, decision);
+  }
+
+  /** A command saved a domain to `scope`'s list ("always allow"): refresh what shows it. */
+  async domainsSaved(scope: PermissionScope) {
+    if (this.domainsFor(scope)) await this.loadDomains(scope);
+    if (scope.kind === "agent") await agentStore.load();
   }
 
   async openWorkspace(chatId: string) {

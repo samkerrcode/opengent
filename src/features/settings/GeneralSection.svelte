@@ -2,11 +2,13 @@
   import { onMount } from "svelte";
   import { describeError, type AppInfo } from "$lib/ipc/commands";
   import { loadAppInfo } from "$lib/app-info";
+  import { isolationStore } from "$features/artifacts/canvas/isolation.svelte";
   import { copyText } from "$lib/clipboard";
   import Switch from "$lib/components/Switch.svelte";
   import { settingsStore } from "./settings-store.svelte";
   import SettingsGroup from "./SettingsGroup.svelte";
   import SettingRow from "./SettingRow.svelte";
+  import { MAX_TOOL_STEPS, parseToolSteps, UNATTENDED_TOOL_STEPS } from "./tool-steps";
 
   let info = $state<AppInfo | null>(null);
   let error = $state<string | null>(null);
@@ -20,10 +22,32 @@
       shareError = describeError(e);
     }
   }
+  let stepsError = $state<string | null>(null);
+  // Applied on change (blur or Enter), not per keystroke: "2" on the way to "25" would
+  // otherwise be stored. An invalid entry shows an error and reverts to the stored value.
+  async function setToolSteps(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    stepsError = null;
+    const steps = parseToolSteps(input.value);
+    if (steps === null) {
+      stepsError = `Enter a whole number from 1 to ${MAX_TOOL_STEPS}.`;
+      input.value = String(settingsStore.settings?.general.max_tool_steps ?? "");
+      return;
+    }
+    try {
+      await settingsStore.update({ general: { max_tool_steps: steps } });
+    } catch (err) {
+      stepsError = describeError(err);
+      input.value = String(settingsStore.settings?.general.max_tool_steps ?? "");
+    }
+  }
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const isolation = $derived(isolationStore.status);
+
   onMount(() => {
+    void isolationStore.load();
     loadAppInfo().then(
       (i) => (info = i),
       (e) => (error = describeError(e)),
@@ -55,6 +79,28 @@
   </SettingRow>
 </SettingsGroup>
 
+<SettingsGroup title="Replies">
+  <SettingRow
+    label="Tool steps per reply"
+    description={`How many rounds of tool calls a reply may take before it stops and offers Continue. Higher lets long tasks finish in one go; lower bounds cost and runaway loops. Agents can set their own; scheduled runs of an agent without one use at most ${UNATTENDED_TOOL_STEPS}. 1–${MAX_TOOL_STEPS}.`}
+    controlId="max-tool-steps"
+    error={stepsError}
+  >
+    {#if settingsStore.settings}
+      <input
+        id="max-tool-steps"
+        class="steps"
+        type="number"
+        min="1"
+        max={MAX_TOOL_STEPS}
+        step="1"
+        value={settingsStore.settings.general.max_tool_steps}
+        onchange={setToolSteps}
+      />
+    {/if}
+  </SettingRow>
+</SettingsGroup>
+
 <SettingsGroup title="About">
   {#if info}
     <SettingRow label="Version">
@@ -75,6 +121,18 @@
   {:else if error}
     <SettingRow label="Unavailable" {error}><span></span></SettingRow>
   {/if}
+  <SettingRow
+    label="Canvas isolation"
+    description={isolation.kind === "unavailable"
+      ? `Canvases show only their source on this computer: ${isolation.reason}.`
+      : isolation.kind === "checking"
+        ? "Checking that the app's window is locked down for canvases…"
+        : "The app's window is locked down, so canvases can run in their sandbox."}
+  >
+    <span class="value" class:warn={isolation.kind === "unavailable"} role="status">
+      {isolation.kind === "enforced" ? "enforced" : isolation.kind === "checking" ? "checking…" : "unavailable"}
+    </span>
+  </SettingRow>
 </SettingsGroup>
 
 <style>
@@ -90,5 +148,8 @@
   }
   .warn {
     color: var(--danger);
+  }
+  .steps {
+    width: 80px;
   }
 </style>

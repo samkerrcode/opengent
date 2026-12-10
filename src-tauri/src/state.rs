@@ -14,6 +14,8 @@ use agent_core::storage::chats as chats_repo;
 use agent_core::storage::{AttachmentStore, Db, ProcessLock};
 use tauri::{AppHandle, Emitter};
 
+use crate::startup::StartupError;
+
 /// Upper bound on simultaneously generating chats.
 const MAX_CONCURRENT_RUNS: usize = 4;
 
@@ -32,6 +34,10 @@ pub const ATTACHMENTS_DROPPED_EVENT: &str = "attachments-dropped";
 /// A picked or dropped PDF is being rendered (payload: `ImportProgress`), so the composer
 /// can show what it is waiting for.
 pub const ATTACHMENTS_IMPORTING_EVENT: &str = "attachments-importing";
+/// Every isolated frame is gone or must go (isolation revoked, or the app page's renderer
+/// or the WebView2 browser process ended): the UI unloads any running canvas and re-reads
+/// `get_isolation_status`. Their tokens are already revoked when this is sent.
+pub const CANVAS_FRAMES_RESET_EVENT: &str = "canvas-frames-reset";
 /// The macOS Settings… menu item (⌘,) was invoked. WKWebView never reports ⌘, as a
 /// `keydown` — AppKit claims key equivalents before the view sees them — so the shortcut
 /// has to live on the native menu. `Ctrl+,` elsewhere goes through the webview key handler.
@@ -103,8 +109,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn initialize(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
-        let data_root = resolve_data_root(None)?;
+    pub fn initialize(app: &AppHandle) -> Result<Self, StartupError> {
+        let data_root = resolve_data_root(None).map_err(StartupError::new)?;
+        let folder = data_root.path().to_path_buf();
+        Self::open(app, data_root).map_err(|e| StartupError::in_folder(e, &folder))
+    }
+
+    /// Opens the stores in `data_root`; any error is about something stored there.
+    fn open(app: &AppHandle, data_root: DataRoot) -> Result<Self, Box<dyn std::error::Error>> {
         let secrets: Arc<dyn SecretStore> = match agent_core::secrets::NativeSecretStore::new() {
             Ok(store) => Arc::new(store),
             Err(e) => {
@@ -134,6 +146,8 @@ impl AppState {
         install_grant_hook(&mcp, &db, app);
         prune_orphaned_scopes(&mcp, &db);
         let native = Arc::new(NativeTools::new(&data_root));
+        // Rather than in the first (synchronous) status request.
+        native.warm_sandbox();
         // Only when alone: a CLI started alongside could be creating a chat right now.
         if process_lock.was_alone() {
             prune_orphaned_workspaces(&native, &db);

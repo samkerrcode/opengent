@@ -18,4 +18,9 @@ servers: Array<AgentServerAccess>,
  * Folders the agent's native tools may use, shared by all its chats. Set only through
  * the native folder picker, never by `save_agent`.
  */
-native_tools: NativeToolsConfig, created_at: number, updated_at: number, };
+native_tools: NativeToolsConfig, 
+/**
+ * The agent's own tool-step limit per reply; `None` = the global setting (at most
+ * `settings::UNATTENDED_TOOL_STEPS` in unattended runs).
+ */
+max_tool_steps: number | null, created_at: number, updated_at: number, };

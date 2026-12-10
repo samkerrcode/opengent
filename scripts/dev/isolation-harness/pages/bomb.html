@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>memory bomb</title>
+<!-- Isolation harness (#117), resilience: allocates (and touches) 64 MiB at a time until the
+     web content process is killed. Yields between steps so the driver sees progress. -->
+<script>
+  const hold = [];
+  let mib = 0;
+  parent.postMessage({ harness: true, type: "bomb-started" }, "*");
+  (function grow() {
+    const block = new Uint8Array(64 * 1024 * 1024);
+    for (let i = 0; i < block.length; i += 4096) block[i] = 1;
+    hold.push(block);
+    mib += 64;
+    if (mib % 1024 === 0) parent.postMessage({ harness: true, type: "bomb-progress", mib }, "*");
+    setTimeout(grow, 0);
+  })();
+</script>

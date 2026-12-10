@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use ts_rs::TS;
 
+use crate::canvas::CanvasTokens;
 use crate::state::{ATTACHMENTS_DROPPED_EVENT, ATTACHMENTS_IMPORTING_EVENT};
 use crate::AppState;
 
@@ -109,10 +110,16 @@ pub async fn rename_chat(
 }
 
 #[tauri::command]
-pub async fn delete_chat(state: State<'_, AppState>, id: ChatId) -> Result<(), Error> {
+pub async fn delete_chat(
+    state: State<'_, AppState>,
+    canvases: State<'_, CanvasTokens>,
+    id: ChatId,
+) -> Result<(), Error> {
     if let Some(run) = state.services.coordinator.active_run(id) {
         state.services.coordinator.cancel(run);
     }
+    // Before the rows go, so none of the chat's canvases is served while it is deleted.
+    canvases.revoke_chat(id);
     state
         .services
         .db

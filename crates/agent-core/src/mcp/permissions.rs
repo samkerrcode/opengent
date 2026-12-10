@@ -9,7 +9,8 @@
 //!
 //! Resolution (see `ScopePolicies::resolve`): a disabled connection offers nothing; tools
 //! off in the scope are neither offered nor named; a global Block is a hard ceiling no scope
-//! can loosen; otherwise the scope's policy applies, falling back to the global one. An
+//! can loosen; otherwise the scope's policy applies, falling back to the global one. A
+//! scope's group-wide Allow never covers a `native::needs_explicit_allow` tool. An
 //! `AlwaysAllow` is honored only while the definition signature pinned for the scope that
 //! granted it (or the global pin, for an inherited value) still matches.
 
@@ -21,6 +22,7 @@ use ts_rs::TS;
 
 use crate::agents::AgentServerAccess;
 use crate::domain::{AgentId, ChatId, ToolPolicy};
+use crate::native::needs_explicit_allow;
 use crate::{Error, Result};
 
 /// Bounds on webview-supplied scope data.
@@ -232,6 +234,12 @@ impl ScopePolicies {
             Self::Agent(_) => match self.agent_access(server_id) {
                 Some(a) => match (a.policies.get(tool), a.default_policy) {
                     (Some(&p), _) => scoped(p, true),
+                    // A group-wide Allow never covers `run_command` (as in Settings).
+                    (None, Some(ToolPolicy::AlwaysAllow))
+                        if needs_explicit_allow(server_id, tool) =>
+                    {
+                        scoped(ToolPolicy::Ask, false)
+                    }
                     (None, Some(p)) => scoped(p, false),
                     // Legacy agent (no own permissions yet): follows the connection.
                     (None, None) => inherit,
@@ -295,7 +303,7 @@ impl ScopePolicies {
                     }
                     if a.default_policy == Some(ToolPolicy::AlwaysAllow) {
                         for tool in known(&a.server_id) {
-                            if !seen.contains(&tool) {
+                            if !seen.contains(&tool) && !needs_explicit_allow(&a.server_id, &tool) {
                                 out.push((a.server_id.clone(), tool));
                             }
                         }
@@ -428,6 +436,64 @@ mod tests {
         assert!(agent(vec![])
             .resolve(NATIVE_SERVER_ID, "read_file", AlwaysAllow)
             .is_none());
+    }
+
+    #[test]
+    fn agent_default_allow_never_covers_run_command() {
+        use crate::native::NATIVE_SERVER_ID;
+        let mut a = access(NATIVE_SERVER_ID);
+        a.default_policy = Some(AlwaysAllow);
+        let p = agent(vec![a.clone()]);
+        // Whatever the global value, a group-wide Allow leaves run_command asking.
+        for global in [Ask, AlwaysAllow] {
+            let r = p.resolve(NATIVE_SERVER_ID, "run_command", global).unwrap();
+            assert_eq!((r.policy, r.overridden), (Ask, false));
+        }
+        assert_eq!(
+            p.resolve(NATIVE_SERVER_ID, "read_file", Ask)
+                .unwrap()
+                .policy,
+            AlwaysAllow
+        );
+        // A global Block stays a ceiling.
+        assert_eq!(
+            p.resolve(NATIVE_SERVER_ID, "run_command", Block)
+                .unwrap()
+                .policy,
+            Block
+        );
+        // Not pinned as a scope grant either.
+        let known = |_: &str| vec!["read_file".into(), "run_command".into()];
+        assert_eq!(
+            p.scoped_allows(known),
+            vec![(NATIVE_SERVER_ID.into(), "read_file".into())]
+        );
+
+        // An explicit entry is what allows it.
+        a.policies.insert("run_command".into(), AlwaysAllow);
+        let p = agent(vec![a]);
+        let r = p.resolve(NATIVE_SERVER_ID, "run_command", Ask).unwrap();
+        assert_eq!((r.policy, r.overridden), (AlwaysAllow, true));
+        let mut got = p.scoped_allows(known);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (NATIVE_SERVER_ID.into(), "read_file".into()),
+                (NATIVE_SERVER_ID.into(), "run_command".into())
+            ]
+        );
+
+        // An MCP tool that happens to share the name is unaffected.
+        let mut m = access("fs");
+        m.default_policy = Some(AlwaysAllow);
+        assert_eq!(
+            agent(vec![m])
+                .resolve("fs", "run_command", Ask)
+                .unwrap()
+                .policy,
+            AlwaysAllow
+        );
     }
 
     #[test]

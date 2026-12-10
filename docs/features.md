@@ -18,7 +18,7 @@ Each feature is described the same way:
 
 | Area | Feature | In short |
 |---|---|---|
-| [Chat](#chat) | [Conversations](#conversations) | Streaming replies with Stop, Regenerate, copy and live token usage |
+| [Chat](#chat) | [Conversations](#conversations) | Streaming replies with Stop, Regenerate, copy and live token usage; a reply cut off by a token limit says so and what was lost |
 | | [Rich rendering](#rich-rendering) | Sanitized Markdown, code highlighting, KaTeX math, reasoning blocks |
 | | [Attachments](#attachments) | Text files, images (PNG, JPEG, GIF, WebP) and PDFs in a prompt — picker or drag-and-drop |
 | | [History & search](#history--search) | Chats saved locally, searchable, recovered after a crash |
@@ -28,8 +28,10 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
-| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — without a sandbox for now, only after you opt in |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
+| | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
+| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
@@ -73,6 +75,15 @@ When the history no longer fits the model's context window, the oldest turns are
 the reply shows an "older messages trimmed" notice. Token usage is shown when the provider
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
+
+A reply cut off by a token limit ends with *Response was cut off: the model reached its
+output limit or the server's context window*. Local servers report both the same way, so a
+cut-off reply on a local model often means the server serves a smaller context than the
+provider's *Context window* setting — lower the setting to match the server. The notice also
+says what was lost: *A tool call was cut off and not run* (the call's arguments were
+incomplete, so it was dropped instead of run), or *The model was still thinking when it was
+cut off* (the reply has reasoning but no answer). The notice is saved with the reply and is
+still there after a reload or restart.
 
 **Limits.** One reply at a time per chat. Trimming is by whole turns; there is no
 summarization of older history yet.
@@ -322,6 +333,9 @@ when the server streams it (`reasoning_content` or `reasoning`).
 
 **Limits.** Capabilities vary by server: tool calling and image input depend on the model and
 on what the server implements. Servers that report no context window use your setting, or 8K.
+The app can't yet read the context a server actually serves (for llama.cpp, `--ctx-size`
+per slot); if your setting is larger, long replies are cut off — see
+[Conversations](#conversations).
 
 #### Simulated
 
@@ -426,7 +440,8 @@ information. It costs roughly 20 tokens per request plus about 10 per user messa
 
 ## Tools (MCP connections)
 
-Tools are built in ([native tools](#native-tools--workspace), [charts](#charts)) or come from
+Tools are built in ([native tools](#native-tools--workspace), [charts](#charts),
+[canvases](#canvases)) or come from
 [MCP](https://modelcontextprotocol.io) servers you connect. The model proposes a call; your
 permissions decide whether it runs.
 
@@ -514,7 +529,11 @@ There is no total size limit on a workspace. If the app quits in the middle of a
 hidden `.<name>.<id>.tmp` file can be left next to the target. The file tools don't reach
 the network; running commands is a separate tool (see [Commands](#commands)). Folder access
 is checked when a path is used, so a folder another program swaps for a symlink at that
-very moment is a remaining edge case.
+very moment is a remaining edge case. In a granted folder, nothing inside a `.git` folder
+can be written (in any letter case, and the other spellings git treats as `.git`): git runs
+its hooks and configured commands outside any sandbox. Reading works; the workspace has no
+such limit. This holds for the file tools; on Windows, commands can still write there (see
+[Commands](#commands), *Limits*).
 
 ### Commands
 
@@ -522,30 +541,37 @@ very moment is a remaining edge case.
 on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the command's
 output. It is one more native tool, with the *Destructive* badge.
 
-> **No sandbox yet.** Commands are meant to run in a sandbox that keeps them to the
-> workspace and the folders you grant. This version has no sandbox for macOS or Windows, so
-> commands can only run **unsandboxed**, with your account's full permissions, and only
-> after you turn that on. An unsandboxed command can read, change or delete any of your
-> files and reach the internet; folder limits and network rules don't apply to it. A model
-> can be tricked into running a harmful command by text it reads (a web page, a file, a
-> tool result), so check each command before you allow it.
+> **Sandbox on macOS and Windows 11 24H2 or later.** There, commands run in a sandbox that
+> keeps them to the workspace and the folders you grant, and lets them reach only the
+> domains you allow (see [The macOS sandbox](#the-macos-sandbox), [The Windows
+> sandbox](#the-windows-sandbox) and [Network for commands](#network-for-commands)). Windows 10
+> and earlier versions of Windows 11 have no sandbox, so there commands can only run
+> **unsandboxed**, with your account's full permissions, and only after you turn that on.
+> An unsandboxed command can read, change or delete any of your files and reach the
+> internet; folder limits and network rules don't apply to it. A model can be tricked into
+> running a harmful command by text it reads (a web page, a file, a tool result), so check
+> each command before you allow it, sandboxed or not.
 
 **How to use.**
 
 1. Turn on native tools (see [Native tools & workspace](#native-tools--workspace)).
 2. In *Settings → Native tools → Commands*, *Sandbox* shows whether a sandbox is available
-   and, if not, why. While none is available, turn on **Run commands without a sandbox**
-   and confirm in the system dialog. Turning it off needs no confirmation; from then on
-   commands are refused, also in replies already running (one already running finishes).
+   and, if not, why. When it is (macOS, Windows 11 24H2 or later), there is nothing to turn
+   on. While none is available, turn on **Run commands without a sandbox** and confirm in
+   the system dialog.
+   Turning it off needs no confirmation; from then on commands are refused, also in replies
+   already running (one already running finishes).
 3. Ask for something that needs a command: "count the lines in inputs/log.txt with wc",
    "run the tests in @project". Each call asks for approval by default: **Run command**
    follows *Ask* unless you give it its own permission, whatever the *Default permission*
-   is. You can choose *Allow* per tool, chat or agent like any other tool.
+   in Settings or an agent's *New tools* setting is. You can choose *Allow* for it per tool,
+   chat or agent like any other tool.
 
 While commands run unsandboxed, a red **Not sandboxed** badge is shown on every
 `run_command` card (including while it waits for approval), next to *Native tools* in the
-⚒ Tools menu, and next to the switch in Settings. Until you turn the switch on, *Run
-command* is listed as *not available* and isn't offered to models at all.
+⚒ Tools menu, and next to the switch in Settings. Without a sandbox and until you turn the
+switch on, *Run command* is listed as *not available* and isn't offered to models at all.
+With the sandbox, the switch and the badge aren't shown.
 
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
 `@folder/...`, checked like any native tool path). It gets a small, fixed environment:
@@ -553,9 +579,11 @@ command* is listed as *not available* and isn't offered to models at all.
 such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locations, plus
 `PSModulePath` set to Windows PowerShell's own module folders), with `HOME` (and on Windows the user-profile and
 AppData variables) pointing at a private `.home` folder and the temporary folder at `.tmp`,
-both in the workspace. Nothing else from the app's environment is passed on. There is no
-input: interactive prompts fail. Output and errors are returned together, in the order
-they were written.
+both in the workspace. Nothing else from the app's environment is passed on. PowerShell
+runs with its execution policy set to *Bypass* for that process only, so script shims such as
+`npm.ps1` work whatever the machine's policy. There is no input: interactive prompts fail.
+Output and errors are returned together, in the order they were written (in the Windows
+sandbox, in the order they arrive, which can differ slightly).
 
 Each command runs as its own process group (a job object on Windows). When it finishes,
 times out or is cancelled — or you stop the reply — every process it started is stopped
@@ -563,9 +591,172 @@ too, so background processes and servers don't keep running. The permission and 
 switch are checked at every call, in Rust. The [command line](#command-line-opengent) runs
 commands under the same stored switch and permissions, and can't turn the switch on.
 
-Sandbox enforcement for macOS and Windows will plug into the same path. Once a sandbox is
-available, commands run in it without asking you to opt in, the badge disappears, and the
-switch remains only for computers where the sandbox can't run.
+#### The macOS sandbox
+
+On macOS every command runs under Seatbelt, the sandbox built into the macOS kernel (the
+mechanism under the App Sandbox), through the system's `/usr/bin/sandbox-exec`. No
+virtual machine or container is involved: the command runs on your Mac with your tools, but
+the kernel refuses whatever its rules don't allow. The rules start from "deny everything"
+and allow only:
+
+| | Allowed |
+|---|---|
+| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except git's configuration and hooks (see below) |
+| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers, no DNS. With network access *Off*, nothing |
+| Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes; with network access, the system's certificate trust services and Homebrew's certificate bundles, for HTTPS |
+
+Everything else is refused with *Operation not permitted*: your home folder and other
+users' folders, `/Volumes`, shared temporary folders, other apps' services (no Finder,
+clipboard, keychain, Apple events or `open`), and programs that run as another user
+(`sudo`, `ps`, `top`). Within the system locations, the folders that hold this Mac's data
+rather than software are refused as well: `/Library/Application Support`,
+`/Library/Preferences` (network configuration among it), `/Library/Logs`,
+`/Library/Keychains`, and Homebrew's `etc` and `var` (`/opt/homebrew/…` and `/usr/local/…`:
+service configuration and data, such as a local database's files). A folder you grant inside
+one of them is still allowed (Xcode's license record in `/Library/Preferences` is readable, so
+`/usr/bin/git` and the other tool shims work when Xcode is installed, and so are Homebrew git's
+system-wide `gitconfig` and `gitattributes`, which git stops without — a command can read
+anything kept there, such as an access token in an `http.extraHeader` setting). Every process a command starts stays inside the same sandbox, also
+after it exits. Of the folders above the workspace and granted folders, a command can see
+only the folders themselves (as `pwd` and `realpath` need), not what's in them.
+
+Models are told up front what they can't reach, and that `~` in a command is the
+workspace's private `.home`, not your home folder. When the sandbox refuses something, the
+result says so. Asked about files elsewhere (say, a folder on your Desktop), a model should
+ask you to grant that folder in the ⚒ Tools menu rather than try command after command.
+
+Before the first command, the app checks once that the sandbox works: that it blocks a
+program outright, and that a test layout like a real chat's holds (a granted file can be
+read, the workspace written; a file outside the grants, a file in a denied folder and a
+read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
+port and to no other. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
+*Unavailable* with the reason, and commands fall back to the opt-in above. If it's there but a
+check fails (a busy Mac can make a test command time out), *Sandbox* shows *Check failed* with
+the reason and commands are refused — they never fall back to running unsandboxed, even with
+**Run commands without a sandbox** on. The check runs again in the background, at most once a
+minute, while the app is open or when commands are next used; once it passes, *Settings* and the
+Tools menu update on their own and commands run sandboxed, with no restart needed. A check that
+passed holds until the app quits. If only the proxy check fails, commands run sandboxed with no
+network, and the reason is logged. A command is never run unsandboxed while the sandbox is on.
+
+What this means in practice: tools that come with macOS, the Xcode command line tools and
+Homebrew work, but programs installed in your home folder (nvm, pyenv, rustup, `~/.local`)
+can't be read — grant their folder read-only if a command needs one. Downloads and package
+installs (`pip install`, `npm install`) work only once their domains are allowed (see
+[Network for commands](#network-for-commands)); `brew` can't write its own folders. Apple's tool shims (`/usr/bin/git`,
+`cc`) keep a small lookup cache in the workspace's `.tmp`, so their first call in a chat
+takes a second or two longer.
+
+**Git repositories in granted folders.** Git runs hooks and commands named in a
+repository's configuration (`core.fsmonitor`, `core.hooksPath`, aliases) as you, outside
+any sandbox — and your shell prompt or editor may run `git status` on its own when you open
+the folder. So in a folder you granted read-write, a command can't create, rename or delete
+a `.git` folder or file anywhere in it, and inside one can't write `config`,
+`config.worktree`, `commondir`, `hooks/` or `info/attributes` (also those of submodules
+and linked worktrees), in any letter case. Nor can it create, move or delete the folders
+that hold them (`info`, `modules`, `worktrees`, and a submodule's or worktree's own git
+folder), so a prepared copy can't be swapped in. Everything else git needs works: `git add`,
+`commit`, `switch`, `merge`, `rebase`, `stash`, also inside submodules. Refused there:
+`git init` and `git clone`, `git config`, `git remote add`, `git submodule add`,
+`git worktree add` and `prune`, and `git push -u` or `git branch -u` (they save tracking
+settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
+named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
+limit, so a command can clone or set up a repository there. Commits need an identity
+(`-c user.name=… -c user.email=…`), since a command can't see your own git settings; models
+are told this, and to ask you for the name and email rather than make one up. This applies on
+Windows too.
+
+#### The Windows sandbox
+
+On Windows 11 version 24H2 and later, every command runs in a BaseContainer, the process
+sandbox built into the Windows kernel, started through Microsoft's MXC SDK. No virtual
+machine or container image is involved: the command runs on your PC with your installed
+tools, but Windows refuses whatever its rules don't allow. The rules start from "deny
+everything" and allow only:
+
+| | Allowed |
+|---|---|
+| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — git's configuration and hooks in them included, unlike on macOS (see below) |
+| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
+| Other | No clipboard, no typing or clicking into other windows |
+
+Everything else is refused with *Access is denied* (or the program's own words for it, such
+as *Access to the path … is denied* or *EPERM*). Every process a command starts runs in the
+same container and is stopped with it.
+
+Models are told up front what they can't reach, and that `~`, `$HOME` and
+`$env:USERPROFILE` are the workspace's private `.home`, not your home folder. When the
+sandbox refuses something, the result says so.
+
+Before the first command, the app checks that Windows has the BaseContainer and runs a
+test command in it, which must be able to write its own folder and must be refused reading
+the folder beside it. On Windows 10 and Windows 11 before 24H2, which have no BaseContainer,
+*Sandbox* shows *Unavailable* with the reason, and commands fall back to the opt-in above.
+Where Windows has the BaseContainer but the test fails (a busy computer can make it time
+out), *Sandbox* shows *Check failed* with the reason and commands are refused — they never
+fall back to running unsandboxed, even with **Run commands without a sandbox** on. The check
+runs again in the background, at most once a minute, while the app is open or when commands
+are next used; once it passes, *Settings* and the Tools menu update on their own and
+commands run sandboxed, with no restart needed. A run that started while the check had
+failed has no `run_command`; the next one does. A check that passed holds until the app
+quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
+(see below), with data going both ways, and can reach neither another service on this
+computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
+reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
+programs with weaker isolation that works by changing the permissions of your folders while
+they run, and the app never allows that — such a command is refused, not run another way.
+The SDK's telemetry is turned off for every command.
+
+What this means in practice: programs installed for all users work (Windows' own tools,
+Git, Node.js, Python or .NET installed in `Program Files`), but programs installed only for
+you can't run: those under `AppData` (per-user Python, `AppData\Roaming\npm` global npm
+packages, Scoop) or in your home folder (`.cargo`, `.rustup`), and the Microsoft Store's
+`python` alias. Grant their folder read-only if a command needs one — keeping in mind that
+such folders can also hold credentials (for example `.cargo\credentials.toml`), which
+commands can then read. Downloads and package installs work only once their domains are
+allowed. A command takes about half a second longer to start than unsandboxed.
+
+What the Windows sandbox can't hide: a command can read (not change) the whole registry,
+your own part of it (`HKEY_CURRENT_USER`) included, and everything in `ProgramData`. Both can
+hold private data: some programs keep tokens, license keys or connection strings there, and
+saved sessions and recent-file lists live in your part of the registry. A command can't send
+them anywhere it isn't allowed to reach, but it can print them into the chat, where the model
+(and so its provider) sees them. It can see the size and dates of some files it can't read; and it can
+list folder and file names — not contents — on the drives of the workspace and granted
+folders. In your home folder and the app's data folder it sees only the names of the
+folders along the way to the workspace and granted folders (your home folder's top-level
+folders, OneDrive included, for instance, but nothing inside them; a link such as a junction
+is hidden only as well as the folder it points to). About 500 folders are hidden at most,
+those in your home folder and the app's data folder first: past that (with very many chats,
+or a granted folder that sits beside hundreds of others) the names in the rest become
+listable.
+
+**Network on Windows.** Windows' sandbox can't let a command connect to just one port on
+this computer: once local connections are open, all of them are. So the app starts a small
+relay for each command that may use the network, in a sandbox of its own, and the
+command may connect to that relay and nothing else; the relay passes each connection to the
+command's proxy. Windows ties one thing to this setup that the app can't turn off: the
+command can look up any domain name (DNS), even one it may not connect to. A lookup can carry
+a little data to whoever runs that name's DNS server, so a command could pass small amounts of
+data from its workspace to a server it can't otherwise reach. The same setup lets devices on
+a network Windows treats as private (home or work) connect to a server a command starts,
+such as a development server, wherever Windows Firewall allows that program (an inbound
+rule for it, as Windows adds when you choose *Allow* in its firewall prompt). Such a server
+can show those devices whatever the command can read. Programs on this computer still can't
+connect to it. For these reasons commands have no network on Windows until you turn on **Allow network for commands** in *Settings → Native
+tools → Commands* and confirm in the dialog that follows; then *Network* below it works as
+described in [Network for commands](#network-for-commands). Turning it off takes effect from
+the next command. Other differences from macOS:
+
+- Ports on this computer that you allow (`localhost:<port>`) are reached only through the
+  proxy, by programs that use it such as `curl`. Database clients and other programs that
+  connect directly can't reach them.
+- A command that may use the network takes about a second longer to start while its relay
+  starts.
 
 **Limits.**
 
@@ -573,12 +764,197 @@ switch remains only for computers where the sandbox can't run.
 |---|---|
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
-| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive` (Windows PowerShell 5.1) on Windows |
+| Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` (Windows PowerShell 5.1) on Windows |
+
+On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
+script before it runs. On a computer where application control (WDAC or AppLocker) puts
+PowerShell in *Constrained Language Mode*, that script may not be allowed to run, and then
+every command fails. This hasn't been tested on such a computer.
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
-escapes the stop at the end; its later output is reported missing. `PATH` is the app's own:
+escapes the stop at the end; its later output is reported missing (on macOS it stays
+sandboxed). A sandboxed command can still read system-wide files under the locations listed
+above and the command lines (not the environment) of your other running programs, which
+macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. It can
+also tell whether a path outside the sandbox exists (a missing one reads *No such file*, an
+existing one *Operation not permitted*), though not what it contains, and `launchctl print
+gui/<your user id>` lists the services running in your session. `PATH` is the app's own:
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
+
+On Windows, git's configuration in read-write granted folders is **not** protected: a
+command can write a repository's `.git/config` and `.git/hooks` there, or create a new
+repository, and git runs those hooks and configured commands as you, outside any sandbox, the
+next time you, your shell prompt or your editor runs `git` in that folder. The file tools
+refuse writes inside `.git` on every platform, but commands don't. Grant a repository
+read-only unless a command needs to change it, and keep **Run command** on *Ask* in a
+read-write one so you see each command first.
+
+On macOS, git's configuration in read-write granted folders is protected (see [The macOS
+sandbox](#the-macos-sandbox)), but not every way a command can leave something your own
+tools later run: a repository set up in the workspace and then moved into a granted folder,
+a symlink in a granted folder that leads to one in the workspace, or a folder laid out as a
+bare repository (`HEAD`, `objects/`, `refs/`, `config`) — which git uses if you run it inside
+that folder (`git config --global safe.bareRepository explicit` turns that off). Hooks kept
+outside `.git` stay writable: a repository whose `core.hooksPath` points into the project
+(husky's `.husky/_` is one, and is ignored by git so it doesn't show in `git diff`), or whose
+`.git/hooks` is a link into it. So does an unfinished rebase's to-do list
+(`.git/rebase-merge/git-rebase-todo`), whose `exec` lines run on `git rebase --continue`. On
+a Mac OS Extended (HFS+) volume, which ignores some invisible characters in names, a
+command may be able to make a folder git reads as `.git`; APFS, the default since macOS
+10.13, doesn't. Files your tools load from a project (`.envrc`, `.vscode/tasks.json`,
+`package.json` scripts, a `Makefile`) can be changed like any other file; they show up in
+`git diff`. On Windows, git's configuration isn't protected yet. Review what a model changed
+before you run a project's tools, and look out for new folders you didn't expect.
+
+### Network for commands
+
+**What.** Sandboxed commands can't reach the network on their own. Each command gets a
+small proxy, started by the app for that command and stopped with it, and the sandbox lets
+the command connect to that proxy and nothing else. The proxy lets a request through only
+to a domain you allow: `curl https://api.github.com`, `git clone` or `pip install` work
+once their domains are on a list; anything else gets *403 Forbidden* with the reason. In a
+chat, you can be asked about a domain while the command waits, and allow it without
+changing any setting or sending the prompt again.
+
+**How to use.**
+
+1. On Windows, first turn on **Allow network for commands** in *Settings → Native tools →
+   Commands* and confirm (see [Network on Windows](#the-windows-sandbox) for why it starts
+   off). On macOS there is nothing to turn on.
+2. In *Settings → Native tools → Commands*, choose **Network**:
+   - **Allowed domains, ask about others** (the default): allowed domains are reached; for
+     any other, a chat asks you.
+   - **Allowed domains only**: any other domain is refused at once.
+   - **Off**: commands get no network at all.
+3. Below it, **Allowed domains** apply to every chat and agent, and **Blocked domains** are
+   never reached, whatever any list says, and never asked about.
+4. For one chat or agent, open the ⚒ Tools menu → *Native tools* → **Network** and add
+   domains there. In a plain chat the list belongs to that chat; in an agent's chat it
+   belongs to the agent, so its scheduled runs use it too.
+5. When a command in a chat tries a domain no list covers, its card shows **Let this
+   command reach example.com?**:
+   - **Allow**: for the rest of this reply.
+   - **Always allow in this chat** / **Always allow for this agent**: also added to that
+     chat's or agent's list in the ⚒ Tools menu.
+   - **Deny**: refused for the rest of this reply, without asking again.
+
+   The command waits for your answer, with its time limit paused. A question you don't
+   answer within 15 minutes, or that is still open when the command ends, is refused.
+
+   An answer covers the domain on both HTTP and HTTPS (or, for another port, that port).
+   While a question is open, other connections it would cover, from this command or
+   another, wait for the same answer instead of asking again.
+
+Scheduled agents and other runs nobody watches never ask: the lists decide, and anything
+else is refused at once. The [command line](#command-line-opengent) asks in a terminal
+(*y* allows for this reply) and refuses when it can't ask (`--json`, or no terminal).
+
+How to write an entry:
+
+| Entry | Allows |
+|---|---|
+| `example.com` | That host only |
+| `*.example.com` | Every subdomain of `example.com`, at any depth — not `example.com` itself (add both for both) |
+| `example.com:8443` | Only the ports listed; without any, an entry allows 80 and 443 (HTTP and HTTPS). Lists and ranges work: `db.example.com:5432,5433`, `example.com:8000-8100` |
+| `203.0.113.7` | An IP address, public or on your network (`192.168.1.20`) |
+| `192.168.1.0/24` | Addresses in a range on a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fd00::/8`, …) |
+| `localhost:5432` | A service on this computer, on the ports listed (required; at most 64 per entry). `127.0.0.1:5432` and `[::1]:5432` mean the same |
+
+In *Blocked domains*, an entry without ports blocks every port, and addresses and ranges
+work too.
+
+Ports and services on this computer are under **Advanced**, collapsed below the lists in
+Settings and in the ⚒ Tools menu: type a port (`5432`, `3000-3005`) to allow a service on
+this computer. You can also type any entry with its ports in the main list.
+
+**Databases and other non-web programs.** Database clients (`psql`, `mysql`,
+`redis-cli`), `ssh` and most drivers connect directly and ignore the proxy. Neither sandbox
+can let a direct connection through to a chosen remote host, and commands can't look up
+names themselves, so these programs can't reach other computers, even with ports on an
+entry. Ports on other hosts work for programs that use the proxy, such as `curl` and HTTP
+clients. A **service on this computer** is different on macOS: each `localhost` port you
+allow is opened in the sandbox itself, so any program can connect to it. On Windows it is
+reached only through the proxy, like a remote host (see [Network on
+Windows](#the-windows-sandbox)). To reach a remote database,
+run a tunnel or proxy to it on this computer and allow its local port. For example,
+`ssh -L 5432:db.internal:5432 you@bastion`, or a cloud provider's database proxy, plus
+`localhost:5432`.
+
+A pasted URL is reduced to its domain (`https://Example.com/docs` becomes `example.com`).
+`localhost` without a port, other names under `.localhost`, reserved addresses (such as
+`169.254.169.254` or `0.0.0.0`), a
+range with public addresses in it, `*` alone and a wildcard over a whole top-level domain
+(`*.com`) are refused. A change applies from the next command, including one later in the
+same reply.
+
+**Servers on your network.** To reach an internal API, a NAS or a company service, allow
+its name *and* its address or range. For example, `nas.home.arpa` with `192.168.1.20`, or
+`*.corp.example` with `10.0.0.0/8`. A name alone never reaches a private address, because
+whoever controls a name's DNS chooses its addresses: a wildcard that covers a subdomain
+someone else controls (or a name a command asks you about) could otherwise be pointed at
+your router or another device on your network. A command asking for a private address no
+entry covers, or for a port on this computer no `localhost` entry lists, is refused without a
+question. An address entry opens every port of that
+address to an allowed name; the name's own entry decides the port. Ranges are per list, so
+a range in a chat's list applies only to that chat.
+
+**How it works.** Programs find the proxy through the standard variables (`HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY`, and their lowercase forms on macOS); Node's own `fetch` is told to
+use them too, and on Windows so are PowerShell's `Invoke-WebRequest` and
+`Invoke-RestMethod`. A program that ignores these variables gets no network.
+
+For each request, the proxy decides the domain before it looks up its address — a DNS
+lookup can itself carry data out. Blocked domains come first, then Settings' and the chat's
+or agent's allowed domains, then your answers in this reply. An allowed name is then
+resolved and the proxy checks each address before it connects. A public address is fine.
+A private one (`10.x`, `192.168.x`, …) needs an address entry that covers it, and this
+computer a `localhost` entry listing that port (`localhost` is never looked up). Link-local
+and cloud metadata addresses (such as `169.254.169.254`), multicast and other
+special-purpose ranges are never reached, whatever the lists say. The connection goes to
+the address that was checked. HTTPS is passed through still encrypted, so the proxy sees
+the domain and port, never the content.
+
+A command's result tells the model which domains it reached and which were refused and
+why, and the model is told up front which domains are allowed and whether you'll be asked,
+so it can name a domain for you to allow rather than try other ways. Models can't change
+the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a question.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Domains per list | 200 |
+| Questions per command | 8; after that, other domains are refused without asking |
+| Connections at once, per command | 128 |
+| Waiting for an answer | 15 minutes, then refused |
+
+- An allowed address or range on your network is open to commands on every port, for
+  every allowed name that resolves into it. Keep ranges as narrow as the servers you need.
+- An allowed domain is trusted with whatever a command sends it. `*.example.com` also
+  covers subdomains you don't control on a site that hosts other people's content (such as
+  `*.github.io`); prefer exact domains.
+- The proxy checks the domain the command asked for. It doesn't look inside encrypted
+  traffic, so it can't stop a server on an allowed domain from passing requests on
+  elsewhere (as some content delivery networks can).
+- Only TCP through the proxy: no UDP, `ping` or direct DNS lookups — except on Windows,
+  where a command can look up any name once network is allowed (see [Network on
+  Windows](#the-windows-sandbox)).
+- On Windows, once network is allowed, devices on a private network can connect to a
+  server a command starts if Windows Firewall allows its program (see [Network on
+  Windows](#the-windows-sandbox)). Check *Windows Security → Firewall & network protection
+  → Allow an app through firewall* for programs your commands run, such as `node`,
+  `python` or PowerShell.
+- On macOS, a `localhost` port you allow is open to every program a command starts, without going
+  through the proxy, so the result doesn't list those connections. Whatever listens there
+  (a database with its data, a dev server) is in reach of a command, so allow only the
+  services a task needs.
+- On macOS, HTTPS certificate checks go through the system's trust services, which run
+  outside the sandbox and can contact Apple to check a certificate.
+- Other programs on this computer can connect to a command's proxy while it runs; they are
+  held to the same rules, and their requests can show questions in the chat.
+- Commands run [without a sandbox](#commands) don't go through the proxy: they reach the
+  network like any program you run.
 
 ### Charts
 
@@ -599,13 +975,14 @@ when it asks turns file charts on for that chat's later turns.
 2. Point at a chart to see its values. With the keyboard, Tab to it and use the arrow
    keys (Home and End jump to the ends). **View data** opens a table of every value.
    A value that's missing from the file shows as *no value*.
-3. *Settings → Artifacts* turns charts off app-wide and sets the `create_chart`
-   permission (*Allow* by default, or *Ask*, or *Disable*). In a chat, ⚒ **Tools** lists
+3. *Settings → Artifacts* turns charts off app-wide and sets the `show_chart`
+   permission (*Allow* by default, or *Ask*, or *Disable*); the permissions are shown
+   only while artifacts are on. In a chat, ⚒ **Tools** lists
    *Artifacts* below *Native tools*: turn it off for the chat or change the permission
    there. Agents can make charts once you tick **Artifacts** in the agent editor's *Tools*
    card.
 
-**How it works.** The model calls the built-in `create_chart` tool. Its input is checked
+**How it works.** The model calls the built-in `show_chart` tool. Its input is checked
 against a small fixed format (chart type, title, labels, unit and numeric values) and the
 app draws the chart itself. Nothing the model writes is shown as markup, and charts use no
 external charting library. For a data file, the model normally calls `preview_data` first
@@ -640,7 +1017,83 @@ are shown as categories in the order they first appear, not on a time axis. A ba
 chart takes one value per category in each series: a file that repeats a category (for
 example one row per sale) is refused, and the model is asked to aggregate it first. Bars are
 grouped side by side, not stacked, and areas overlap. Charts can't be exported as images
-yet. Models that don't support tool calls can't make charts.
+yet. Models that don't support tool calls can't make charts. Chats from 0.3 show the tool
+under its old name, `create_chart`; their charts still show, and a permission you set for
+it then applies to `show_chart`.
+
+### Canvases
+
+**What.** A model can make something for you to operate rather than read, such as a
+calculator, a simulation or a small game, as one self-contained HTML page. It appears on a
+card below the tool call that made it, is saved with the chat, and runs in the chat only
+when you start it. For a picture of data the model uses a [chart](#charts) instead.
+
+**How to use.**
+
+1. Canvases are on with charts: *Settings → Artifacts* (**Let models show charts and
+   canvases**) turns both off app-wide and sets the `show_canvas` permission. In a chat,
+   ⚒ **Tools** → *Artifacts* turns it off or changes the permission, and agents get it when
+   you tick **Artifacts** in the agent editor's *Tools* card.
+2. Ask for something interactive ("make a tip calculator", "simulate a bouncing ball with
+   a gravity slider"). The model then says what the canvas does and how to use it.
+3. On the canvas card, click **Run preview** to start it. Nothing runs on its own: not when
+   the reply arrives, nor when you reopen the chat or scroll to the card. Drag the frame's
+   bottom edge to make it taller. While it runs (or under **Source**), the maximize button
+   at the top right of the card spreads the card over the whole chat area; a running
+   canvas carries on where it was.
+   Click it again, press **Esc** or **Stop** to put the card back. While it is spread out,
+   Tab moves only between the card's controls and the page in it; the sidebar stays usable.
+4. **Stop** unloads it; **Run preview** starts it again from the beginning. Starting a
+   canvas stops any other one that is running, and leaving the chat stops it too.
+5. **Source** shows the page's code, highlighted and selectable. It is shown as text and
+   never run. A running canvas keeps running while you read its source.
+
+**How it works.** The model calls the built-in `show_canvas` tool with a title and the
+page. The app checks the size and stores the page with the chat; it is deleted with the
+chat, or with the reply that made it when you retry or edit an earlier message. The model
+is told what works in a canvas, gets back only a short confirmation, and never sees it run.
+The page is never shown as part of the app: it runs in a sandboxed frame that can run
+scripts but can't reach the app, its storage or other windows, submit forms or open
+popups. Each start asks the app for a new link that opens just that chat's canvas and
+stops working when you stop it, leave the chat, or delete the chat; every request goes
+through a policy that blocks network access.
+
+The app checks at startup that its window is locked down for canvases (navigation limited
+to the app, WebRTC off, the engine's own connections blocked). Until the check finishes,
+**Run preview** is disabled and the card says *Checking…*. If it can't be confirmed, the
+card shows only **Source**, with the reason, and *Settings → General → About* shows
+**Canvas isolation** as *unavailable* with the same reason; include it in bug reports. If
+the lockdown fails later while the app runs (Windows), the running canvas is unloaded and
+canvases switch to source only until the app restarts.
+
+On macOS a canvas runs in the same web process as the app window, so a canvas that never
+pauses (a script stuck in a loop) would freeze the whole window. While a canvas runs, the
+app checks about once a second that the window still answers. If it hasn't answered
+promptly for 10 seconds, the app ends that web process and reloads the window, with every
+canvas stopped. Your chats and settings are kept, but a reply the window was writing
+stops where it got to (scheduled agent runs carry on), and text you had typed and not yet
+sent is lost. A window that is only busy for a few seconds is left alone,
+and nothing is checked while no canvas runs. If the window keeps crashing, the app stops
+reloading it after three times in a minute; restart the app then. In
+the [command line](#command-line-opengent) a canvas is reported as a `[canvas]` line with
+its title; the page itself is never printed.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Page size | 512 KB, one HTML file |
+| Title | 120 characters |
+
+A canvas can't load anything from outside the page: no scripts, stylesheets, fonts or
+images from the web (so no CDN libraries); images and fonts work only embedded as `data:`
+URIs. It has no network and no storage, so its state is lost when it stops or the chat is
+reopened, and it can't read workspace files: any data it needs is written into the page.
+Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't work, and
+the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters, or
+so dense with tags that highlighting would hold up the app, are shown in Source without
+highlighting. Models that don't support tool calls can't make
+canvases.
 
 ### Connections
 
@@ -807,16 +1260,25 @@ and the model retries.
 
 **What.** Tool calls appear as cards inside the reply, with status, arguments and result.
 
+**How to use.** A reply that uses up its tool steps ends with *Stopped at the tool step limit
+before the model finished* and a **Continue** button. Continue sends "Continue the task." in
+the same chat, so the model picks up from where it stopped instead of starting over. Change
+the limit in **Settings → General → Replies** (*Tool steps per reply*), or per agent in the
+agent editor's *Tools* section.
+
 **How it works.** The model can call tools, read the results and continue, repeatedly, within
-one reply. Results are shortened before they are stored and sent back to the model; older
-results are shortened further on later turns. A cancelled or timed-out call is cancelled on
-the server too.
+one reply. A *tool step* is one model turn whose tool calls are run. When a reply has used
+its steps, it ends after that step's results, before the model is asked again, so no call
+it requested is left unrun. The explanation is saved with the reply and is still there after
+a reload or restart. Results are shortened before they are stored and sent back to the model;
+older results are shortened further on later turns. A cancelled or timed-out call is
+cancelled on the server too.
 
 **Limits.**
 
 | Limit | Value |
 |---|---|
-| Tool steps per reply | 8 |
+| Tool steps per reply | 25 by default; 1–100 in Settings or per agent. Scheduled runs of an agent without its own limit use at most 8 |
 | Calls per step | 16, run one after another |
 | Tool result kept | Up to 40k characters or a quarter of the context window; 2k on later turns |
 | Images and other binary results | Passed to the model as a text placeholder |
@@ -837,7 +1299,7 @@ existing card with **Configure**). The editor has four sections:
 | Identity | Name and description |
 | Models | Default model, optional fallback |
 | Instructions | Your system prompt for the agent |
-| Tools | Tick **Native tools** or a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*); a saved agent's native tool folders are granted here too |
+| Tools | Tick **Native tools** or a connection to add it; **Edit tools & permissions…** turns each tool on or off and sets *Allow* or *Ask*; *New tools* decides what happens to tools the server adds later (*Ask* or *Off*); a saved agent's native tool folders are granted here too; optional *Tool steps per reply* (empty = the global setting) |
 
 **Save & start chat** opens a new chat with the agent; **Chat** on a card does the same. The
 same tool controls are available in an agent chat's ⚒ Tools menu and save straight to the
@@ -893,7 +1355,9 @@ agent is told the run is unattended and not to wait for answers. If you have the
 you see the run live and can answer its approval prompts.
 
 **Limits.** Schedules fire only while the app is open. A tool that needs approval is denied
-after 15 minutes if nobody answers. No OS notifications yet.
+after 15 minutes if nobody answers. Commands in a scheduled run never ask about a domain:
+they reach only the allowed domains (see [Network for commands](#network-for-commands)).
+No OS notifications yet.
 
 ---
 
@@ -950,6 +1414,10 @@ example `debug`) adds diagnostics on stderr; without it only warnings are shown.
   when stdin and stderr are both terminals and `--json` isn't used; otherwise the call is
   denied immediately and named on stderr. There is no *Always allow* on the command line.
   A prompt whose arguments are too long to show in full says how much is hidden.
+- **Network.** A command that tries a domain no list covers (with *Network* set to ask)
+  prompts on the same terminal, **y** allowing it for the rest of the reply; without a
+  terminal, or with `--json`, it is refused at once and named on stderr (see [Network for
+  commands](#network-for-commands)).
 - **Configuration is read-only.** `providers.json`, `mcp.json` and `settings.json` are never
   written, so the command line can't undo a change made in the app meanwhile; servers,
   permissions and settings are edited in the app. App settings such as *Share environment
@@ -1002,10 +1470,10 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 
 | Section | What's there |
 |---|---|
-| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *About*: the app version, the data folder (with *Copy*) and where secrets are stored (macOS Keychain or Windows Credential Manager) |
+| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
-| **Artifacts** | **Let models show charts**, the *Default permission* and `create_chart`'s permission for every chat and agent (see [Charts](#charts)) |
+| **Artifacts** | **Let models show charts and canvases**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 
@@ -1017,7 +1485,7 @@ if it is damaged it is kept next to the original as `settings.json.corrupt-<time
 app starts with defaults.
 
 **Limits.** Later features add their own sections. Providers and Connections still open as separate dialogs. There is no search, import or
-export, and settings are app-wide (not per chat or agent).
+export, and settings are app-wide (not per chat); agents can override the tool step limit.
 
 ---
 

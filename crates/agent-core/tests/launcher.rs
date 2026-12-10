@@ -19,6 +19,7 @@ use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
 };
+use agent_core::sandbox::{NullBackend, Sandbox};
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::agents as agents_repo;
@@ -44,6 +45,11 @@ impl Drop for Harness {
 }
 
 fn harness() -> Harness {
+    harness_with(Sandbox::platform())
+}
+
+/// A harness whose `run_command` goes through `sandbox`.
+fn harness_with(sandbox: Sandbox) -> Harness {
     let root = std::env::temp_dir().join(format!(
         "{}-launcher-{}",
         product().slug,
@@ -76,7 +82,7 @@ fn harness() -> Harness {
         ),
         coordinator: RunCoordinator::new(4, runtime),
         settings: Arc::new(settings),
-        native: Arc::new(NativeTools::new(&data_root)),
+        native: Arc::new(NativeTools::with_sandbox(&data_root, sandbox)),
     };
     Harness { services, root }
 }
@@ -137,6 +143,7 @@ fn params(chat_id: ChatId, model: Option<ModelRef>, prompt: &str) -> RunParams {
         attachment_ids: Vec::new(),
         replace_from: None,
         unattended: false,
+        can_ask: true,
     }
 }
 
@@ -313,6 +320,7 @@ async fn agent_chat_ignores_caller_model() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: Vec::new(),
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)
@@ -355,13 +363,25 @@ const WRITE_CALL: &str = concat!(
     "\n\ndata: [DONE]\n\n"
 );
 const CHART_INLINE_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"bar\",\"title\":\"Sales\",\"series\":[{\"name\":\"EU\",\"points\":[{\"x\":\"Q1\",\"y\":3},{\"x\":\"Q2\",\"y\":5}]}]}"}}]},"finish_reason":null}]}"#,
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"show_chart","arguments":"{\"type\":\"bar\",\"title\":\"Sales\",\"series\":[{\"name\":\"EU\",\"points\":[{\"x\":\"Q1\",\"y\":3},{\"x\":\"Q2\",\"y\":5}]}]}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
 const CHART_FILE_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"create_chart","arguments":"{\"type\":\"line\",\"title\":\"Daily\",\"data_file\":\"d.csv\",\"x_column\":\"day\",\"y_columns\":[\"visits\"]}"}}]},"finish_reason":null}]}"#,
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"show_chart","arguments":"{\"type\":\"line\",\"title\":\"Daily\",\"data_file\":\"d.csv\",\"x_column\":\"day\",\"y_columns\":[\"visits\"]}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+const CANVAS_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_v","type":"function","function":{"name":"show_canvas","arguments":"{\"title\":\"Counter\",\"html\":\"<button id=b>0</button><script>b.onclick=()=>b.textContent++</script>\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+const EMPTY_CANVAS_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_e","type":"function","function":{"name":"show_canvas","arguments":"{\"title\":\"Blank\",\"html\":\" \"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -369,6 +389,23 @@ const CHART_FILE_CALL: &str = concat!(
 /// Works the same in bash and PowerShell.
 const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo ran; echo hi > made.txt\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Writes in the workspace, then tries to read the app's settings in the data root. Works
+/// the same in bash and PowerShell.
+#[cfg(any(target_os = "macos", windows))]
+const CONFINED_RUN_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo hi > made.txt; cat ../../settings.json\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Fetches from a domain nobody allowed (the user is asked) and one blocked in Settings.
+#[cfg(target_os = "macos")]
+const FETCH_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_f","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"curl -s -o /dev/null -w '%{http_code} ' http://asked.example/ http://blocked.example/\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -524,7 +561,10 @@ async fn native_tools_are_offered_only_where_allowed() {
     let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
+    assert_eq!(
+        offered_tools(&requests.await.unwrap()[0]),
+        ["show_chart", "show_canvas"]
+    );
 
     // On in Settings, but turned off in this chat.
     enable_native(&h);
@@ -539,7 +579,10 @@ async fn native_tools_are_offered_only_where_allowed() {
     .unwrap();
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
     run(model, chat.id).await;
-    assert_eq!(offered_tools(&requests.await.unwrap()[0]), ["create_chart"]);
+    assert_eq!(
+        offered_tools(&requests.await.unwrap()[0]),
+        ["show_chart", "show_canvas"]
+    );
 
     // An agent without a `builtin:native` entry.
     let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
@@ -556,6 +599,7 @@ async fn native_tools_are_offered_only_where_allowed() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: Vec::new(),
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)
@@ -569,7 +613,7 @@ async fn native_tools_are_offered_only_where_allowed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
-    let h = harness();
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
     enable_native(&h);
     let db = h.services.db.clone();
     // No sandbox backend and no opt-in: hidden, and not reported as disabled either.
@@ -626,6 +670,218 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
     let ws = h.services.native.workspace_path(chat.id);
     assert!(ws.join("made.txt").is_file(), "ran in the workspace");
     assert!(ws.join(".home").is_dir() && ws.join(".tmp").is_dir());
+}
+
+/// macOS: Seatbelt confines commands, so `run_command` is offered without the opt-in and
+/// can't reach the app's data around the workspace.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
+    run_command_is_sandboxed_without_the_opt_in("Operation not permitted").await;
+}
+
+/// Windows: the same with a BaseContainer. Needs Windows 11 24H2 or later, so run by hand:
+/// `cargo test -p agent-core --test launcher -- --ignored sandboxed`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Windows 11 24H2 or later"]
+async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
+    run_command_is_sandboxed_without_the_opt_in("Access is denied").await;
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
+    let h = harness();
+    enable_native(&h);
+    assert!(h.services.native.sandbox().enforced());
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    assert!(
+        !h.services
+            .settings
+            .get()
+            .native_tools
+            .allow_unsandboxed_commands
+    );
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![CONFINED_RUN_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "run"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let requests = requests.await.unwrap();
+    assert!(offered_tools(&requests[0])
+        .iter()
+        .any(|t| t == "run_command"));
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("in a sandbox") && !system.contains("not sandboxed"),
+        "{system}"
+    );
+    // Ask is the default network mode; nothing is allowed until the user says so.
+    assert!(
+        system.contains("only through a proxy")
+            && system.contains("No domains are allowed yet.")
+            && system.contains("the user is asked while the command waits"),
+        "{system}"
+    );
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content.to_string();
+    assert!(
+        text.contains("Exit code: 1") && text.contains(denial),
+        "{text}"
+    );
+    assert!(text.contains("the sandbox blocked it"), "explained: {text}");
+    assert!(h
+        .services
+        .native
+        .workspace_path(chat.id)
+        .join("made.txt")
+        .is_file());
+}
+
+/// macOS: a command's request to a domain no list covers is put to the user while the
+/// command waits; the answer reaches the command through its proxy. A run nobody watches
+/// never asks.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_asks_to_reach_a_domain_and_gets_the_answer() {
+    use agent_core::domain::ApprovalDecision;
+    let h = harness();
+    enable_native(&h);
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" },
+            "blocked_domains": ["blocked.example"]
+        } }))
+        .unwrap();
+    assert!(h.services.native.sandbox().network_available());
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let started = launch(
+        &h.services,
+        params(chat.id, Some(model), "fetch"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let asked = |log: &[Entry]| {
+        log.iter().find_map(|e| match e {
+            Entry::Event(RunEventPayload::NetworkAsk {
+                call_id,
+                id,
+                host,
+                port,
+            }) => Some((call_id.clone(), id.clone(), host.clone(), *port)),
+            _ => None,
+        })
+    };
+    let (call_id, id, host, port) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(a) = asked(&sink.log.lock().unwrap()) {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command asked");
+    assert_eq!(
+        (call_id.as_str(), host.as_str(), port),
+        ("call_f", "asked.example", 80)
+    );
+    assert!(h
+        .services
+        .coordinator
+        .resolve_ask(started.run_id, &id, ApprovalDecision::Deny));
+    assert!(
+        !h.services
+            .coordinator
+            .resolve_ask(started.run_id, &id, ApprovalDecision::AllowOnce),
+        "answered once"
+    );
+    sink.wait().await;
+    requests.await.unwrap();
+    assert!(sink.log.lock().unwrap().iter().any(|e| matches!(
+        e,
+        Entry::Event(RunEventPayload::AskClosed {
+            decision: Some(ApprovalDecision::Deny),
+            ..
+        })
+    )));
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content.to_string();
+    // Both refused with a 403; the second one's body (curl's `-o` covers only the first)
+    // is the proxy's reason.
+    assert_eq!(text.matches("403").count(), 2, "{text}");
+    assert!(
+        text.contains("network rules blocked blocked.example:80"),
+        "{text}"
+    );
+    assert!(
+        text.contains("asked.example:80 (the user denied it)")
+            && text.contains("blocked.example:80 (it is on the blocked domains in Settings)"),
+        "{text}"
+    );
+
+    // Unattended: the same command asks nothing and is refused.
+    let chat = db.call(|c| repo::create_chat(c, "u")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let mut unattended = params(chat.id, Some(model), "fetch");
+    unattended.unattended = true;
+    launch(&h.services, unattended, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    requests.await.unwrap();
+    assert!(asked(&sink.log.lock().unwrap()).is_none());
+    let text = tool_result(&db, chat.id).await.0.to_string();
+    assert!(
+        text.contains("asked.example:80 (it isn't on the allowed domains)"),
+        "{text}"
+    );
+
+    // Watched, but nobody can answer (a piped command line): the same, and the model isn't
+    // told it will be asked.
+    let chat = db.call(|c| repo::create_chat(c, "p")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![FETCH_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let mut piped = params(chat.id, Some(model), "fetch");
+    piped.can_ask = false;
+    launch(&h.services, piped, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    let raw = requests.await.unwrap();
+    assert!(asked(&sink.log.lock().unwrap()).is_none());
+    let system = common::request_json(&raw[0])["messages"][0]["content"].to_string();
+    assert!(
+        !system.contains("asked while the command waits"),
+        "{system}"
+    );
+    let text = tool_result(&db, chat.id).await.0.to_string();
+    assert!(
+        text.contains("asked.example:80 (it isn't on the allowed domains)"),
+        "{text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -700,6 +956,7 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
                         default_policy: Some(ToolPolicy::AlwaysAllow),
                         policies: [("write_file".to_owned(), ToolPolicy::AlwaysAllow)].into(),
                     }],
+                    max_tool_steps: None,
                 },
             )?;
             repo::create_chat_with(c, "t", Some(agent.id), None)
@@ -726,15 +983,112 @@ async fn tool_result(db: &Db, chat_id: ChatId) -> (serde_json::Value, bool) {
 }
 
 fn artifact_id(content: &serde_json::Value) -> ArtifactId {
+    artifact_of_kind(content, "chart")
+}
+
+fn artifact_of_kind(content: &serde_json::Value, kind: &str) -> ArtifactId {
     let part = content
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["type"] == "artifact")
         .unwrap_or_else(|| panic!("no artifact part: {content}"));
-    assert_eq!(part["kind"], "chart");
+    assert_eq!(part["kind"], kind);
     assert_eq!(part["version"], 1);
     part["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canvases_are_stored_and_summarized_without_their_html() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![CANVAS_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "make a counter"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let first = common::request_json(&requests[0]);
+    let tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "show_canvas")
+        .expect("show_canvas offered");
+    assert_eq!(
+        tool["function"]["parameters"]["required"],
+        serde_json::json!(["title", "html"])
+    );
+    let system = first["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("Canvases:") && system.contains("No network and no storage"),
+        "{system}"
+    );
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("Saved the canvas \"Counter\""), "{text}");
+    assert!(
+        !text.contains("<button"),
+        "the result never repeats the html: {text}"
+    );
+    let id = artifact_of_kind(&content, "canvas");
+    let stored = db
+        .call(move |c| artifacts_repo::get(c, chat.id, id))
+        .await
+        .unwrap();
+    let ArtifactPayload::Canvas(spec) = stored.payload else {
+        panic!("a canvas")
+    };
+    assert_eq!(spec.title, "Counter");
+    assert!(spec.html.starts_with("<button id=b>0</button><script>"));
+    assert!(
+        !h.services.native.workspace_path(chat.id).exists(),
+        "a canvas needs no workspace"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_canvas_is_a_tool_error_and_stores_nothing() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _requests) = scripted(&h, vec![EMPTY_CANVAS_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "make nothing"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(is_error, "{content}");
+    assert!(content.to_string().contains("`html` is empty"), "{content}");
+    let stored: i64 = db
+        .call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE chat_id = ?1",
+                [chat.id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -757,7 +1111,7 @@ async fn inline_charts_work_without_native_tools() {
     let requests = requests.await.unwrap();
     let first = common::request_json(&requests[0]);
     let tool = &first["tools"][0]["function"];
-    assert_eq!(tool["name"], "create_chart");
+    assert_eq!(tool["name"], "show_chart");
     assert!(tool["parameters"]["properties"].get("data_file").is_none());
     let system = first["messages"][0]["content"].to_string();
     assert!(
@@ -773,7 +1127,9 @@ async fn inline_charts_work_without_native_tools() {
         .call(move |c| artifacts_repo::get(c, chat.id, id))
         .await
         .unwrap();
-    let ArtifactPayload::Chart(spec) = stored.payload;
+    let ArtifactPayload::Chart(spec) = stored.payload else {
+        panic!("a chart")
+    };
     assert_eq!(spec.title, "Sales");
     assert_eq!(spec.series[0].points.len(), 2);
     // The model gets the summary, never the artifact reference.
@@ -813,8 +1169,8 @@ async fn charts_from_a_file_are_snapshots() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["function"]["name"] == "create_chart")
-        .expect("create_chart offered");
+        .find(|t| t["function"]["name"] == "show_chart")
+        .expect("show_chart offered");
     assert!(chart["function"]["parameters"]["properties"]["data_file"].is_object());
     let system = first["messages"][0]["content"].to_string();
     assert!(system.contains("call `preview_data` first"), "{system}");
@@ -834,14 +1190,16 @@ async fn charts_from_a_file_are_snapshots() {
     std::fs::write(ws.join("d.csv"), "day,visits\nMon,999\n").unwrap();
     let after = get().await;
     assert_eq!(before, after, "editing the file doesn't change the chart");
-    let ArtifactPayload::Chart(spec) = after.payload;
+    let ArtifactPayload::Chart(spec) = after.payload else {
+        panic!("a chart")
+    };
     assert_eq!(spec.series[0].points.len(), 3);
     assert!(requests[1].contains("3 rows"), "{}", requests[1]);
 }
 
 /// `data_file` stands in for `preview_data`, so it is offered and accepted only when that
 /// tool runs without asking: under Ask or Block a file call is refused at dispatch, even
-/// though `create_chart` itself is allowed, and the file is never read.
+/// though `show_chart` itself is allowed, and the file is never read.
 #[tokio::test(flavor = "multi_thread")]
 async fn file_charts_follow_the_preview_data_policy() {
     for (policy, needle) in [("ask", "asks before reading"), ("block", "disabled")] {
@@ -877,8 +1235,8 @@ async fn file_charts_follow_the_preview_data_policy() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|t| t["function"]["name"] == "create_chart")
-            .expect("create_chart offered");
+            .find(|t| t["function"]["name"] == "show_chart")
+            .expect("show_chart offered");
         assert!(
             chart["function"]["parameters"]["properties"]
                 .get("data_file")
@@ -897,6 +1255,89 @@ async fn file_charts_follow_the_preview_data_policy() {
             .unwrap();
         assert_eq!(none, 0, "{policy}: nothing stored");
     }
+}
+
+/// `show_chart` was `create_chart` in 0.3: a chat that called it still replays to the
+/// provider as stored, and its chart is still found from the stored result.
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_with_calls_under_the_old_chart_name_replay_and_keep_their_chart() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _) = scripted(&h, vec![CHART_INLINE_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "chart it"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    // Store the call the way 0.3 did.
+    let id = chat.id;
+    let renamed = db
+        .call(move |c| {
+            c.execute(
+                "UPDATE messages SET blocks = replace(blocks, '\"show_chart\"', '\"create_chart\"')
+                 WHERE chat_id = ?1",
+                [id.to_string()],
+            )
+            .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert!(renamed > 0);
+    let old_call = |m: &StoredMessage| {
+        m.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolCall { name, .. } if name == "create_chart"))
+    };
+    assert!(messages(&db, chat.id).await.iter().any(old_call));
+
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "thanks"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let raw = requests.await.unwrap().remove(0);
+    assert_eq!(offered_tools(&raw), ["show_chart", "show_canvas"]);
+    let request = common::request_json(&raw);
+    let history = request["messages"].as_array().unwrap();
+    let call = history
+        .iter()
+        .find_map(|m| m["tool_calls"].as_array())
+        .expect("the old call is replayed");
+    assert_eq!(call[0]["function"]["name"], "create_chart");
+    let result = history
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("its result is replayed");
+    assert_eq!(result["tool_call_id"], call[0]["id"]);
+    assert!(result["content"].to_string().contains("min 3, max 5"));
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Complete);
+    assert!(stored.iter().any(old_call), "history is not rewritten");
+
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    assert!(!is_error, "{content}");
+    let artifact = artifact_id(&content);
+    let chart = db
+        .call(move |c| artifacts_repo::get(c, id, artifact))
+        .await
+        .unwrap();
+    let ArtifactPayload::Chart(spec) = chart.payload else {
+        panic!("a chart")
+    };
+    assert_eq!(spec.title, "Sales");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -15,9 +15,11 @@
 //   xAI output_modalities filter drops.
 // - "use tool <name>" against a request with tools returns a function_call item; the
 //   follow-up must answer every call with a function_call_output.
-// - Both protocols: "use tool create_chart" sends a valid inline bar chart; "use tool
-//   create_chart from <file> [x_column] [y_column]" charts a workspace file (columns
-//   default to `x` and `y`). Other tools get `{ "text": "hello from the mock …" }`.
+// - Both protocols: "use tool show_chart" sends a valid inline bar chart; "use tool
+//   show_chart from <file> [x_column] [y_column]" charts a workspace file (columns
+//   default to `x` and `y`). `create_chart`, its name in 0.3.x, is an alias.
+//   "use tool show_canvas" sends a small self-contained canvas (a tip calculator).
+//   Other tools get `{ "text": "hello from the mock …" }`.
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
 //   unless their schema is strict-compatible — otherwise the request fails with 400.
@@ -28,10 +30,41 @@ const port = Number(process.argv[2] ?? 8787);
 const models = ["mock-fast", "mock-slow", "mock-vision", "mock-reasoning"];
 const SECRET = "mock-openai";
 
-// Arguments the mock sends for a tool call; `create_chart` gets a chart it will accept.
+// Old tool names a prompt may still use ("use tool create_chart").
+const TOOL_ALIASES = { create_chart: "show_chart" };
+const toolName = (wanted) => TOOL_ALIASES[wanted] ?? wanted;
+
+// A canvas that works in the sandbox: inline script and style only, no network or storage.
+const MOCK_CANVAS = `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  label { display: block; margin: 8px 0; }
+  input { width: 8em; }
+  output { font-weight: 600; }
+</style></head><body>
+  <h1>Tip calculator</h1>
+  <label>Bill <input id="bill" type="number" min="0" step="0.01" value="48.50"></label>
+  <label>Tip <input id="tip" type="range" min="0" max="30" value="18"> <span id="pct">18</span>%</label>
+  <label>People <input id="people" type="number" min="1" value="2"></label>
+  <p>Each pays <output id="each"></output></p>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    function update() {
+      const bill = Number($("bill").value) || 0, tip = Number($("tip").value), people = Math.max(1, Number($("people").value) || 1);
+      $("pct").textContent = tip;
+      $("each").textContent = (bill * (1 + tip / 100) / people).toFixed(2);
+    }
+    for (const id of ["bill", "tip", "people"]) $(id).addEventListener("input", update);
+    update();
+  </script>
+</body></html>`;
+
+// Arguments the mock sends for a tool call; `show_chart` and `show_canvas` get input they
+// will accept.
 function toolArguments(name, prompt, fallback) {
-  if (name !== "create_chart") return JSON.stringify({ text: fallback });
-  const file = /use tool create_chart from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);
+  if (name === "show_canvas") return JSON.stringify({ title: "Tip calculator", html: MOCK_CANVAS });
+  if (name !== "show_chart") return JSON.stringify({ text: fallback });
+  const file = /use tool (?:show_chart|create_chart) from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);
   if (file) {
     return JSON.stringify({ type: "line", title: `Chart of ${file[1]}`, data_file: file[1], x_column: file[2] ?? "x", y_columns: [file[3] ?? "y"] });
   }
@@ -141,7 +174,7 @@ async function handleResponses(req, res, body) {
 
   const toolCall = !lastIsResult && body.tools?.length && /use tool (\S+)/.exec(userText);
   if (toolCall) {
-    const wanted = toolCall[1];
+    const wanted = toolName(toolCall[1]);
     const name = body.tools.some((t) => t.name === wanted) ? wanted : body.tools[0].name;
     await streamText(`Calling the \`${name}\` tool now.`, "commentary");
     const i = index++;
@@ -237,7 +270,7 @@ createServer(async (req, res) => {
     const answeringTool = parsed.messages.at(-1)?.role === "tool";
     const toolCall = !answeringTool && parsed.tools?.length && /use tool (\S+)/.exec(last);
     if (toolCall) {
-      const wanted = toolCall[1];
+      const wanted = toolName(toolCall[1]);
       const spec = parsed.tools.find((t) => t.function?.name === wanted);
       const name = spec ? wanted : parsed.tools[0].function.name;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });

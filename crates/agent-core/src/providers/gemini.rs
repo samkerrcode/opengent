@@ -827,10 +827,12 @@ impl StreamState {
             }
             _ => {}
         }
-        let reason = if self.call_ids.count() > 0 {
-            StopReason::ToolUse
-        } else if status == "incomplete" {
+        // An incomplete interaction keeps `MaxTokens` even with calls: the agent loop never
+        // runs calls from a cut-off step (the last one's arguments may be truncated).
+        let reason = if status == "incomplete" {
             StopReason::MaxTokens
+        } else if self.call_ids.count() > 0 {
+            StopReason::ToolUse
         } else {
             StopReason::EndTurn
         };
@@ -1271,6 +1273,27 @@ mod tests {
         assert_eq!(
             complete(done("completed")).last(),
             Some(&ProviderEvent::Done(StopReason::EndTurn))
+        );
+        // Calls don't make an incomplete interaction `ToolUse`: the agent loop must see the
+        // cut-off and drop them, since the last one's arguments may be truncated.
+        let (out, end) = run(vec![
+            sse(
+                "step.start",
+                json!({ "index": 0, "step": { "type": "function_call", "id": "a", "name": "fs__read",
+                    "arguments": { "path": "a" } } }),
+            ),
+            completed("incomplete"),
+        ]);
+        let events = complete(end);
+        assert!(
+            out.iter()
+                .chain(&events)
+                .any(|e| matches!(e, ProviderEvent::ToolCall { .. })),
+            "{out:?} {events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Done(StopReason::MaxTokens))
         );
         for bad in ["failed", "cancelled", "requires_continuation"] {
             assert!(done(bad).is_err(), "{bad}");

@@ -1,8 +1,8 @@
 //! The process runner: starts a [`Launch`] as its own process tree (a process group on
-//! Unix, a job object on Windows), waits for it within a timeout, and captures stdout and
-//! stderr merged into one bounded head + tail buffer. The timeout, cancellation and the
-//! end of the command each kill the whole tree, so nothing the command started in the
-//! background outlives it.
+//! Unix, a job object on Windows), or takes over a tree a backend started ([`Started`]),
+//! waits for it within a timeout, and captures stdout and stderr merged into one bounded
+//! head + tail buffer. The timeout, cancellation and the end of the command each kill the
+//! whole tree, so nothing the command started in the background outlives it.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -17,14 +17,85 @@ use std::time::{Duration, Instant};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio_util::sync::CancellationToken;
 
-use super::Launch;
+use super::{Confined, Launch, Started};
 
 /// How long a command may run and how much of its output is kept.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub timeout: Duration,
     /// Bytes of output kept: the first ~40% and the last ~60%; the middle is dropped.
     pub max_output: usize,
+    /// Time that doesn't count toward `timeout` (the command waits on the user).
+    pub pause: Option<Arc<Pause>>,
+}
+
+/// While anything holds it, a command's timeout stands still: the network proxy holds it
+/// while the user decides whether the command may reach a domain, so a slow answer doesn't
+/// time the command out.
+#[derive(Debug, Default)]
+pub struct Pause(Mutex<PauseState>);
+
+#[derive(Debug, Default)]
+struct PauseState {
+    holders: usize,
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl Pause {
+    /// Pauses the clock until the guard is dropped (holds nest).
+    pub fn hold(self: &Arc<Self>) -> PauseGuard {
+        let mut s = self.0.lock().expect("pause lock");
+        if s.holders == 0 {
+            s.since = Some(Instant::now());
+        }
+        s.holders += 1;
+        PauseGuard(self.clone())
+    }
+
+    /// Time paused so far, and whether the clock is paused now.
+    pub(crate) fn paused(&self) -> (Duration, bool) {
+        let s = self.0.lock().expect("pause lock");
+        let current = s.since.map_or(Duration::ZERO, |t| t.elapsed());
+        (s.total + current, s.holders > 0)
+    }
+}
+
+/// Keeps a [`Pause`] held.
+pub struct PauseGuard(Arc<Pause>);
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        let mut s = self.0 .0.lock().expect("pause lock");
+        s.holders -= 1;
+        if s.holders == 0 {
+            if let Some(since) = s.since.take() {
+                s.total += since.elapsed();
+            }
+        }
+    }
+}
+
+/// How often a paused clock is looked at again.
+const PAUSED_POLL: Duration = Duration::from_millis(200);
+
+/// Resolves once `limits.timeout` has passed since `started`, not counting paused time.
+async fn expired(started: Instant, limits: &Limits) {
+    let Some(pause) = &limits.pause else {
+        return tokio::time::sleep_until((started + limits.timeout).into()).await;
+    };
+    loop {
+        let (paused, now) = pause.paused();
+        if now {
+            tokio::time::sleep(PAUSED_POLL).await;
+            continue;
+        }
+        let deadline = started + limits.timeout + paused;
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline.into()).await;
+    }
 }
 
 /// How a command ended.
@@ -40,8 +111,8 @@ pub enum Exit {
 #[derive(Debug, Clone)]
 pub struct CommandOutcome {
     pub exit: Exit,
-    /// stdout and stderr merged in the order written, lossily decoded as UTF-8. When output
-    /// was dropped, a marker between the head and the tail says how much.
+    /// stdout and stderr merged in the order they arrived, lossily decoded as UTF-8. When
+    /// output was dropped, a marker between the head and the tail says how much.
     pub output: String,
     /// Bytes dropped from the middle.
     pub omitted: u64,
@@ -87,12 +158,15 @@ const PASS_THROUGH: &[&str] = &[
     "ALLUSERSPROFILE",
 ];
 
-/// Lines PowerShell runs before the command: no progress records on the error stream, and
-/// UTF-8 both ways through the pipe.
+/// Lines PowerShell runs before the command: no progress records on the error stream,
+/// UTF-8 both ways through the pipe, and the command's proxy (if it has one) for .NET's web
+/// requests (`Invoke-WebRequest` and the like), which don't read `HTTPS_PROXY` in Windows
+/// PowerShell.
 #[cfg(windows)]
 const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
     [Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
-    $OutputEncoding = [Text.Encoding]::UTF8\n";
+    $OutputEncoding = [Text.Encoding]::UTF8\n\
+    if ($env:HTTPS_PROXY) { [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY) }\n";
 /// Exit with the failing native program's code (or 1) when the last statement failed, as
 /// `bash -c` would.
 #[cfg(windows)]
@@ -100,9 +174,9 @@ const PS_EPILOGUE: &str =
     "\n$__ok = $?\nif (-not $__ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n";
 
 /// A shell command as a launch: `/bin/bash -c` on Unix, `powershell -NoProfile
-/// -NonInteractive` on Windows. The environment is the small allowlist above, taken from
-/// `inherited`, plus `HOME` (and on Windows the profile folders) and the temporary
-/// directory pointing at `dirs`.
+/// -NonInteractive -ExecutionPolicy Bypass -Command` on Windows. The environment is the small allowlist
+/// above, taken from `inherited`, plus `HOME` (and on Windows the profile folders) and the
+/// temporary directory pointing at `dirs`.
 pub fn shell_launch(
     command: &str,
     dirs: &ShellDirs,
@@ -131,7 +205,6 @@ pub fn shell_launch(
     }
     #[cfg(windows)]
     {
-        use base64::Engine as _;
         let system_root = env
             .get(std::ffi::OsStr::new("SystemRoot"))
             .cloned()
@@ -156,23 +229,44 @@ pub fn shell_launch(
         for name in ["TEMP", "TMP"] {
             env.insert(name.into(), tmp.clone().into_os_string());
         }
-        // `-EncodedCommand` (UTF-16LE, base64) sidesteps command-line quoting entirely.
-        let script = format!("{PS_PRELUDE}{command}{PS_EPILOGUE}");
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let bootstrap = ps_bootstrap(&format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"));
         Launch {
             program: PathBuf::from(system_root)
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             args: vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
-                "-EncodedCommand".into(),
-                encoded.into(),
+                // For this process only: script shims such as `npm.ps1` run whatever the
+                // machine's policy (Windows' default refuses them, and so does the sandbox's
+                // view of it). The policy is a convenience switch, not a security boundary.
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-Command".into(),
+                bootstrap.into(),
             ],
             cwd,
             env,
         }
     }
+}
+
+/// The `-Command` text that runs `script` in Windows PowerShell: the script travels as UTF-8
+/// base64 inside a fixed bootstrap that decodes it and dot-sources it (same scope, and `exit`
+/// still ends the process). Not `-EncodedCommand`: with it, Windows PowerShell writes the
+/// error, warning and information streams to a redirected stderr as CLIXML (#143).
+///
+/// The result never contains `"` or `\` (base64's alphabet can't end the single-quoted
+/// string, and the fixed text has neither), so both Rust's and mxc's command-line quoting
+/// pass it through as one argument with nothing escaped. Compiled for tests on every
+/// platform so that stays checked off Windows too.
+#[cfg(any(windows, test))]
+pub(super) fn ps_bootstrap(script: &str) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    format!(
+        ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
+         [Convert]::FromBase64String('{encoded}'))))"
+    )
 }
 
 /// Windows PowerShell's system module folders, as its own default lists them.
@@ -190,7 +284,7 @@ fn ps_module_path(program_files: &Path, system_root: &Path) -> OsString {
 /// → `\\s\x`): `cmd.exe` refuses a verbatim working directory, and many programs mishandle
 /// one in `HOME` or `TEMP`.
 #[cfg(windows)]
-fn plain(path: &std::path::Path) -> PathBuf {
+pub(super) fn plain(path: &std::path::Path) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path.to_path_buf();
     };
@@ -203,26 +297,55 @@ fn plain(path: &std::path::Path) -> PathBuf {
     }
 }
 
-/// The spawned tree. Dropping it kills every process in it.
-struct Tree(Box<dyn ChildWrapper>);
+/// How often a backend-started tree is polled for its exit.
+const POLL: Duration = Duration::from_millis(20);
 
-impl Tree {
-    /// The command's own process: the tree wrapper (process group / job object) adds the
-    /// only layer over it. Waiting on it returns when that process exits, unlike the tree
-    /// wrapper's `wait`, which also waits for everything left in the background.
-    fn leader(&mut self) -> &mut dyn ChildWrapper {
-        self.0.inner_mut()
-    }
-
-    fn kill(&mut self) {
-        // Fails harmlessly when nothing is left to kill.
-        let _ = self.0.start_kill();
-    }
+/// The running tree. Dropping it kills every process in it.
+enum Tree {
+    /// Started here, as a process group / job object.
+    Own(Box<dyn ChildWrapper>),
+    /// Started by the sandbox backend, which owns the tree.
+    Backend(Box<dyn Started>),
 }
 
-impl Drop for Tree {
-    fn drop(&mut self) {
-        self.kill();
+impl Tree {
+    /// Waits for the command's own process to exit. For a tree started here, the tree
+    /// wrapper (process group / job object) adds the only layer over that process; its own
+    /// `wait` would also wait for everything left in the background.
+    async fn wait(&mut self) -> std::io::Result<Exit> {
+        match self {
+            Tree::Own(child) => child.inner_mut().wait().await.map(exit_of),
+            Tree::Backend(process) => loop {
+                if let Some(code) = process.try_wait()? {
+                    return Ok(Exit::Code(code));
+                }
+                tokio::time::sleep(POLL).await;
+            },
+        }
+    }
+
+    /// Kills every process left in the tree and lets it go. After a timeout, gives the
+    /// command's own process a moment to be reaped.
+    async fn end(self, timed_out: bool) {
+        match self {
+            Tree::Own(mut child) => {
+                // Fails harmlessly when nothing is left to kill.
+                let _ = child.start_kill();
+                if timed_out {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.inner_mut().wait())
+                        .await;
+                }
+            }
+            // A backend's kill waits for the tree to be gone and its drop tears the
+            // container down: both block.
+            Tree::Backend(mut process) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    process.kill();
+                    drop(process);
+                })
+                .await;
+            }
+        }
     }
 }
 
@@ -245,78 +368,103 @@ fn spawn(launch: &Launch, output: std::io::PipeWriter) -> std::io::Result<Tree> 
         cmd.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
         cmd.wrap(process_wrap::tokio::JobObject);
     }
-    // Kill-on-close for the job object, so the tree also dies if the app does.
+    // Kills the tree when it's dropped; with the job object's kill-on-close, the tree also
+    // dies if the app does.
     cmd.wrap(process_wrap::tokio::KillOnDrop);
     let child = cmd.spawn()?;
     // `cmd` (and with it this process's copies of the pipe's write end) is dropped here, so
     // the reader sees end-of-file once every process in the tree has exited.
-    Ok(Tree(child))
+    Ok(Tree::Own(child))
 }
 
-/// Runs `launch` to completion, timeout or cancellation. `Err` texts are tool errors: the
-/// command couldn't start, or the call was cancelled (the tree is killed either way).
+/// How a run ended before the tree is stopped.
+enum Ended {
+    Exit(Exit),
+    Cancelled,
+    Failed(std::io::Error),
+}
+
+/// Runs a confined command to completion, timeout or cancellation. `Err` texts are tool
+/// errors: the command couldn't start, or the call was cancelled (the tree is killed either
+/// way).
 pub(super) async fn run(
-    launch: Launch,
+    confined: Confined,
     limits: Limits,
     cancel: &CancellationToken,
 ) -> Result<CommandOutcome, String> {
+    let started = Instant::now();
+    let (mut tree, readers) = match confined {
+        Confined::Launch(launch) => {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let (reader, writer) =
+                std::io::pipe().map_err(|e| format!("the command couldn't be started ({e})"))?;
+            let tree = spawn(&launch, writer).map_err(|e| {
+                format!(
+                    "the command couldn't be started (`{}`: {e})",
+                    launch.program.display()
+                )
+            })?;
+            let reader: Box<dyn Read + Send> = Box::new(reader);
+            (tree, vec![reader])
+        }
+        Confined::Started(mut process) => {
+            let readers = process.take_output();
+            (Tree::Backend(process), readers)
+        }
+    };
     if cancel.is_cancelled() {
+        tree.end(false).await;
         return Err("cancelled".into());
     }
-    let started = Instant::now();
-    let (reader, writer) =
-        std::io::pipe().map_err(|e| format!("the command couldn't be started ({e})"))?;
-    let mut tree = spawn(&launch, writer).map_err(|e| {
-        format!(
-            "the command couldn't be started (`{}`: {e})",
-            launch.program.display()
-        )
-    })?;
     let capture = Arc::new(Mutex::new(Capture::new(limits.max_output)));
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    {
+    let mut done = Vec::with_capacity(readers.len());
+    for reader in readers {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let capture = capture.clone();
         let read = move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => capture.lock().expect("capture lock").push(&buf[..n]),
-                }
-            }
+            read_chars(reader, |bytes| {
+                capture.lock().expect("capture lock").push(bytes)
+            });
             let _ = done_tx.send(());
         };
         if let Err(e) = std::thread::Builder::new()
             .name("command-output".into())
             .spawn(read)
         {
+            tree.end(false).await;
             return Err(format!("the command couldn't be started ({e})"));
         }
+        done.push(done_rx);
     }
 
-    let exit = tokio::select! {
+    let ended = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            tree.kill();
-            return Err("cancelled".into());
-        }
-        status = tree.leader().wait() => match status {
-            Ok(status) => exit_of(status),
-            Err(e) => return Err(format!("the command's status couldn't be read ({e})")),
+        _ = cancel.cancelled() => Ended::Cancelled,
+        status = tree.wait() => match status {
+            Ok(exit) => Ended::Exit(exit),
+            Err(e) => Ended::Failed(e),
         },
-        _ = tokio::time::sleep(limits.timeout) => Exit::TimedOut,
+        _ = expired(started, &limits) => Ended::Exit(Exit::TimedOut),
     };
-    // Stop whatever is left: everything on a timeout, background processes otherwise.
-    tree.kill();
-    if exit == Exit::TimedOut {
-        let _ = tokio::time::timeout(Duration::from_secs(2), tree.leader().wait()).await;
-    }
-    // The pipe closes once the tree is gone; a process that left the tree may keep it open.
+    // Stop whatever is left: everything on a timeout or cancellation, background processes
+    // otherwise.
+    tree.end(matches!(ended, Ended::Exit(Exit::TimedOut))).await;
+    let exit = match ended {
+        Ended::Exit(exit) => exit,
+        Ended::Cancelled => return Err("cancelled".into()),
+        Ended::Failed(e) => return Err(format!("the command's status couldn't be read ({e})")),
+    };
+    // The pipes close once the tree is gone; a process that left the tree may keep one open.
     let incomplete = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".into()),
-        r = tokio::time::timeout(Duration::from_secs(2), done_rx) => r.is_err(),
+        r = tokio::time::timeout(Duration::from_secs(2), async {
+            for done in done {
+                let _ = done.await;
+            }
+        }) => r.is_err(),
     };
     let (output, omitted) = capture.lock().expect("capture lock").text();
     Ok(CommandOutcome {
@@ -408,6 +556,50 @@ fn trim_partial_end(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// Reads `reader` to its end, passing on whole UTF-8 characters only: a character split
+/// across reads is held back until it is complete, so it can't be cut by output from another
+/// stream (stdout and stderr are read separately) landing in between.
+fn read_chars(mut reader: impl Read, mut push: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 8192];
+    let mut held = 0;
+    loop {
+        match reader.read(&mut buf[held..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let end = held + n;
+                let keep = partial_char_len(&buf[..end]);
+                if end > keep {
+                    push(&buf[..end - keep]);
+                }
+                buf.copy_within(end - keep..end, 0);
+                held = keep;
+            }
+        }
+    }
+    if held > 0 {
+        push(&buf[..held]);
+    }
+}
+
+/// How many bytes at the end of `bytes` start a UTF-8 character that isn't complete yet (at
+/// most 3; 0 for anything else, invalid UTF-8 included).
+fn partial_char_len(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let b = bytes[bytes.len() - back];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let len = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if len > back { back } else { 0 };
+    }
+    0
+}
+
 /// Drops the continuation bytes of a multi-byte character cut off at the start.
 fn trim_partial_start(bytes: &[u8]) -> &[u8] {
     let skip = bytes
@@ -442,6 +634,7 @@ mod tests {
         Limits {
             timeout: Duration::from_secs(secs),
             max_output: 20_000,
+            pause: None,
         }
     }
 
@@ -467,7 +660,7 @@ mod tests {
     async fn sh(command: &str, limits: Limits) -> CommandOutcome {
         let (d, base) = dirs();
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let out = run(launch, limits, &CancellationToken::new())
+        let out = run(Confined::Launch(launch), limits, &CancellationToken::new())
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(base);
@@ -515,6 +708,80 @@ mod tests {
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
     }
 
+    /// The bootstrap holds the script losslessly and has nothing either command-line quoting
+    /// (Rust's or mxc's) would escape, whatever the script contains.
+    #[test]
+    fn powershell_bootstrap_needs_no_escaping() {
+        use base64::Engine as _;
+        for script in [
+            "",
+            "Write-Output 'it''s'; \"q\" `\"x`\"; C:\\a\\ \\\\server\\share",
+            "if (\n\t$x) { exit 7 }\r\n# ü ж 中文 😀",
+        ] {
+            let bootstrap = ps_bootstrap(script);
+            assert!(!bootstrap.contains(['"', '\\']), "{script:?} → {bootstrap}");
+            let encoded = bootstrap
+                .strip_prefix(
+                    ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
+                     [Convert]::FromBase64String('",
+                )
+                .and_then(|rest| rest.strip_suffix("'))))"))
+                .unwrap_or_else(|| panic!("unexpected shape: {bootstrap}"));
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert_eq!(String::from_utf8(decoded).unwrap(), script);
+        }
+    }
+
+    /// The bootstrap's payload, as it would appear in PowerShell's output if an error's
+    /// location echoed the bootstrap line.
+    #[cfg(windows)]
+    fn payload(command: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"))
+    }
+
+    /// The output is console text: no CLIXML, and none of the bootstrap's base64 (which
+    /// would eat the output budget if an error's location echoed the whole line).
+    #[cfg(windows)]
+    fn assert_plain(command: &str, out: &CommandOutcome) {
+        assert!(!out.output.contains("CLIXML"), "{}", out.output);
+        assert!(!out.output.contains("_x000D_"), "{}", out.output);
+        let payload = payload(command);
+        assert!(!out.output.contains(&payload[..64]), "{}", out.output);
+        assert!(out.output.len() < 4_000, "{}", report(out));
+    }
+
+    /// PowerShell's errors, warnings and host output come through as console text, not
+    /// CLIXML (#143); non-ASCII text in the command survives the trip.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_errors_are_plain_text() {
+        let command =
+            "Get-Content missing.txt; Write-Warning wärn; Write-Host höst; Write-Error boom";
+        let out = sh(command, finishes()).await;
+        assert_eq!(out.exit, Exit::Code(1), "{}", report(&out));
+        assert_plain(command, &out);
+        for text in [
+            "Get-Content : Cannot find path",
+            "WARNING: wärn",
+            "höst",
+            "boom",
+        ] {
+            assert!(out.output.contains(text), "{text}: {}", out.output);
+        }
+
+        // A thrown exception and a parse error in the model's command: exit 1, plain text.
+        for (command, text) in [("throw 'kaböom'", "kaböom"), ("if (", "Missing")] {
+            let out = sh(command, finishes()).await;
+            assert_eq!(out.exit, Exit::Code(1), "{command}: {}", report(&out));
+            assert_plain(command, &out);
+            assert!(out.output.contains(text), "{command}: {}", out.output);
+        }
+    }
+
     /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on
     /// every launch, eating most of the default 30 s timeout. The first launch on a fresh CI
     /// runner can stall for a minute regardless, so only a second, warm launch is timed.
@@ -530,9 +797,13 @@ mod tests {
             );
         }
         let cancel = CancellationToken::new();
-        let warm_up = run(launch.clone(), finishes(), &cancel).await.unwrap();
+        let warm_up = run(Confined::Launch(launch.clone()), finishes(), &cancel)
+            .await
+            .unwrap();
         assert_eq!(warm_up.exit, Exit::Code(0), "{}", report(&warm_up));
-        let out = run(launch, finishes(), &cancel).await.unwrap();
+        let out = run(Confined::Launch(launch), finishes(), &cancel)
+            .await
+            .unwrap();
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         assert!(out.elapsed < Duration::from_secs(15), "{}", report(&out));
         let _ = std::fs::remove_dir_all(base);
@@ -546,9 +817,13 @@ mod tests {
             "(Get-Location).Path; $env:HOME; $env:USERPROFILE; $env:TEMP",
         );
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let out = run(launch, finishes(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let out = run(
+            Confined::Launch(launch),
+            finishes(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         let lines: Vec<&str> = out.output.lines().map(str::trim).collect();
         let shown = |p: &PathBuf| {
@@ -581,9 +856,13 @@ mod tests {
         assert!(!launch
             .env
             .contains_key(std::ffi::OsStr::new("OPENGENT_TEST_SECRET")));
-        let out = run(launch, finishes(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let out = run(
+            Confined::Launch(launch),
+            finishes(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         // It must have run: empty output from a timeout would pass every check below.
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         assert!(out.output.contains("PATH="), "{}", report(&out));
@@ -640,9 +919,13 @@ mod tests {
         };
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
         let started = Instant::now();
-        let out = run(launch, limits(secs), &CancellationToken::new())
-            .await
-            .unwrap();
+        let out = run(
+            Confined::Launch(launch),
+            limits(secs),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.exit, Exit::TimedOut, "{}", report(&out));
         assert!(
             started.elapsed() < Duration::from_secs(secs + 15),
@@ -682,9 +965,13 @@ mod tests {
             "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 11 127.0.0.1 >NUL & echo x > survived'; Write-Output started",
         );
         let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let out = run(launch, finishes(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let out = run(
+            Confined::Launch(launch),
+            finishes(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
         assert!(out.output.contains("started"), "{}", report(&out));
         assert!(
@@ -714,11 +1001,86 @@ mod tests {
         });
         let started = Instant::now();
         assert_eq!(
-            run(launch, limits(20), &cancel).await.unwrap_err(),
+            run(Confined::Launch(launch), limits(20), &cancel)
+                .await
+                .unwrap_err(),
             "cancelled"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn a_paused_clock_holds_the_timeout_off() {
+        // The command outlasts its timeout only by the time the clock was paused. The guard is
+        // released a fixed time after the command has started (it writes `started` first), so
+        // the shell's start-up time (a cold PowerShell takes seconds) can't decide the outcome:
+        // held from before the spawn, it covers start-up and `RELEASE` of the sleep, which leaves
+        // the clock running for the rest of it. Without the paused time credited, the timeout
+        // would fire before the sleep ends.
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        const SLEEP: Duration = Duration::from_secs(4);
+        const RELEASE: Duration = Duration::from_millis(2_500);
+        let (d, base) = dirs();
+        let started = d.cwd.join("started");
+        let pause = Arc::new(Pause::default());
+        let guard = pause.hold();
+        let held = pause.hold();
+        drop(held);
+        let release = tokio::spawn(async move {
+            // Gives up eventually, so a command that never starts fails instead of hanging.
+            for _ in 0..1_200 {
+                if started.exists() {
+                    tokio::time::sleep(RELEASE).await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            drop(guard);
+        });
+        let command = pick(
+            ": > started; sleep 4; echo done",
+            "New-Item -ItemType File started | Out-Null; Start-Sleep -Seconds 4; Write-Output done",
+        );
+        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        let out = run(
+            Confined::Launch(launch),
+            Limits {
+                timeout: TIMEOUT,
+                max_output: 1_000,
+                pause: Some(pause.clone()),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(base);
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(out.output.contains("done"), "{}", report(&out));
+        assert!(out.elapsed >= SLEEP, "{}", report(&out));
+        let (total, held) = pause.paused();
+        assert!(
+            !held,
+            "the guard was still held when the command ended: {}",
+            report(&out)
+        );
+        assert!(total >= RELEASE, "{total:?}");
+        release.await.unwrap();
+
+        // Without a pause, the same command times out.
+        let out = sh(
+            pick(
+                "sleep 3; echo done",
+                "Start-Sleep -Seconds 3; Write-Output done",
+            ),
+            Limits {
+                timeout: Duration::from_millis(500),
+                max_output: 1_000,
+                pause: Some(Arc::new(Pause::default())),
+            },
+        )
+        .await;
+        assert_eq!(out.exit, Exit::TimedOut, "{}", report(&out));
     }
 
     #[tokio::test]
@@ -749,9 +1111,13 @@ mod tests {
         let (d, base) = dirs();
         let mut launch = shell_launch("x", &d, |n| std::env::var_os(n));
         launch.program = d.cwd.join("no-such-shell");
-        let e = run(launch, limits(5), &CancellationToken::new())
-            .await
-            .unwrap_err();
+        let e = run(
+            Confined::Launch(launch),
+            limits(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(e.contains("couldn't be started"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
@@ -781,5 +1147,38 @@ mod tests {
         c.push("ü-ü-ü-ü".as_bytes());
         let (text, _) = c.text();
         assert!(!text.contains('\u{FFFD}'), "{text}");
+    }
+
+    /// Gives back one byte per read, as a pipe can split anything.
+    struct ByteByByte<'a>(&'a [u8]);
+
+    impl Read for ByteByByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buf[0] = *first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn output_is_passed_on_in_whole_characters() {
+        let text = "a é € 😀 b";
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        read_chars(ByteByByte(text.as_bytes()), |b| chunks.push(b.to_vec()));
+        for chunk in &chunks {
+            assert!(std::str::from_utf8(chunk).is_ok(), "{chunk:?}");
+        }
+        assert_eq!(chunks.concat(), text.as_bytes());
+        // Invalid or cut-off bytes still all arrive.
+        let bad = [b'x', 0xFF, 0x80, 0xE2, 0x82];
+        let mut got = Vec::new();
+        read_chars(ByteByByte(&bad), |b| got.extend_from_slice(b));
+        assert_eq!(got, bad);
+        assert_eq!(partial_char_len("😀".as_bytes()), 0);
+        assert_eq!(partial_char_len(&"😀".as_bytes()[..3]), 3);
+        assert_eq!(partial_char_len(&[b'a', 0xC3]), 1);
     }
 }

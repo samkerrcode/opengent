@@ -40,6 +40,17 @@ class SettingsStore {
       throw e;
     }
   }
+
+  /** Network where commands can also look up any domain name (Windows): confirmed in a
+   * native dialog like unsandboxed commands. Shows what Rust stored either way. */
+  async setNameLookups(allow: boolean): Promise<void> {
+    try {
+      this.settings = await commands.setNameLookups(allow);
+    } catch (e) {
+      this.settings = await commands.getSettings().catch(() => this.settings);
+      throw e;
+    }
+  }
 }
 
 export const settingsStore = new SettingsStore();

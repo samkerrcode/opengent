@@ -9,13 +9,19 @@ use tokio_util::sync::CancellationToken;
 
 use super::command::{self, RUN_COMMAND};
 use super::files::{self, ToolDef};
+use super::network::RunNetwork;
 use super::paths::{Root, Roots};
 use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
 use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
-use crate::artifacts::{self, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME};
+use crate::artifacts::{
+    self, canvas, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME, SHOW_CANVAS,
+    SHOW_CHART,
+};
 use crate::domain::{ChatId, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies, ScopedServerView, ScopedToolView};
 use crate::providers::ToolSpec;
+use crate::sandbox::proxy::{Proxy, SystemUpstream};
+use crate::sandbox::Network;
 use crate::settings::{Settings, SettingsStore};
 use crate::storage::{self, AttachmentMeta, AttachmentStore, Db};
 
@@ -37,14 +43,28 @@ pub struct NativeBrief {
     pub disabled: Vec<String>,
     /// `run_command` is offered; `Some(true)` when a sandbox confines it.
     pub commands: Option<bool>,
+    /// What confined commands may reach on the network; `None` when they get none (it's
+    /// off, or this computer's sandbox can't hold a command to a proxy).
+    pub network: Option<NetworkBrief>,
+}
+
+/// What the system prompt says about commands' network access.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkBrief {
+    /// Settings' and the chat's or agent's allowed domains.
+    pub allowed: Vec<String>,
+    /// The user is asked about other domains while the command waits.
+    pub asks: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ArtifactsBrief {
-    /// `create_chart` is offered.
+    /// `show_chart` is offered.
     pub chart: bool,
     /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
     pub data_file: bool,
+    /// `show_canvas` is offered.
+    pub canvas: bool,
     /// Artifact tools turned off in this scope.
     pub disabled: Vec<String>,
 }
@@ -124,6 +144,8 @@ struct Inner {
     result_cap: usize,
     /// Set by the run's first call: the workspace exists and inputs were copied.
     roots: Mutex<Option<Arc<Roots>>>,
+    /// What the run's commands may reach on the network.
+    network: Arc<RunNetwork>,
 }
 
 impl Inner {
@@ -170,7 +192,8 @@ enum Ran {
 
 impl BuiltinHost {
     /// `native_ready` says whether the native tools were on at run start; `folders` are
-    /// the run's validated granted folders (empty otherwise).
+    /// the run's validated granted folders (empty otherwise); `network` is what its
+    /// commands may reach.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         native: Arc<NativeTools>,
@@ -184,7 +207,9 @@ impl BuiltinHost {
         folders: Vec<Root>,
         inputs: Vec<AttachmentMeta>,
         result_cap: usize,
+        network: RunNetwork,
     ) -> Self {
+        let network = Arc::new(network);
         Self {
             inner: Arc::new(Inner {
                 native,
@@ -196,6 +221,7 @@ impl BuiltinHost {
                 inputs,
                 result_cap,
                 roots: Mutex::new(None),
+                network,
             }),
             settings,
             mcp,
@@ -263,7 +289,7 @@ impl BuiltinHost {
         (!entries.is_empty() || !disabled.is_empty()).then_some((entries, disabled))
     }
 
-    /// Why `create_chart` can't read a `data_file` in this run, or `None` when it can: the
+    /// Why `show_chart` can't read a `data_file` in this run, or `None` when it can: the
     /// native tools are on for the run and `preview_data` (the read the file input stands in
     /// for) runs without asking. Approval is per tool, so a chart call can't ask on
     /// `preview_data`'s behalf: under `Ask` the file input is refused, not read unasked.
@@ -316,23 +342,41 @@ impl BuiltinHost {
                     .iter()
                     .any(|e| e.tool == RUN_COMMAND)
                     .then(|| self.inner.native.sandbox().enforced()),
+                network: None,
             });
+            if let Some(brief) = brief.native.as_mut().filter(|b| b.commands == Some(true)) {
+                brief.network = self.network_brief(&settings);
+            }
             entries.extend(e);
             disabled.extend(off);
         }
         let data_file = self.files_allowed();
-        if let Some((e, off)) = self.group_catalog(Group::Artifacts, &settings, &policies, |_| {
-            chart_tool::parameters(data_file)
+        if let Some((e, off)) = self.group_catalog(Group::Artifacts, &settings, &policies, |t| {
+            if t.name == SHOW_CHART {
+                chart_tool::parameters(data_file)
+            } else {
+                (t.parameters)()
+            }
         }) {
             brief.artifacts = Some(ArtifactsBrief {
-                chart: e.iter().any(|e| e.tool == artifacts::CREATE_CHART),
+                chart: e.iter().any(|e| e.tool == SHOW_CHART),
                 data_file,
+                canvas: e.iter().any(|e| e.tool == SHOW_CANVAS),
                 disabled: off.clone(),
             });
             entries.extend(e);
             disabled.extend(off);
         }
         (brief.native.is_some() || brief.artifacts.is_some()).then_some((entries, disabled, brief))
+    }
+
+    /// What confined commands may reach, for the system prompt. The launcher probed
+    /// network support on a blocking thread before this runs, so it's cached.
+    fn network_brief(&self, settings: &Settings) -> Option<NetworkBrief> {
+        if !self.inner.native.commands_network(&settings.native_tools) {
+            return None;
+        }
+        self.inner.network.brief(&settings.native_tools)
     }
 
     /// Runs one call on a blocking thread. Native calls (and charts from a file) hold the
@@ -349,7 +393,9 @@ impl BuiltinHost {
         let server_id = group.server_id();
         let needs_workspace = match group {
             Group::Native => true,
-            Group::Artifacts => arguments.get("data_file").is_some_and(|v| !v.is_null()),
+            Group::Artifacts => {
+                tool == SHOW_CHART && arguments.get("data_file").is_some_and(|v| !v.is_null())
+            }
         };
         Box::pin(async move {
             let native = inner.native.clone();
@@ -388,18 +434,23 @@ impl BuiltinHost {
                 match group {
                     Group::Native if tool == RUN_COMMAND => {
                         let roots = roots.expect("native calls have roots");
-                        let allow = host.settings.get().native_tools.allow_unsandboxed_commands;
-                        run_command(&inner, &roots, &arguments, allow, &cancel, &runtime)
-                            .map(Ran::Text)
+                        let settings = host.settings.get().native_tools;
+                        let network = inner.native.commands_network(&settings);
+                        let allow = settings.allow_unsandboxed_commands;
+                        run_command(
+                            &inner, &roots, &arguments, allow, network, &cancel, &runtime,
+                        )
+                        .map(Ran::Text)
                     }
                     Group::Native => {
                         let roots = roots.expect("native calls have roots");
                         files::run(&roots, &tool, &arguments, inner.result_cap, &cancel)
                             .map(Ran::Text)
                     }
+                    Group::Artifacts if tool == SHOW_CANVAS => show_canvas(&inner, &arguments),
                     Group::Artifacts => {
                         let commands = host.commands_offered();
-                        create_chart(&inner, &arguments, roots.as_deref(), commands)
+                        show_chart(&inner, &arguments, roots.as_deref(), commands)
                     }
                 }
             })
@@ -421,31 +472,49 @@ impl BuiltinHost {
 }
 
 /// Runs one `run_command` call through the sandbox launch path; `allow_unsandboxed` is the
-/// user's opt-in, read at dispatch.
+/// user's opt-in, read at dispatch. A confined command gets a proxy of its own when
+/// commands may use the network and `network` (`NativeTools::commands_network`: this
+/// computer's sandbox can hold it to the proxy, on the user's terms); the proxy stops with
+/// the command.
 fn run_command(
     inner: &Inner,
     roots: &Roots,
     arguments: &Value,
     allow_unsandboxed: bool,
+    network: bool,
     cancel: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
-    let (launch, policy) = command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
-    let limits = command::limits(&req, inner.result_cap);
-    let ran = runtime.block_on(inner.native.sandbox().run(
-        launch,
-        &policy,
-        allow_unsandboxed,
-        limits,
-        cancel,
-    ))?;
-    command::format(&ran, req.timeout)
+    let (launch, mut policy) =
+        command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
+    let mut limits = command::limits(&req, inner.result_cap);
+    let sandbox = inner.native.sandbox();
+    let gate = (sandbox.enforced() && network)
+        .then(|| inner.network.command_gate())
+        .flatten();
+    let local_ports = gate.as_ref().map(|g| g.local_ports()).unwrap_or_default();
+    let proxy = match gate {
+        Some(gate) => Some(
+            runtime
+                .block_on(Proxy::start(Arc::new(gate), Arc::new(SystemUpstream)))
+                .map_err(|e| format!("the command's network proxy couldn't start ({e})"))?,
+        ),
+        None => None,
+    };
+    if let Some(proxy) = &proxy {
+        policy.network = Network::Proxy { port: proxy.port() };
+        policy.local_ports = local_ports;
+        limits.pause = Some(proxy.pause());
+    }
+    let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));
+    let report = proxy.map(|p| runtime.block_on(p.stop()));
+    command::format(&ran?, req.timeout, report.as_ref())
 }
 
 /// Validates and stores a chart; the result is the summary for the model plus the part
 /// the UI renders it from. `commands` says whether `run_command` is offered to the run.
-fn create_chart(
+fn show_chart(
     inner: &Inner,
     arguments: &Value,
     roots: Option<&Roots>,
@@ -453,13 +522,25 @@ fn create_chart(
 ) -> Result<Ran, String> {
     let spec = chart_tool::build(arguments, roots, commands)?;
     let summary = artifacts::chart::summary(&spec);
-    let payload = ArtifactPayload::Chart(spec);
+    store_artifact(inner, ArtifactPayload::Chart(spec), summary)
+}
+
+/// Validates and stores a canvas; the result is a short summary (never the html) plus the
+/// part the UI shows it from.
+fn show_canvas(inner: &Inner, arguments: &Value) -> Result<Ran, String> {
+    let spec = canvas::build(arguments)?;
+    let summary = canvas::summary(&spec);
+    store_artifact(inner, ArtifactPayload::Canvas(spec), summary)
+}
+
+fn store_artifact(inner: &Inner, payload: ArtifactPayload, summary: String) -> Result<Ran, String> {
     let chat_id = inner.chat_id;
+    let kind = payload.kind();
     let stored = payload.clone();
     let id = inner
         .db
         .call_blocking(move |c| storage::artifacts::insert(c, chat_id, &stored))
-        .map_err(|e| format!("the chart couldn't be saved ({e})"))?;
+        .map_err(|e| format!("the {kind} couldn't be saved ({e})"))?;
     Ok(Ran::Parts(json!([
         { "type": "text", "text": summary },
         artifacts::artifact_part(id, &payload),

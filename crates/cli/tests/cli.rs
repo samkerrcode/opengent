@@ -300,6 +300,7 @@ fn schedules_are_added_listed_and_removed_where_the_app_fires_them() {
                 fallback_model: None,
                 system_prompt: String::new(),
                 servers: Vec::new(),
+                max_tool_steps: None,
             },
         )
     })
@@ -628,20 +629,29 @@ fn mcp_offered(names: &[String]) -> Vec<String> {
     names.iter().filter(|n| n.contains("__")).cloned().collect()
 }
 
-/// Arguments the mock model sends: a valid chart for `create_chart`, `{"text":"hi"}` otherwise.
+/// Body of the canvas the mock model sends; it must never reach the terminal.
+const CANVAS_HTML: &str = "<button id=b>0</button><script>b.onclick=()=>b.textContent++</script>";
+
+/// Arguments the mock model sends: a valid chart for `show_chart`, a valid canvas for
+/// `show_canvas`, `{"text":"hi"}` otherwise.
 fn mock_arguments(tool: &str) -> String {
-    if tool == "create_chart" {
-        serde_json::json!({ "type": "bar", "title": "Sales", "series": [
+    match tool {
+        "show_chart" => serde_json::json!({ "type": "bar", "title": "Sales", "series": [
             { "name": "EU", "points": [{ "x": "Q1", "y": 3 }, { "x": "Q2", "y": 5 }] }
         ] })
-        .to_string()
-    } else {
-        r#"{"text":"hi"}"#.to_owned()
+        .to_string(),
+        "show_canvas" => serde_json::json!({ "title": "Counter", "html": CANVAS_HTML }).to_string(),
+        "run_command" => serde_json::json!({
+            "command": "curl -s -o /dev/null -w '%{http_code}' http://asked.example/"
+        })
+        .to_string(),
+        _ => r#"{"text":"hi"}"#.to_owned(),
     }
 }
 
 /// OpenAI-compatible model: after a tool result it answers "done"; otherwise it calls the
-/// tool named by `call <name>` in the prompt when that tool is offered.
+/// tool named by `call <name>` in the prompt when that tool is offered. A prompt containing
+/// `cut off` ends with `finish_reason: "length"` partway through a `list_files` call.
 async fn model_mock() -> (String, Offered) {
     let offered: Offered = Arc::default();
     let o = Arc::clone(&offered);
@@ -665,6 +675,12 @@ async fn model_mock() -> (String, Offered) {
         };
         let sse = if last["role"] == "tool" {
             text("done")
+        } else if last["content"].to_string().contains("cut off") {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"I will list the files."},"finish_reason":null}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"list_files","arguments":"{\"pa"}}]},"finish_reason":"length"}]}),
+            )
         } else {
             let prompt = last["content"].to_string();
             match tools.iter().find(|t| prompt.contains(&format!("call {t}"))) {
@@ -926,6 +942,7 @@ async fn allowed_tools_run_without_a_prompt_at_every_level() {
                     fallback_model: None,
                     system_prompt: String::new(),
                     servers: vec![access],
+                    max_tool_steps: None,
                 },
             )
         })
@@ -1153,7 +1170,7 @@ async fn native_tools_run_under_the_stored_settings() {
     assert!(tool_statuses(&events(&o)).is_empty());
     assert_eq!(
         app.offered.lock().unwrap()[0],
-        vec!["create_chart".to_string()]
+        vec!["show_chart".to_string(), "show_canvas".to_string()]
     );
 
     SettingsStore::load(&app.r.root)
@@ -1171,12 +1188,50 @@ async fn native_tools_run_under_the_stored_settings() {
     assert!(app.r.root.workspaces_dir().join(chat.to_string()).is_dir());
 }
 
+/// macOS (Seatbelt holds commands to their proxy): without a terminal nobody can answer, so
+/// a command asks nothing and a domain no rule allows is refused at once, with the reason
+/// (and where to allow it) in its result.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn network_questions_are_refused_without_a_terminal() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call run_command"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let events = events(&o);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(&e.payload, RunEventPayload::NetworkAsk { .. })));
+    let result = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            RunEventPayload::ToolResult { content, .. } => Some(content.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        result.contains("403")
+            && result.contains("asked.example:80 (it isn't on the allowed domains)")
+            && result.contains("Native tools → Network"),
+        "{result}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn charts_are_created_and_summarized_on_the_terminal() {
     let app = App::new().await;
     let model = app.model();
     let o = app
-        .cli(&["run", "--model", &model, "call create_chart"])
+        .cli(&["run", "--model", &model, "call show_chart"])
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let err = stderr(&o);
@@ -1192,7 +1247,7 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
 
     // `--json` carries the parts verbatim; the artifact is stored in the chat.
     let o = app
-        .cli(&["run", "--json", "--model", &model, "call create_chart"])
+        .cli(&["run", "--json", "--model", &model, "call show_chart"])
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let part = events(&o)
@@ -1211,4 +1266,131 @@ async fn charts_are_created_and_summarized_on_the_terminal() {
         .await
         .unwrap();
     assert_eq!(stored.title, "Sales");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canvases_are_reported_on_the_terminal_without_their_html() {
+    let app = App::new().await;
+    let model = app.model();
+    let o = app
+        .cli(&["run", "--model", &model, "call show_canvas"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("[canvas] Counter (open the chat in the app to see it)"),
+        "{err}"
+    );
+    let out = format!("{err}{}", String::from_utf8_lossy(&o.stdout));
+    assert!(
+        !out.contains("<button"),
+        "the html never reaches the terminal: {out}"
+    );
+    assert!(
+        !out.contains("Saved the canvas"),
+        "model-facing text stays out: {out}"
+    );
+
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call show_canvas"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let part = events(&o)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            RunEventPayload::ToolResult { content, .. } => content
+                .as_array()
+                .and_then(|p| p.iter().find(|p| p["type"] == "artifact").cloned()),
+            _ => None,
+        })
+        .expect("artifact part");
+    assert_eq!(part["kind"], "canvas");
+    let (chat, id) = (chat_of(&o), part["id"].as_str().unwrap().parse().unwrap());
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::artifacts::get(c, chat, id))
+        .await
+        .unwrap();
+    let agent_core::artifacts::ArtifactPayload::Canvas(spec) = stored.payload else {
+        panic!("a canvas")
+    };
+    assert_eq!(spec.html, CANVAS_HTML);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stopped_at_the_step_limit_exits_4_and_can_be_continued() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({
+            "native_tools": { "enabled": true },
+            "general": { "max_tool_steps": 1 }
+        }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    let chat = chat_of(&o);
+    let err = stderr(&o);
+    assert!(err.contains("tool step limit"), "{err}");
+    assert!(
+        err.contains(&format!("--chat {chat} \"Continue the task.\"")),
+        "{err}"
+    );
+    // Only the budgeted step ran: the model wasn't asked again after the tool result.
+    assert_eq!(app.offered.lock().unwrap().len(), 1);
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::chats::get_chat(c, chat))
+        .await
+        .unwrap();
+    let reply = stored.messages.last().unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(
+        reply.end_reason,
+        Some(agent_core::domain::StopReason::StepLimit)
+    );
+
+    let chat_arg = chat.to_string();
+    let o = app
+        .cli(&["run", "--chat", &chat_arg, "Continue the task."])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(reply_status(&app.db, chat), MessageStatus::Complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_cut_off_by_a_token_limit_exits_4_and_says_what_was_lost() {
+    let app = App::new().await;
+    let model = app.model();
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": { "enabled": true } }))
+        .unwrap();
+    let o = app.cli(&["run", "--model", &model, "cut off"]).await;
+    assert_eq!(code(&o), 4, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("cut off by a token limit"), "{err}");
+    assert!(err.contains("a tool call was cut off and not run"), "{err}");
+    let chat = chat_of(&o);
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::chats::get_chat(c, chat))
+        .await
+        .unwrap();
+    let reply = stored.messages.last().unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(
+        reply.end_reason,
+        Some(agent_core::domain::StopReason::TruncatedToolCall)
+    );
+    assert!(
+        !reply
+            .blocks
+            .iter()
+            .any(|b| matches!(b, agent_core::domain::ContentBlock::ToolCall { .. })),
+        "the cut-off call is not stored"
+    );
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::environment::EnvContext;
 use crate::config::product;
 use crate::domain::{ContentBlock, Message, Role};
-use crate::native::{ArtifactsBrief, BuiltinBrief, NativeBrief};
+use crate::native::{ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 use crate::providers::CompletionRequest;
 
 /// Bump whenever the system prompt text changes; it is part of the cache key.
@@ -213,6 +213,75 @@ pub fn tools_prompt(
     s
 }
 
+/// What sandboxed commands can reach on disk, and how a refusal reads on this platform.
+#[cfg(not(windows))]
+const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
+    `workdir`) in a sandbox: they can read system programs and libraries, the workspace and \
+    granted folders, and write only to the workspace and read-write folders. `~` and `$HOME` \
+    are a private folder in the workspace, not the user's home. Anything else fails with \
+    \"Operation not permitted\"; don't retry it another way. Prefer the file tools for \
+    reading and editing files. Git sees none of the user's settings, so it has no identity: \
+    commit with `git -c user.name=… -c user.email=… commit`, using a name and email the user \
+    gave you (ask; don't invent one), rather than saving them with `git config`.";
+#[cfg(windows)]
+const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the workspace (or \
+    `workdir`) in a sandbox: they can read Windows and the programs installed for all users, \
+    the workspace and granted folders, and write only to the workspace and read-write folders. \
+    Programs installed only for the user (under their AppData or home folder) can't run. `~`, \
+    `$HOME` and `$env:USERPROFILE` are a private folder in the workspace, not the user's home. \
+    Anything else fails with \"Access is denied\" or a similar access error; don't retry it \
+    another way. Prefer the file tools for reading and editing files. Git sees none of the \
+    user's settings, so it has no identity: commit with `git -c user.name=… -c user.email=… \
+    commit`, using a name and email the user gave you (ask; don't invent one), rather than \
+    saving them with `git config`.";
+
+/// Allowed domains listed in the system prompt; the rest are counted.
+const PROMPT_DOMAINS: usize = 30;
+
+/// What sandboxed commands can reach on the network.
+fn network_sentence(network: Option<&NetworkBrief>) -> String {
+    let Some(n) = network else {
+        return " Commands have no network access: downloads and package installs fail.".into();
+    };
+    let mut s = String::from(
+        " Commands reach the network only through a proxy (already set in `HTTP_PROXY` and \
+         `HTTPS_PROXY`), for HTTP and HTTPS to allowed domains; no DNS lookups, SSH or other \
+         protocols, private network addresses only where the allowed domains list the address \
+         or its range, and this computer only on ports listed as `localhost:<port>`.",
+    );
+    // Windows' sandbox reaches those ports only through the proxy (`sandbox::mxc`).
+    s.push_str(if cfg!(windows) {
+        " Programs that ignore the proxy (database clients, ssh) reach nothing, those localhost \
+         ports included."
+    } else {
+        " Programs that ignore the proxy (database clients, ssh) reach nothing but those \
+         localhost ports, which any program may connect to directly."
+    });
+    if n.allowed.is_empty() {
+        s.push_str(" No domains are allowed yet.");
+    } else {
+        let shown: Vec<&str> = n
+            .allowed
+            .iter()
+            .take(PROMPT_DOMAINS)
+            .map(String::as_str)
+            .collect();
+        s.push_str(&format!(" Allowed domains: {}", shown.join(", ")));
+        if n.allowed.len() > PROMPT_DOMAINS {
+            s.push_str(&format!(", +{} more", n.allowed.len() - PROMPT_DOMAINS));
+        }
+        s.push('.');
+    }
+    s.push_str(if n.asks {
+        " For any other domain the user is asked while the command waits; if they deny it, \
+         don't try it again."
+    } else {
+        " Other domains are refused; if the task needs one, ask the user to allow it (⚒ Tools \
+         menu → Native tools → Network)."
+    });
+    s
+}
+
 /// How the built-in file tools address files, and which folders this run may use.
 fn builtin_section(b: &NativeBrief) -> String {
     let mut s = String::from(
@@ -233,12 +302,23 @@ fn builtin_section(b: &NativeBrief) -> String {
             ));
         }
     }
+    // Without this, a model asked about "my Desktop" probes for it call after call.
+    s.push_str(if b.commands == Some(false) {
+        "\nThe file tools can't reach anything else on the user's computer."
+    } else {
+        "\nNothing else on the user's computer is reachable: not their home folder, Desktop, \
+         Documents or other drives."
+    });
+    s.push_str(
+        " If the user asks about files elsewhere, don't search for them: ask the user to grant \
+         the folder (⚒ Tools menu → Native tools → Folders → Add folder…) or to attach the \
+         files.",
+    );
     match b.commands {
-        Some(true) => s.push_str(
-            "\n`run_command` runs shell commands in the workspace (or `workdir`), sandboxed to \
-             the workspace and granted folders. Prefer the file tools for reading and editing \
-             files.",
-        ),
+        Some(true) => {
+            s.push_str(SANDBOXED_COMMANDS);
+            s.push_str(&network_sentence(b.network.as_ref()));
+        }
         Some(false) => s.push_str(
             "\n`run_command` runs shell commands in the workspace (or `workdir`) with the \
              user's own permissions: it is not sandboxed, so the folder limits above don't \
@@ -256,12 +336,13 @@ fn builtin_section(b: &NativeBrief) -> String {
     s
 }
 
-/// When to draw a chart, and how to chart data that is in a file.
+/// When to draw a chart, and how to chart data that is in a file; when to make a canvas, and
+/// what works in one.
 fn artifacts_section(a: &ArtifactsBrief) -> String {
     let mut s = String::new();
     if a.chart {
         s.push_str(
-            "\n\nCharts: `create_chart` shows the user a chart below its call. Create one when \
+            "\n\nCharts: `show_chart` shows the user a chart below its call. Show one when \
              the user asks for a chart, or when a trend, distribution or comparison is \
              materially clearer as a picture than as text; otherwise answer in text. Plot only \
              values you were given or got from a tool: never invent, estimate or pad data to \
@@ -278,6 +359,32 @@ fn artifacts_section(a: &ArtifactsBrief) -> String {
             " The chart is shown to the user automatically: don't repeat its data, but state \
              the takeaway in your reply.",
         );
+    }
+    if a.canvas {
+        s.push_str(
+            "\n\nCanvases: `show_canvas` shows the user an interactive HTML page below its \
+             call. Use a canvas only when interaction is part of the request (a calculator, \
+             simulation, game or widget the user operates);",
+        );
+        s.push_str(if a.chart {
+            " to show data, use a chart, and otherwise answer in text."
+        } else {
+            " otherwise answer in text."
+        });
+        s.push_str(&format!(
+            " A canvas must work in a locked-down sandbox:\n\
+             - One self-contained HTML file of at most {} KB: no external scripts, \
+             stylesheets, fonts or images (no CDN libraries such as Chart.js, D3, Tailwind or \
+             Google Fonts). Write the code inline; embed images and fonts as `data:` URIs.\n\
+             - No network and no storage: its state is lost when the user stops it or reopens \
+             the chat. It can't read workspace files: embed any data it needs in the HTML.\n\
+             - `alert`, `confirm` and `prompt`, form submission, opening links and downloads \
+             don't work, and the clipboard can't be relied on: use event handlers and in-page \
+             UI instead.\n\
+             The user starts the canvas themselves, and you can't see it run: in your reply, \
+             say briefly what it does and how to use it.",
+            crate::artifacts::canvas::MAX_HTML_BYTES / 1024
+        ));
     }
     if !a.disabled.is_empty() {
         s.push_str(&format!(
@@ -1289,6 +1396,7 @@ mod tests {
                 tool_count: 4,
                 disabled: vec!["write_file".into()],
                 commands: None,
+                network: None,
             }),
             artifacts: None,
         };
@@ -1318,7 +1426,7 @@ mod tests {
         assert!(both.contains("No other folders are granted."));
         assert!(both.contains("Connected servers:\n- gh (2 tools)"));
         assert!(!both.contains("disabled"));
-        assert!(!both.contains("create_chart"));
+        assert!(!both.contains("show_chart"));
 
         let commands = |sandboxed| BuiltinBrief {
             native: Some(NativeBrief {
@@ -1329,8 +1437,68 @@ mod tests {
         };
         let open = tools_prompt(&[], Some(&commands(false)), false);
         assert!(open.contains("`run_command`") && open.contains("not sandboxed"));
+        // Unsandboxed commands can reach other folders, so only the file tools are said not to.
+        assert!(open.contains("The file tools can't reach anything else"));
+        assert!(!open.contains("Nothing else on the user's computer is reachable"));
         let confined = tools_prompt(&[], Some(&commands(true)), false);
         assert!(confined.contains("`run_command`") && !confined.contains("not sandboxed"));
+        assert!(confined.contains("Nothing else on the user's computer is reachable"));
+        let denial = if cfg!(windows) {
+            "Access is denied"
+        } else {
+            "Operation not permitted"
+        };
+        assert!(confined.contains("not the user's home") && confined.contains(denial));
+        assert!(confined.contains("no network access"), "{confined}");
+        let networked = |allowed: Vec<String>, asks| BuiltinBrief {
+            native: Some(NativeBrief {
+                commands: Some(true),
+                network: Some(NetworkBrief { allowed, asks }),
+                ..NativeBrief::default()
+            }),
+            artifacts: None,
+        };
+        let asking = tools_prompt(
+            &[],
+            Some(&networked(
+                vec!["github.com".into(), "*.npmjs.org".into()],
+                true,
+            )),
+            false,
+        );
+        assert!(!asking.contains("no network access"), "{asking}");
+        assert!(
+            asking.contains("Allowed domains: github.com, *.npmjs.org."),
+            "{asking}"
+        );
+        assert!(
+            asking.contains("the user is asked while the command waits"),
+            "{asking}"
+        );
+        let many: Vec<String> = (0..35).map(|i| format!("d{i}.example.com")).collect();
+        let listed = tools_prompt(&[], Some(&networked(many, false)), false);
+        assert!(listed.contains("d29.example.com, +5 more.") && !listed.contains("d30."));
+        assert!(listed.contains("Other domains are refused"), "{listed}");
+        assert!(tools_prompt(&[], Some(&networked(vec![], false)), false)
+            .contains("No domains are allowed yet."));
+        // Unsandboxed commands aren't held to a proxy: nothing is said about one.
+        assert!(!open.contains("proxy"));
+        // Every variant says how to get access to another folder.
+        let files_only = tools_prompt(
+            &[],
+            Some(&BuiltinBrief {
+                native: Some(NativeBrief::default()),
+                artifacts: None,
+            }),
+            false,
+        );
+        for prompt in [&open, &confined, &files_only] {
+            assert!(
+                prompt.contains("Add folder…") && prompt.contains("don't search"),
+                "{prompt}"
+            );
+        }
+        assert!(files_only.contains("Nothing else on the user's computer is reachable"));
     }
 
     #[test]
@@ -1340,23 +1508,62 @@ mod tests {
             artifacts: Some(ArtifactsBrief {
                 chart: disabled.is_empty(),
                 data_file,
+                canvas: false,
                 disabled,
             }),
         };
         let inline = tools_prompt(&[], Some(&charts(false, vec![])), false);
         assert!(inline.contains("You can call built-in tools."));
-        assert!(inline.contains("`create_chart`") && inline.contains("never invent"));
+        assert!(inline.contains("`show_chart`") && inline.contains("never invent"));
         assert!(inline.contains("state the takeaway"));
         assert!(!inline.contains("Native tools") && !inline.contains("data_file"));
         let file = tools_prompt(&[], Some(&charts(true, vec![])), false);
         assert!(file.contains("call `preview_data` first") && file.contains("`data_file`"));
+        let off = tools_prompt(&[], Some(&charts(false, vec!["show_chart".into()])), false);
+        assert!(off.contains("Disabled artifact tools: show_chart."));
+        assert!(!off.contains("Charts:"));
+        assert!(!inline.contains("Canvases:") && !inline.contains("show_canvas"));
+    }
+
+    #[test]
+    fn tools_prompt_describes_canvases_and_their_limits_only_when_offered() {
+        let brief = |chart, canvas, disabled: Vec<String>| BuiltinBrief {
+            native: None,
+            artifacts: Some(ArtifactsBrief {
+                chart,
+                data_file: false,
+                canvas,
+                disabled,
+            }),
+        };
+        let both = tools_prompt(&[], Some(&brief(true, true, vec![])), false);
+        assert!(both.contains("`show_canvas`"));
+        assert!(both.contains("only when interaction is part of the request"));
+        assert!(both.contains("to show data, use a chart"));
+        for limit in [
+            "at most 512 KB",
+            "no external scripts",
+            "Chart.js, D3, Tailwind",
+            "`data:` URIs",
+            "No network and no storage",
+            "can't read workspace files",
+            "`alert`, `confirm` and `prompt`",
+            "form submission, opening links and downloads",
+            "clipboard",
+        ] {
+            assert!(both.contains(limit), "{limit}: {both}");
+        }
+        // Without charts the canvas text doesn't point at one.
+        let alone = tools_prompt(&[], Some(&brief(false, true, vec![])), false);
+        assert!(alone.contains("`show_canvas`") && !alone.contains("use a chart"));
+        assert!(!alone.contains("Charts:"));
         let off = tools_prompt(
             &[],
-            Some(&charts(false, vec!["create_chart".into()])),
+            Some(&brief(true, false, vec!["show_canvas".into()])),
             false,
         );
-        assert!(off.contains("Disabled artifact tools: create_chart."));
-        assert!(!off.contains("Charts:"));
+        assert!(!off.contains("Canvases:"));
+        assert!(off.contains("Disabled artifact tools: show_canvas."));
     }
 
     #[test]

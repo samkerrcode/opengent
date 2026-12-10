@@ -2,39 +2,84 @@
 //! process runner every command goes through.
 //!
 //! A [`SandboxBackend`] reports whether it can enforce anything on this host (`probe`) and,
-//! when it can, rewrites a [`Launch`] so the spawned process tree runs under a
-//! [`SandboxPolicy`] (`confine`). [`Sandbox::run`] is the single launch path: it probes, lets an
-//! enforcing backend confine the launch, falls back to an unsandboxed launch only when the
-//! caller says the user opted in, and hands the result to the runner (`exec`), which owns the
-//! process tree, the timeout and the output capture.
+//! when it can, turns a [`Launch`] into a process tree confined to a [`SandboxPolicy`]
+//! (`confine`): either a rewritten launch the runner starts, or a process the backend started
+//! itself because its OS API spawns it. [`Sandbox::run`] is the single launch path: it probes,
+//! lets an enforcing backend confine the launch, falls back to an unsandboxed launch only when
+//! the host has no sandbox ([`Probe::Unavailable`]) and the caller says the user opted in, and
+//! hands the result to the runner (`exec`), which owns the timeout, the output capture and the
+//! end of the process tree. A host that has a sandbox whose check failed ([`Probe::Failed`])
+//! refuses every command, opt-in or not, and is checked again after [`RECHECK_AFTER`].
 //!
-//! This build ships only [`NullBackend`] (always `Unavailable`); platform backends plug in
-//! through `Sandbox::platform` without touching the runner. A network proxy's environment is
-//! injected into `Launch::env` before `confine`, on the same path.
+//! `Sandbox::platform` picks the backend: Seatbelt on macOS (`seatbelt`), a BaseContainer
+//! through Microsoft's MXC SDK on Windows (`mxc`, feature `native-sandbox`), otherwise
+//! [`NullBackend`] (always `Unavailable`).
+//!
+//! Network: a command gets none ([`Network::Blocked`]) or, when the backend can confine it
+//! to one loopback port (`probe_network`), a [`proxy::Proxy`] of its own
+//! ([`Network::Proxy`]) that lets through only what its [`proxy::Gate`] allows
+//! ([`network`]'s rules). The proxy's environment (`HTTP_PROXY` and the like) is injected
+//! into `Launch::env` here, before `confine`, on the same path (a backend that puts a relay
+//! in between points them at it). A backend whose proxied commands can also look up names
+//! says so (`network_resolves_names`); callers then use its network only after the user's
+//! opt-in.
 //!
 //! Self-contained on purpose: nothing here depends on MCP or the rest of the crate, so the
 //! runner builds without the `mcp` feature.
 
 mod exec;
+#[cfg(all(windows, feature = "native-sandbox"))]
+mod mxc;
+pub mod network;
+pub mod proxy;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-pub use exec::{shell_launch, CommandOutcome, Exit, Limits, ShellDirs};
+pub use exec::{shell_launch, CommandOutcome, Exit, Limits, Pause, ShellDirs};
 
 /// What the confined processes may reach on the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
-    /// No rules: the processes use the network like any program the user runs.
+    /// No rules: the processes use the network like any program the user runs. What an
+    /// unsandboxed launch gets; enforcing backends refuse a policy that asks for it.
     Unrestricted,
     /// No network access.
     Blocked,
+    /// Only this port on `127.0.0.1`, where the command's [`proxy::Proxy`] listens. Nothing
+    /// else: not the host's other loopback services, not the local network. A backend
+    /// offers it only once `probe_network` showed it holds.
+    Proxy { port: u16 },
+}
+
+/// The variables that point programs at a proxy listening at `url`. Both spellings on
+/// Unix, where they are different variables (curl reads only lowercase `http_proxy`).
+/// `NODE_USE_ENV_PROXY` makes Node's own `fetch` use them (Node 22.21, 24.5 and later).
+fn proxy_env(url: &str) -> Vec<(&'static str, String)> {
+    let mut vars = vec![
+        ("HTTP_PROXY", url.to_owned()),
+        ("HTTPS_PROXY", url.to_owned()),
+        ("ALL_PROXY", url.to_owned()),
+        ("NODE_USE_ENV_PROXY", "1".to_owned()),
+    ];
+    if cfg!(unix) {
+        vars.extend([
+            ("http_proxy", url.to_owned()),
+            ("https_proxy", url.to_owned()),
+            ("all_proxy", url.to_owned()),
+        ]);
+    }
+    vars
 }
 
 /// What a confined command may touch, built from the run's workspace and granted folders.
@@ -48,11 +93,26 @@ pub struct SandboxPolicy {
     /// Never readable or writable, except where a `read`/`read_write` path lies inside one
     /// (the workspace is inside the app's data root, which is denied).
     pub deny: Vec<PathBuf>,
+    /// Read-write folders (the user's granted ones, not the workspace) where git's executable
+    /// configuration can't be written: any `.git` entry itself and, in the main git folder
+    /// and those of submodules and linked worktrees, `config`, `config.worktree`, `commondir`,
+    /// `hooks/` and `info/attributes`, and the folders holding them (so a prepared copy can't
+    /// be moved into place). What a command plants there would run unsandboxed at the user's
+    /// next `git` command (or the next `git status` their shell prompt or editor runs).
+    /// Commits still work. Enforced by Seatbelt (`seatbelt::REPO_METADATA`); not yet by mxc
+    /// (#182).
+    pub guard_repos: Vec<PathBuf>,
     pub network: Network,
+    /// Ports on this computer the command may connect to directly, besides its proxy (the
+    /// user's `localhost` entries: database clients and the like don't use a proxy). Only
+    /// with [`Network::Proxy`]; backends ignore it otherwise. Windows' backend can't open
+    /// them without opening every loopback port, so there they're reached through the proxy
+    /// only.
+    pub local_ports: Vec<u16>,
 }
 
 impl SandboxPolicy {
-    /// The policy for one run: `folders` are `(path, writable)` pairs.
+    /// The policy for one run: `folders` are `(path, writable)` pairs. No network.
     pub fn for_run(
         workspace: &Path,
         folders: impl IntoIterator<Item = (PathBuf, bool)>,
@@ -60,8 +120,10 @@ impl SandboxPolicy {
     ) -> Self {
         let mut read = Vec::new();
         let mut read_write = vec![workspace.to_path_buf()];
+        let mut guard_repos = Vec::new();
         for (path, writable) in folders {
             if writable {
+                guard_repos.push(path.clone());
                 read_write.push(path);
             } else {
                 read.push(path);
@@ -71,7 +133,9 @@ impl SandboxPolicy {
             read,
             read_write,
             deny,
-            network: Network::Unrestricted,
+            guard_repos,
+            network: Network::Blocked,
+            local_ports: Vec::new(),
         }
     }
 }
@@ -80,11 +144,24 @@ impl SandboxPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     Enforced,
-    /// Why not, worded for the user.
+    /// This host has no sandbox (the OS lacks it, or this build has no backend): commands
+    /// run only unsandboxed, after the user opts in. Why not, worded for the user.
     Unavailable {
         reason: String,
     },
+    /// This host has a sandbox, but checking it failed, perhaps only for now (a test
+    /// command timed out on a busy machine). Commands are refused, opt-in or not: the
+    /// opt-in is for hosts without a sandbox, not a fallback when one is expected. Checked
+    /// again after [`RECHECK_AFTER`]. Why, worded for the user.
+    Failed {
+        reason: String,
+    },
 }
+
+/// How long a failed probe ([`Probe::Failed`]) stands before it's run again. The recheck
+/// runs in the background on the first use after that; until it's done, commands are still
+/// refused.
+pub const RECHECK_AFTER: Duration = Duration::from_secs(60);
 
 /// One process to start: the program, its arguments, working directory and complete
 /// environment (nothing else is inherited).
@@ -100,12 +177,42 @@ pub struct Launch {
 pub trait SandboxBackend: Send + Sync {
     /// Short name shown in Settings, e.g. `seatbelt`.
     fn name(&self) -> &'static str;
-    /// Whether enforcement works on this host. Called once per process and cached.
+    /// Whether enforcement works on this host. Called once per [`Sandbox`] and cached, except
+    /// a [`Probe::Failed`], which is called again after [`RECHECK_AFTER`].
     fn probe(&self) -> Probe;
-    /// Rewrites `launch` (program, arguments, environment) so the process tree it starts is
-    /// confined to `policy`. Only called after `probe` returned `Enforced`; an `Err` refuses
-    /// the command rather than running it unconfined.
-    fn confine(&self, launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String>;
+    /// Confines `launch` to `policy`. Only called after `probe` returned `Enforced`, on a
+    /// thread that may block; an `Err` refuses the command rather than running it unconfined.
+    fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String>;
+    /// Whether this backend can confine a command's network to one loopback port
+    /// ([`Network::Proxy`]) on this host. Only called after `probe` returned `Enforced`, on a
+    /// thread that may block; cached. Without it, commands get no network.
+    fn probe_network(&self) -> bool {
+        false
+    }
+    /// Whether a proxied command can also look up any domain name through the system's
+    /// resolver, which this backend can't prevent (and a lookup can carry data out). Such a
+    /// backend's network is used only after the user's opt-in.
+    fn network_resolves_names(&self) -> bool {
+        false
+    }
+}
+
+/// A confined command, ready for the runner.
+pub enum Confined {
+    /// A launch (rewritten by the backend) that the runner starts as its own process tree.
+    Launch(Launch),
+    /// A process tree the backend already started.
+    Started(Box<dyn Started>),
+}
+
+/// A running process tree a backend started. Dropping it kills every process in it.
+pub trait Started: Send {
+    /// The tree's stdout and stderr, taken once. Its stdin is already closed.
+    fn take_output(&mut self) -> Vec<Box<dyn Read + Send>>;
+    /// The command's own process's exit code once it has exited. Never blocks.
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Kills every process in the tree. May block until they're gone.
+    fn kill(&mut self);
 }
 
 /// The backend of a build with no enforcement for this platform: always `Unavailable`.
@@ -113,10 +220,8 @@ pub struct NullBackend;
 
 impl NullBackend {
     fn reason() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "this build has no macOS sandbox backend yet"
-        } else if cfg!(windows) {
-            "this build has no Windows sandbox backend yet"
+        if cfg!(windows) {
+            "this build has no Windows sandbox backend"
         } else {
             "this build has no sandbox backend for this platform"
         }
@@ -134,7 +239,7 @@ impl SandboxBackend for NullBackend {
         }
     }
 
-    fn confine(&self, _launch: &mut Launch, _policy: &SandboxPolicy) -> Result<(), String> {
+    fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
         Err("no sandbox is available".into())
     }
 }
@@ -145,11 +250,20 @@ impl SandboxBackend for NullBackend {
 pub struct SandboxStatus {
     /// The backend's short name (`none` when this build has none for the platform).
     pub backend: String,
-    /// Commands run confined. When false, they can only run unsandboxed, after the user
-    /// opts in.
+    /// Commands run confined. When false (and not `failed`), they can only run
+    /// unsandboxed, after the user opts in.
     pub enforced: bool,
-    /// Why enforcement is unavailable; `None` when enforced.
+    /// This computer has a sandbox, but its check failed: commands are refused, even with
+    /// the opt-in, until a later check passes (it's retried in the background).
+    pub failed: bool,
+    /// Why enforcement is unavailable or failed; `None` when enforced.
     pub reason: Option<String>,
+    /// Commands can be given network access to allowed domains through a proxy (the
+    /// sandbox lets them reach the proxy and nothing else). False when not enforced.
+    pub network: bool,
+    /// With `network`, commands can also look up any domain name (Windows), so network is
+    /// used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+    pub network_resolves_names: bool,
 }
 
 /// A finished command and whether it ran confined.
@@ -162,45 +276,165 @@ pub struct Ran {
 /// The process-wide sandbox: a backend and its cached probe.
 pub struct Sandbox {
     backend: Arc<dyn SandboxBackend>,
-    probe: OnceLock<Probe>,
+    /// `None` until the first probe, which holds the lock while it runs so every caller
+    /// waits for the same result. Shared with a background recheck.
+    probe: Arc<Mutex<Option<Checked>>>,
+    recheck_after: Duration,
+    network: OnceLock<bool>,
+}
+
+/// A probe's result and when it was taken.
+struct Checked {
+    probe: Probe,
+    at: Instant,
+    /// A background recheck of a failed probe is running.
+    rechecking: bool,
+}
+
+impl Checked {
+    fn new(probe: Probe) -> Self {
+        Self {
+            probe,
+            at: Instant::now(),
+            rechecking: false,
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `backend`'s probe and logs the outcome.
+fn run_probe(backend: &dyn SandboxBackend) -> Probe {
+    let probe = backend.probe();
+    match &probe {
+        Probe::Enforced => tracing::info!(backend = backend.name(), "command sandbox enforced"),
+        Probe::Unavailable { reason } => {
+            tracing::warn!(backend = backend.name(), %reason, "command sandbox unavailable")
+        }
+        Probe::Failed { reason } => tracing::warn!(
+            backend = backend.name(),
+            %reason,
+            "command sandbox check failed; commands are refused until it passes"
+        ),
+    }
+    probe
 }
 
 impl Sandbox {
     /// The backend for this platform and build.
     pub fn platform() -> Self {
-        Self::with_backend(Arc::new(NullBackend))
+        #[cfg(target_os = "macos")]
+        let backend: Arc<dyn SandboxBackend> = Arc::new(seatbelt::Seatbelt);
+        #[cfg(all(windows, feature = "native-sandbox"))]
+        let backend: Arc<dyn SandboxBackend> = Arc::new(mxc::Mxc);
+        #[cfg(not(any(target_os = "macos", all(windows, feature = "native-sandbox"))))]
+        let backend: Arc<dyn SandboxBackend> = Arc::new(NullBackend);
+        Self::with_backend(backend)
     }
 
     pub fn with_backend(backend: Arc<dyn SandboxBackend>) -> Self {
+        Self::with_recheck(backend, RECHECK_AFTER)
+    }
+
+    fn with_recheck(backend: Arc<dyn SandboxBackend>, recheck_after: Duration) -> Self {
         Self {
             backend,
-            probe: OnceLock::new(),
+            probe: Arc::new(Mutex::new(None)),
+            recheck_after,
+            network: OnceLock::new(),
         }
     }
 
-    pub fn probe(&self) -> &Probe {
-        self.probe.get_or_init(|| self.backend.probe())
+    /// The backend's probe, run on first use (it may start test processes; callers wait for
+    /// it) and cached. A failed probe older than [`RECHECK_AFTER`] is run again on a thread
+    /// of its own: this call, and any before it finishes, still get the failure.
+    pub fn probe(&self) -> Probe {
+        let mut state = lock(&self.probe);
+        let Some(checked) = state.as_mut() else {
+            let probe = run_probe(&*self.backend);
+            *state = Some(Checked::new(probe.clone()));
+            return probe;
+        };
+        if matches!(checked.probe, Probe::Failed { .. })
+            && !checked.rechecking
+            && checked.at.elapsed() >= self.recheck_after
+        {
+            checked.rechecking = true;
+            let backend = self.backend.clone();
+            let shared = self.probe.clone();
+            let spawned = std::thread::Builder::new()
+                .name("sandbox-recheck".into())
+                .spawn(move || {
+                    // A probe that panics counts as one more failure, so `rechecking` is
+                    // cleared and the next recheck still comes.
+                    let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_probe(&*backend)
+                    }))
+                    .unwrap_or_else(|_| Probe::Failed {
+                        reason: "the sandbox check crashed".into(),
+                    });
+                    *lock(&shared) = Some(Checked::new(probe));
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "the sandbox recheck couldn't start");
+                checked.rechecking = false;
+                checked.at = Instant::now();
+            }
+        }
+        checked.probe.clone()
     }
 
     pub fn enforced(&self) -> bool {
-        *self.probe() == Probe::Enforced
+        self.probe() == Probe::Enforced
+    }
+
+    /// Whether enforced commands can be given a proxy ([`Network::Proxy`]). Probed on first
+    /// use (it may start test processes) and cached.
+    pub fn network_available(&self) -> bool {
+        self.enforced()
+            && *self.network.get_or_init(|| {
+                let ok = self.backend.probe_network();
+                if !ok {
+                    tracing::warn!(
+                        backend = self.backend.name(),
+                        "command network can't be confined to a proxy; commands get no network"
+                    );
+                }
+                ok
+            })
+    }
+
+    /// Whether a proxied command can also look up any domain name (see
+    /// [`SandboxBackend::network_resolves_names`]). Only meaningful with network.
+    pub fn network_resolves_names(&self) -> bool {
+        self.backend.network_resolves_names()
     }
 
     pub fn status(&self) -> SandboxStatus {
-        let reason = match self.probe() {
+        let probe = self.probe();
+        let failed = matches!(probe, Probe::Failed { .. });
+        let reason = match probe {
             Probe::Enforced => None,
-            Probe::Unavailable { reason } => Some(reason.clone()),
+            Probe::Unavailable { reason } | Probe::Failed { reason } => Some(reason),
         };
+        let network = self.network_available();
         SandboxStatus {
             backend: self.backend.name().into(),
             enforced: reason.is_none(),
+            failed,
             reason,
+            network,
+            network_resolves_names: network && self.network_resolves_names(),
         }
     }
 
-    /// The launch path every command takes. An enforcing backend confines `launch`;
-    /// otherwise it runs unconfined only when `allow_unsandboxed` (the user's opt-in), and is
-    /// refused when not. `Err` texts are tool errors for the model.
+    /// The launch path every command takes. An enforcing backend confines `launch`; on a
+    /// host without a sandbox it runs unconfined only when `allow_unsandboxed` (the user's
+    /// opt-in), and is refused when not; on a host whose sandbox failed its check it's
+    /// refused, opt-in or not. A [`Network::Proxy`] policy adds the proxy's environment, and is
+    /// refused where it can't be enforced. `Err` texts are tool errors for the model.
     pub async fn run(
         &self,
         mut launch: Launch,
@@ -209,22 +443,51 @@ impl Sandbox {
         limits: Limits,
         cancel: &CancellationToken,
     ) -> Result<Ran, String> {
-        let enforced = match self.probe() {
+        let (confined, enforced) = match self.probe() {
             Probe::Enforced => {
-                self.backend.confine(&mut launch, policy).map_err(|e| {
-                    format!("the command couldn't be sandboxed ({e}); it was not run")
-                })?;
-                true
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if let Network::Proxy { port } = policy.network {
+                    if !self.network_available() {
+                        return Err("network access can't be confined on this computer; the \
+                                    command was not run"
+                            .into());
+                    }
+                    for (name, value) in proxy_env(&format!("http://127.0.0.1:{port}")) {
+                        launch.env.insert(name.into(), value.into());
+                    }
+                }
+                // Confining may block: a backend may check the request with the OS, or start
+                // the process itself.
+                let backend = self.backend.clone();
+                let policy = policy.clone();
+                let confined =
+                    tokio::task::spawn_blocking(move || backend.confine(launch, &policy))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .map_err(|e| {
+                            format!("the command couldn't be sandboxed ({e}); it was not run")
+                        })?;
+                (confined, true)
             }
-            Probe::Unavailable { .. } if allow_unsandboxed => false,
+            // Unsandboxed, nothing can hold a command to a proxy: no proxy variables either.
+            Probe::Unavailable { .. } if allow_unsandboxed => (Confined::Launch(launch), false),
             Probe::Unavailable { reason } => {
                 return Err(format!(
                     "commands are off: no sandbox is available ({reason}) and running \
                      commands without one isn't turned on"
                 ))
             }
+            Probe::Failed { reason } => {
+                return Err(format!(
+                    "the command was not run: this computer's sandbox couldn't be checked \
+                     ({reason}), and commands never run without it here. It's checked again \
+                     in the background, at most once a minute; try again later"
+                ))
+            }
         };
-        let outcome = exec::run(launch, limits, cancel).await?;
+        let outcome = exec::run(confined, limits, cancel).await?;
         Ok(Ran { outcome, enforced })
     }
 }
@@ -237,7 +500,7 @@ mod tests {
 
     #[test]
     fn null_backend_is_unavailable_with_a_reason() {
-        let sandbox = Sandbox::platform();
+        let sandbox = Sandbox::with_backend(Arc::new(NullBackend));
         let status = sandbox.status();
         assert!(!status.enforced);
         assert_eq!(status.backend, "none");
@@ -259,7 +522,12 @@ mod tests {
             vec![PathBuf::from("/ws"), PathBuf::from("/rw")]
         );
         assert_eq!(p.deny, vec![PathBuf::from("/data")]);
-        assert_eq!(p.network, Network::Unrestricted);
+        assert_eq!(
+            p.guard_repos,
+            vec![PathBuf::from("/rw")],
+            "not the workspace"
+        );
+        assert_eq!(p.network, Network::Blocked);
     }
 
     /// Records what it was asked to confine; enforcement is "rewrite the command".
@@ -275,17 +543,16 @@ mod tests {
         fn probe(&self) -> Probe {
             Probe::Enforced
         }
-        fn confine(&self, launch: &mut Launch, policy: &SandboxPolicy) -> Result<(), String> {
+        fn confine(&self, _launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
             *self.seen.lock().unwrap() = Some(policy.clone());
             if self.fail {
                 return Err("profile rejected".into());
             }
-            *launch = test_launch(if cfg!(windows) {
+            Ok(Confined::Launch(test_launch(if cfg!(windows) {
                 "Write-Output confined"
             } else {
                 "echo confined"
-            });
-            Ok(())
+            })))
         }
     }
 
@@ -307,6 +574,7 @@ mod tests {
             // Far beyond a cold shell start on a busy CI runner; free when it's quick.
             timeout: Duration::from_secs(120),
             max_output: 10_000,
+            pause: None,
         }
     }
 
@@ -320,7 +588,7 @@ mod tests {
             "echo plain"
         };
 
-        let null = Sandbox::platform();
+        let null = Sandbox::with_backend(Arc::new(NullBackend));
         let e = null
             .run(test_launch(echo), &policy, false, limits(), &cancel)
             .await
@@ -358,5 +626,373 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.contains("not run"), "{e}");
+    }
+
+    /// A host that has a sandbox whose check fails `failures` times, then passes. Counts its
+    /// probes and confines.
+    struct Flaky {
+        failures: usize,
+        probes: Mutex<usize>,
+        confined: Mutex<usize>,
+    }
+
+    impl Flaky {
+        fn new(failures: usize) -> Self {
+            Self {
+                failures,
+                probes: Mutex::new(0),
+                confined: Mutex::new(0),
+            }
+        }
+    }
+
+    impl SandboxBackend for Flaky {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+        fn probe(&self) -> Probe {
+            let mut probes = self.probes.lock().unwrap();
+            *probes += 1;
+            if *probes <= self.failures {
+                Probe::Failed {
+                    reason: "a test command timed out".into(),
+                }
+            } else {
+                Probe::Enforced
+            }
+        }
+        fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            *self.confined.lock().unwrap() += 1;
+            Ok(Confined::Launch(test_launch(if cfg!(windows) {
+                "Write-Output confined"
+            } else {
+                "echo confined"
+            })))
+        }
+    }
+
+    fn wait_for(sandbox: &Sandbox, want: &Probe) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while sandbox.probe() != *want {
+            assert!(std::time::Instant::now() < deadline, "no recheck");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_refuses_commands_even_with_the_opt_in() {
+        let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let cancel = CancellationToken::new();
+        let echo = if cfg!(windows) {
+            "Write-Output plain"
+        } else {
+            "echo plain"
+        };
+        let backend = Arc::new(Flaky::new(1));
+        let sandbox = Sandbox::with_backend(backend.clone());
+
+        let status = sandbox.status();
+        assert!(!status.enforced && status.failed && !status.network);
+        assert!(status.reason.unwrap().contains("timed out"));
+        // The opt-in is for hosts without a sandbox: nothing runs, confined or not.
+        let e = sandbox
+            .run(test_launch(echo), &policy, true, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not run") && e.contains("timed out"), "{e}");
+        assert_eq!(*backend.confined.lock().unwrap(), 0);
+        // Not checked again before its time.
+        assert!(matches!(sandbox.probe(), Probe::Failed { .. }));
+        assert_eq!(*backend.probes.lock().unwrap(), 1);
+
+        // A host without a sandbox isn't `failed`.
+        let null = Sandbox::with_backend(Arc::new(NullBackend));
+        assert!(!null.status().failed);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_retried_and_a_pass_is_kept() {
+        let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let cancel = CancellationToken::new();
+        let echo = if cfg!(windows) {
+            "Write-Output plain"
+        } else {
+            "echo plain"
+        };
+        let backend = Arc::new(Flaky::new(2));
+        let sandbox = Sandbox::with_recheck(backend.clone(), Duration::ZERO);
+
+        assert!(matches!(sandbox.probe(), Probe::Failed { .. }));
+        // Rechecked in the background: it fails once more, then passes.
+        wait_for(&sandbox, &Probe::Enforced);
+        assert_eq!(*backend.probes.lock().unwrap(), 3);
+        let ran = sandbox
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.enforced);
+        assert_eq!(ran.outcome.output.trim(), "confined");
+        // A pass stands: no more probes.
+        assert!(sandbox.status().enforced);
+        assert_eq!(*backend.probes.lock().unwrap(), 3);
+    }
+
+    /// Fails its check, then panics in the recheck, then passes.
+    struct Panicky(Mutex<usize>);
+
+    impl SandboxBackend for Panicky {
+        fn name(&self) -> &'static str {
+            "panicky"
+        }
+        fn probe(&self) -> Probe {
+            let n = {
+                let mut probes = self.0.lock().unwrap();
+                *probes += 1;
+                *probes
+            };
+            match n {
+                1 => Probe::Failed {
+                    reason: "a test command timed out".into(),
+                },
+                2 => panic!("the check blew up"),
+                _ => Probe::Enforced,
+            }
+        }
+        fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// A recheck that panics is one more failure: the state isn't stuck rechecking, and the
+    /// next recheck can pass.
+    #[test]
+    fn a_panicking_recheck_is_retried() {
+        let backend = Arc::new(Panicky(Mutex::new(0)));
+        let sandbox = Sandbox::with_recheck(backend.clone(), Duration::ZERO);
+        assert!(matches!(sandbox.probe(), Probe::Failed { .. }));
+        wait_for(&sandbox, &Probe::Enforced);
+        assert_eq!(*backend.0.lock().unwrap(), 3);
+    }
+
+    /// Records the launch it was asked to confine; can or can't hold a command to a proxy,
+    /// and may let it look up names.
+    struct Networked {
+        network: bool,
+        resolves: bool,
+        seen: Mutex<Option<Launch>>,
+    }
+
+    impl Networked {
+        fn new(network: bool) -> Self {
+            Self {
+                network,
+                resolves: false,
+                seen: Mutex::new(None),
+            }
+        }
+    }
+
+    impl SandboxBackend for Networked {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn probe_network(&self) -> bool {
+            self.network
+        }
+        fn network_resolves_names(&self) -> bool {
+            self.resolves
+        }
+        fn confine(&self, launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            *self.seen.lock().unwrap() = Some(launch);
+            Ok(Confined::Launch(test_launch(if cfg!(windows) {
+                "Write-Output confined"
+            } else {
+                "echo confined"
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_is_given_only_where_it_can_be_enforced() {
+        let mut policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let cancel = CancellationToken::new();
+        let echo = if cfg!(windows) {
+            "Write-Output plain"
+        } else {
+            "echo plain"
+        };
+        let var = |launch: &Launch, name: &str| {
+            launch
+                .env
+                .get(std::ffi::OsStr::new(name))
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+
+        // Blocked: no proxy variables.
+        let backend = Arc::new(Networked::new(true));
+        let sandbox = Sandbox::with_backend(backend.clone());
+        assert!(sandbox.status().network);
+        sandbox
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap();
+        let seen = backend.seen.lock().unwrap().take().unwrap();
+        assert_eq!(var(&seen, "HTTPS_PROXY"), None);
+
+        // Proxied: the variables point at the proxy's port.
+        policy.network = Network::Proxy { port: 4567 };
+        sandbox
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap();
+        let seen = backend.seen.lock().unwrap().take().unwrap();
+        let url = Some("http://127.0.0.1:4567".to_owned());
+        assert_eq!(var(&seen, "HTTPS_PROXY"), url);
+        assert_eq!(var(&seen, "HTTP_PROXY"), url);
+        assert_eq!(var(&seen, "NODE_USE_ENV_PROXY").as_deref(), Some("1"));
+        if cfg!(unix) {
+            assert_eq!(var(&seen, "https_proxy"), url);
+        }
+
+        assert!(!sandbox.status().network_resolves_names);
+
+        // A backend whose commands can also look up names says so, only with network.
+        for (network, shown) in [(true, true), (false, false)] {
+            let sandbox = Sandbox::with_backend(Arc::new(Networked {
+                resolves: true,
+                ..Networked::new(network)
+            }));
+            assert_eq!(sandbox.status().network_resolves_names, shown);
+        }
+
+        // A backend that can't hold a command to the proxy refuses it.
+        let backend = Arc::new(Networked::new(false));
+        let sandbox = Sandbox::with_backend(backend.clone());
+        assert!(sandbox.status().enforced && !sandbox.status().network);
+        let e = sandbox
+            .run(test_launch(echo), &policy, false, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert!(e.contains("not run"), "{e}");
+        assert!(backend.seen.lock().unwrap().is_none());
+
+        // Unsandboxed runs get no proxy variables (nothing would hold the command to it).
+        let null = Sandbox::with_backend(Arc::new(NullBackend));
+        assert!(!null.status().network);
+        let ran = null
+            .run(
+                test_launch(if cfg!(windows) {
+                    "Write-Output \"[$env:HTTPS_PROXY]\""
+                } else {
+                    "echo \"[$HTTPS_PROXY]\""
+                }),
+                &policy,
+                true,
+                limits(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ran.outcome.output.trim(), "[]");
+    }
+
+    /// Starts the process itself, as an SDK does: plain pipes, no tree wrapper.
+    struct SelfStarting;
+
+    struct Child(std::process::Child);
+
+    impl Started for Child {
+        fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
+            let mut out: Vec<Box<dyn Read + Send>> = Vec::new();
+            if let Some(stdout) = self.0.stdout.take() {
+                out.push(Box::new(stdout));
+            }
+            if let Some(stderr) = self.0.stderr.take() {
+                out.push(Box::new(stderr));
+            }
+            out
+        }
+        fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+            Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+        }
+        fn kill(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    impl SandboxBackend for SelfStarting {
+        fn name(&self) -> &'static str {
+            "self-starting"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn confine(&self, launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            let child = std::process::Command::new(&launch.program)
+                .args(&launch.args)
+                .current_dir(&launch.cwd)
+                .env_clear()
+                .envs(&launch.env)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok(Confined::Started(Box::new(Child(child))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_started_process_is_run_to_its_end_or_cancelled() {
+        let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let sandbox = Sandbox::with_backend(Arc::new(SelfStarting));
+        let both = if cfg!(windows) {
+            "Write-Output out; [Console]::Error.WriteLine('err'); exit 3"
+        } else {
+            "echo out; echo err >&2; exit 3"
+        };
+        let cancel = CancellationToken::new();
+        let ran = sandbox
+            .run(test_launch(both), &policy, false, limits(), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.enforced);
+        let out = &ran.outcome;
+        assert_eq!(out.exit, Exit::Code(3), "{}", out.output);
+        // stdout and stderr arrive on their own pipes and are merged.
+        assert!(
+            out.output.contains("out") && out.output.contains("err"),
+            "{}",
+            out.output
+        );
+        assert!(!out.incomplete);
+
+        let sleep = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let e = sandbox
+            .run(test_launch(sleep), &policy, false, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e, "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{ChatId, RunId, ToolCallInfo, ToolCallStatus};
+use super::{ApprovalDecision, ChatId, RunId, ToolCallInfo, ToolCallStatus};
 
 /// Bump when the wire shape of `RunEvent` changes incompatibly.
 pub const RUN_EVENT_SCHEMA_VERSION: u16 = 2;
@@ -28,6 +28,46 @@ pub enum StopReason {
     ToolUse,
     MaxTokens,
     Cancelled,
+    /// The run used its tool-step budget and stopped before the model finished; the user
+    /// can continue it with a new turn. Set by the agent loop, never by a provider.
+    StepLimit,
+    /// Like `MaxTokens`, but the reply was cut off inside a tool call: the partial call was
+    /// dropped and not run. Set by an adapter that dropped the call itself, or by the agent
+    /// loop when a cut-off step still carried calls.
+    TruncatedToolCall,
+}
+
+impl StopReason {
+    /// The stored form (`messages.end_reason`); the same strings as the wire format.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::ToolUse => "tool_use",
+            Self::MaxTokens => "max_tokens",
+            Self::Cancelled => "cancelled",
+            Self::StepLimit => "step_limit",
+            Self::TruncatedToolCall => "truncated_tool_call",
+        }
+    }
+
+    /// `None` for values this build doesn't know (a newer build wrote them).
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "end_turn" => Self::EndTurn,
+            "tool_use" => Self::ToolUse,
+            "max_tokens" => Self::MaxTokens,
+            "cancelled" => Self::Cancelled,
+            "step_limit" => Self::StepLimit,
+            "truncated_tool_call" => Self::TruncatedToolCall,
+            _ => return None,
+        })
+    }
+
+    /// The model was cut off by a token limit: its output limit or, for many local
+    /// servers, the context window (both are reported the same way).
+    pub fn is_cut_off(self) -> bool {
+        matches!(self, Self::MaxTokens | Self::TruncatedToolCall)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -100,6 +140,22 @@ pub enum RunEventPayload {
         content: serde_json::Value,
         is_error: bool,
         status: ToolCallStatus,
+    },
+    /// The running call `call_id` asks whether its command may reach `host` on `port`, which
+    /// its allowed domains don't cover; the command waits (its timeout paused) for
+    /// `resolve_ask` with `id`. Closed by `AskClosed`.
+    NetworkAsk {
+        call_id: String,
+        id: String,
+        host: String,
+        port: u16,
+    },
+    /// Question `id` is closed: answered (`decision`), or unanswered (`None`: it timed out,
+    /// or the call ended first).
+    AskClosed {
+        call_id: String,
+        id: String,
+        decision: Option<ApprovalDecision>,
     },
     Completed {
         stop_reason: StopReason,

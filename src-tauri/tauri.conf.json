@@ -24,21 +24,7 @@
         "frame-ancestors": "'none'"
       },
       "freezePrototype": true
-    },
-    "windows": [
-      {
-        "label": "main",
-        "title": "placeholder",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 900,
-        "minHeight": 600,
-        "resizable": true,
-        "center": true,
-        "visible": false,
-        "scrollBarStyle": "fluentOverlay"
-      }
-    ]
+    }
   },
   "bundle": {
     "active": true,
@@ -52,7 +38,8 @@
     ],
     "resources": {
       "../LICENSE-MIT": "licenses/LICENSE-MIT",
-      "../LICENSE-APACHE": "licenses/LICENSE-APACHE"
+      "../LICENSE-APACHE": "licenses/LICENSE-APACHE",
+      "../NOTICE": "licenses/NOTICE"
     },
     "macOS": {
       "minimumSystemVersion": "12.0"

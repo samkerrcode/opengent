@@ -15,13 +15,14 @@ use ts_rs::TS;
 use super::context::{self, AgentPrompt, PromptProfile, ToolContext};
 use super::environment::{EnvContext, Environment};
 use super::tools::result_cap_for;
-use super::{toolset, FallbackModel, RunCoordinator, RunRecorder, RunRequest, RunSink};
+use super::{toolset, FallbackModel, RunAsks, RunCoordinator, RunRecorder, RunRequest, RunSink};
 use crate::agents::ModelRef;
 use crate::domain::{ChatId, ContentBlock, RunId};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
+use crate::native::network::RunNetwork;
 use crate::native::{BuiltinHost, NativeTools};
 use crate::providers::registry::ProviderStore;
-use crate::settings::SettingsStore;
+use crate::settings::{resolve_tool_steps, SettingsStore};
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as repo;
 use crate::storage::{AttachmentKind, AttachmentStore, ChatSummary, Db, StoredMessage};
@@ -30,6 +31,9 @@ use crate::{Error, Result};
 /// Hard cap on a single user prompt; larger inputs go through attachments.
 pub const MAX_PROMPT_CHARS: usize = 64 * 1024;
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 20;
+/// The user turn that continues a reply stopped at the tool step limit (the app's Continue
+/// button sends the same text: `CONTINUE_PROMPT` in `src/features/chat/chat-store.svelte.ts`).
+pub const CONTINUE_PROMPT: &str = "Continue the task.";
 
 /// Already-created handles a run needs, assembled once per process by the host. Cheap to
 /// clone; every field is a shared handle.
@@ -56,6 +60,10 @@ pub struct RunParams {
     pub replace_from: Option<String>,
     /// Started by a schedule (nobody is watching).
     pub unattended: bool,
+    /// Someone can answer questions a tool call asks while it runs (may a command reach a
+    /// domain no rule allows). False for unattended runs and for runs with nobody at a
+    /// terminal; such runs get only what the rules allow.
+    pub can_ask: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -105,6 +113,7 @@ pub async fn launch<S: RunSink>(
         attachment_ids,
         replace_from,
         unattended,
+        can_ask,
     } = params;
     let prompt = prompt.trim().to_owned();
     if prompt.is_empty() && attachment_ids.is_empty() {
@@ -124,6 +133,7 @@ pub async fn launch<S: RunSink>(
     // Read once: a change applies to runs started after it.
     let settings = services.settings.get();
     let share_environment = settings.general.share_environment;
+    let global_tool_steps = settings.general.max_tool_steps;
 
     // Rust owns agent configuration: an agent chat's models, tools and prompt are read from
     // the database, never taken from the caller.
@@ -382,6 +392,14 @@ pub async fn launch<S: RunSink>(
     // policies; it stays installed so dispatch re-checks it on every call.
     let mut tool_ctx = ToolContext::default();
     let mut run_tools = None;
+    // Questions tool calls put to the user (may a command reach a domain); a run nobody
+    // can answer has none.
+    let (asks, ask_inbox) = if unattended || !can_ask {
+        (RunAsks::unattended(), None)
+    } else {
+        let (asks, inbox) = RunAsks::interactive();
+        (asks, Some(inbox))
+    };
     let (scope, policies) = match (&agent, chat_overrides) {
         (Some(a), _) => (PermissionScope::Agent(a.id), a.scope_policies()),
         (None, o) => (
@@ -395,16 +413,28 @@ pub async fn launch<S: RunSink>(
         // Built-ins: folders are re-checked now; one that no longer passes is left out.
         let native_ready = settings.native_tools.enabled;
         let builtin = if native_ready || settings.artifacts.enabled {
+            let domains = native_config.domains.clone();
             let folders = if native_ready {
                 let native = services.native.clone();
-                let (folders, dropped) = blocking(move || Ok(native.roots_for(&native_config)))
-                    .await
-                    .map_err(fail)?;
+                let (folders, dropped) = blocking(move || {
+                    // Probed here, off the runtime: the tool catalog reads it.
+                    native.sandbox().network_available();
+                    Ok(native.roots_for(&native_config))
+                })
+                .await
+                .map_err(fail)?;
                 notices.extend(dropped);
                 folders
             } else {
                 Vec::new()
             };
+            let network = RunNetwork::new(
+                services.settings.clone(),
+                services.db.clone(),
+                scope,
+                asks,
+                domains,
+            );
             Some(BuiltinHost::new(
                 services.native.clone(),
                 services.attachments.clone(),
@@ -417,6 +447,7 @@ pub async fn launch<S: RunSink>(
                 folders,
                 inputs,
                 result_cap_for(window),
+                network,
             ))
         } else {
             None
@@ -457,6 +488,11 @@ pub async fn launch<S: RunSink>(
         ));
     }
 
+    let max_tool_steps = resolve_tool_steps(
+        global_tool_steps,
+        agent.as_ref().and_then(|a| a.max_tool_steps),
+        unattended,
+    );
     let started = RunStarted {
         run_id,
         chat,
@@ -474,6 +510,8 @@ pub async fn launch<S: RunSink>(
             tools: run_tools,
             notices,
             fallback,
+            max_tool_steps,
+            asks: ask_inbox,
         },
         sink,
     );
@@ -493,6 +531,7 @@ fn fail_placeholder(db: &Db, message_id: &str, e: &Error) {
             &id,
             &[],
             crate::storage::MessageStatus::Failed,
+            None,
             None,
             Some(&msg),
         )

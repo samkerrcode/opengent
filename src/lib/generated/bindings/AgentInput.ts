@@ -3,4 +3,8 @@ import type { AgentId } from "./AgentId";
 import type { AgentServerAccess } from "./AgentServerAccess";
 import type { ModelRef } from "./ModelRef";
 
-export type AgentInput = { id: AgentId | null, name: string, description: string, default_model: ModelRef, fallback_model: ModelRef | null, system_prompt: string, servers: Array<AgentServerAccess>, };
+export type AgentInput = { id: AgentId | null, name: string, description: string, default_model: ModelRef, fallback_model: ModelRef | null, system_prompt: string, servers: Array<AgentServerAccess>, 
+/**
+ * `None` = use the global setting.
+ */
+max_tool_steps: number | null, };

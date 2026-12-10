@@ -951,7 +951,7 @@ mod tests {
         }
         use super::super::def;
         assert!(def("read_file").is_some() && def("run_command").is_some());
-        assert!(def("create_chart").is_none());
+        assert!(def("show_chart").is_none());
         assert_eq!(super::super::TOOLS.len(), TOOLS.len() + 1);
     }
 }

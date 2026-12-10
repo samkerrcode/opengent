@@ -370,15 +370,16 @@ pub fn cap_result_with(content: Value, max_chars: usize) -> Value {
                 }
             }
             Some(crate::artifacts::ARTIFACT_PART) => {
-                // A reference to a stored artifact (a chart): small, and what the UI renders
-                // the result from, so it survives any budget. Only its known fields are kept.
+                // A reference to a stored artifact (a chart or a canvas): small, and what the UI
+                // renders the result from, so it survives any budget. Only its known fields are
+                // kept.
                 let field = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
                 let title: String = p
                     .get("title")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .chars()
-                    .take(crate::artifacts::chart::MAX_TITLE_CHARS)
+                    .take(crate::artifacts::MAX_TITLE_CHARS)
                     .collect();
                 p = json!({
                     "type": crate::artifacts::ARTIFACT_PART,
