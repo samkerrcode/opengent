@@ -322,7 +322,7 @@ Command Line Tools on macOS; MSVC Build Tools + WebView2 on Windows.
 git clone https://github.com/samkerrcode/opengent.git && cd opengent
 npm install
 npm run tauri:dev      # run the app with hot reload
-npm run verify         # svelte-check, vitest, cargo fmt/clippy/test (PR gate)
+npm run verify         # line endings, svelte-check, vitest, cargo fmt/clippy/test (PR gate)
 ```
 
 More development commands:
