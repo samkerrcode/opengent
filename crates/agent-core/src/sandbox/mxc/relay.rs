@@ -5,7 +5,8 @@
 //! loopback is opened, every loopback port is reachable. So a proxied command gets MXC's
 //! identity-scoped proxy instead (`allowedProxyPeer`): it may connect only to listeners of
 //! one AppContainer profile, with the host's loopback, the local network and the internet
-//! closed. The listener there is this relay, a PowerShell script (the one program every
+//! closed to its connections (not to connections from the local network: see the
+//! module doc of `mxc`). The listener there is this relay, a PowerShell script (the one program every
 //! AppContainer can read, so nothing is copied or has its permissions changed) that passes
 //! each connection to the app over named pipes only it may open; the app's [`Bridge`] then
 //! connects them to the command's proxy, unchanged from the other platforms.

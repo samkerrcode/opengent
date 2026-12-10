@@ -88,7 +88,12 @@ matter:
   opt-in confirmed in a native dialog), a command can also look up any domain name through
   Windows' DNS client, which the identity-scoped proxy mode the sandbox needs can't turn
   off; a lookup can carry a little data to a name's DNS server. Connections still reach only
-  the command's relay and through it the proxy. The BaseContainer API it relies on
+  the command's relay and through it the proxy. The same mode gives the command Windows'
+  `privateNetworkClientServer` capability, so devices on a Private network can connect to
+  a listener the command opens wherever Windows Firewall allows its program (observed from
+  a second device on Windows 11 26H2 with `mxc-sdk` 1.0.1); Windows refuses a proxied
+  BaseContainer without that capability, so the app can't turn it off. Connections from
+  this computer itself are still refused. The BaseContainer API it relies on
   (`CreateProcessSecurityEnvironment`, through Microsoft's MXC SDK) is undocumented; an SDK
   or Windows update is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)),
   and a bug that breaks the BaseContainer itself is Microsoft's to fix (report it to us too).

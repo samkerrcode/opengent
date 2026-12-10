@@ -109,9 +109,12 @@ pub async fn set_name_lookups(
                  even one it may not connect to.\n\n\
                  A lookup can carry a little data to whoever runs that name's DNS server, so a \
                  command could pass small amounts of your data (such as the contents of a file \
-                 in its workspace) to a server it can't otherwise reach. Only turn this on if \
-                 you will check what each command does, or trust the model you use with the \
-                 files your chats can read.",
+                 in its workspace) to a server it can't otherwise reach.\n\n\
+                 Devices on a private network (home or work) can also connect to a server a \
+                 command starts, if Windows Firewall allows that program, so a command could \
+                 offer your files to them.\n\n\
+                 Only turn this on if you will check what each command does, or trust the \
+                 model you use with the files your chats can read.",
             )
             .title("Allow network for sandboxed commands?")
             .buttons(MessageDialogButtons::OkCancelCustom(
