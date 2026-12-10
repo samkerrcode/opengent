@@ -144,6 +144,11 @@ under *Unreleased*.
   port. A command's result names what it reached and what was refused.
   On Windows, a command can connect only to its own proxy's port: not to other services on
   the computer, the local network or the internet directly.
+- **Tools**: On Windows, the *Allow network for commands* dialog, *Settings* and the feature
+  guide now say that devices on a private network can connect to a server a command starts
+  when Windows Firewall allows its program. A second device reached one on Windows 11 26H2
+  (`mxc-sdk` 1.0.1); Windows' sandbox requires this for the proxy, so it can't be turned off
+  (#167).
 - **Platform**: The app window is hardened ahead of interactive HTML previews: it can no
   longer navigate anywhere but the app itself, WebRTC is off, and engine preconnects and
   DNS prefetching are off (macOS) or sent to a dead-end proxy (Windows). If the web content

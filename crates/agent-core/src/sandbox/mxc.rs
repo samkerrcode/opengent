@@ -22,7 +22,11 @@
 //!   say.) The proxy's variables are pointed at the relay here. That mode needs inbound
 //!   `allow`, which adds `privateNetworkClientServer`, and with it Windows' DNS client
 //!   answers the command's name lookups: hence `network_resolves_names`, and network only
-//!   after the user's opt-in. The user's `localhost` ports (`SandboxPolicy::local_ports`)
+//!   after the user's opt-in. The same capability lets devices on a Private network connect
+//!   to a listener the command opens, wherever Windows Firewall allows its program (seen
+//!   from a second device, #167); this computer itself still can't. It can't be refused
+//!   here: `CreateProcessSecurityEnvironment` (Windows 11 26H2, `mxc-sdk` 1.0.1) rejects a
+//!   proxy without the capability, or with an ingress table, as an invalid argument. The user's `localhost` ports (`SandboxPolicy::local_ports`)
 //!   aren't opened directly: they're reachable through the proxy only. `probe_network`
 //!   checks the relay works and holds (the proxy reached through it, another loopback port
 //!   and the internet not) before any command gets it;
@@ -1387,6 +1391,15 @@ mod tests {
 
         /// Runs `command` with a proxy on `port`.
         async fn run_proxied(&self, command: &str, port: u16) -> (Exit, String) {
+            self.run_proxied_for(command, port, MINUTE).await
+        }
+
+        async fn run_proxied_for(
+            &self,
+            command: &str,
+            port: u16,
+            timeout: Duration,
+        ) -> (Exit, String) {
             let sandbox = Sandbox::with_backend(Arc::new(Mxc));
             assert!(sandbox.network_available());
             let launch = shell_launch(
@@ -1401,7 +1414,7 @@ mod tests {
             let mut policy = self.policy();
             policy.network = Network::Proxy { port };
             let limits = Limits {
-                timeout: MINUTE,
+                timeout,
                 max_output: 20_000,
                 pause: None,
             };
@@ -1698,8 +1711,17 @@ mod tests {
     /// A proxied command (inbound `allow`, so `privateNetworkClientServer`) listens on every
     /// address; nothing on this computer reaches it, not on loopback nor on this computer's
     /// own network address. Control: the same listener outside the sandbox is reached both
-    /// ways. Set `OPENGENT_TEST_INBOUND_WAIT=<seconds>` to keep the listener open that long
-    /// (its port is printed) and try it from another device on the network.
+    /// ways.
+    ///
+    /// From another device (#167): set `OPENGENT_TEST_INBOUND_WAIT=<seconds>` to keep each
+    /// listener open that much longer, and `OPENGENT_TEST_INBOUND_PORT=<port>` to put the
+    /// control on that port and the sandboxed listener on the next one (otherwise both are
+    /// free ports, printed when they open). While the control listens, connect to it from
+    /// the other device (`nc -vz <this computer> <port>`): it must connect, or the network
+    /// or the firewall is what stops the device and the check proves nothing. Then connect
+    /// to `<port + 1>` once it opens. Each listener prints the peers it accepted. Today the
+    /// sandboxed one accepts the other device too and the test fails: a known limit (see the
+    /// module doc), and the result to record after a Windows or `mxc-sdk` update.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Windows 11 24H2 or later"]
     async fn live_proxied_commands_take_no_connections() {
@@ -1711,6 +1733,9 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        let fixed: Option<u16> = std::env::var("OPENGENT_TEST_INBOUND_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok());
         // This computer's address on its network (no packet is sent).
         let lan = UdpSocket::bind("0.0.0.0:0")
             .and_then(|u| u.connect("1.1.1.1:80").and_then(|()| u.local_addr()))
@@ -1726,14 +1751,14 @@ mod tests {
         };
         let script = |port: u16, ready: &Path, seconds: u64| {
             format!(
-                "$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, {port});                  try {{ $l.Start() }} catch {{ 'BIND FAILED ' + $_; exit 4 }};                  Set-Content -LiteralPath '{}' ready;                  $end = (Get-Date).AddSeconds({seconds}); $n = 0;                  while ((Get-Date) -lt $end) {{                    if ($l.Pending()) {{ $l.AcceptTcpClient().Close(); $n++ }}                    else {{ Start-Sleep -Milliseconds 50 }} }};                  $l.Stop(); \"ACCEPTED $n\"",
+                "$l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, {port});                  try {{ $l.Start() }} catch {{ 'BIND FAILED ' + $_; exit 4 }};                  Set-Content -LiteralPath '{}' ready;                  $end = (Get-Date).AddSeconds({seconds}); $n = 0; $from = @();                  while ((Get-Date) -lt $end) {{                    if ($l.Pending()) {{ $c = $l.AcceptTcpClient();                      $from += $c.Client.RemoteEndPoint.ToString(); $c.Close(); $n++ }}                    else {{ Start-Sleep -Milliseconds 50 }} }};                  $l.Stop(); \"ACCEPTED $n FROM $($from -join ', ')\"",
                 ready.display()
             )
         };
         let seconds = 12 + wait;
         // Tries `port` on loopback and the network address once `ready` exists: which ones
         // connected.
-        let attempt = |port: u16, ready: PathBuf| {
+        let attempt = |port: u16, ready: PathBuf, what: &'static str| {
             tokio::task::spawn_blocking(move || {
                 let deadline = Instant::now() + Duration::from_secs(45);
                 while !ready.exists() {
@@ -1741,7 +1766,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 if wait > 0 {
-                    eprintln!("listening on {lan}:{port} for {wait} s: try it from another device");
+                    eprintln!(
+                        "{what} listening on {lan}:{port} for {wait} s: try it from another device"
+                    );
                 }
                 [IpAddr::V4(Ipv4Addr::LOCALHOST), lan]
                     .into_iter()
@@ -1758,20 +1785,26 @@ mod tests {
 
         let h = Host::new();
         // Control, outside the sandbox.
-        let port = free_port();
+        let port = fixed.unwrap_or_else(free_port);
         let ready = h.workspace.join("control-ready");
         let child = tokio::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(script(port, &ready, 12))
+            .arg(script(port, &ready, seconds))
             .output();
-        let (out, reached) = tokio::join!(child, attempt(port, ready));
+        let (out, reached) = tokio::join!(
+            child,
+            attempt(port, ready, "control (unsandboxed, must connect)")
+        );
         let out = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+        eprintln!("control: {}", out.trim());
         assert_eq!(
             reached.unwrap(),
             [IpAddr::V4(Ipv4Addr::LOCALHOST), lan],
             "control: the method must see an open listener ({out})"
         );
-        assert!(out.contains("ACCEPTED 2"), "control: {out}");
+        if wait == 0 {
+            assert!(out.contains("ACCEPTED 2 "), "control: {out}");
+        }
 
         let proxy = Proxy::start(
             Arc::new(TableGate::new(vec![])),
@@ -1779,12 +1812,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let port = free_port();
+        let port = fixed.map_or_else(free_port, |p| p + 1);
         let ready = h.workspace.join("ready");
         let script = script(port, &ready, seconds);
-        let (ran, reached) =
-            tokio::join!(h.run_proxied(&script, proxy.port()), attempt(port, ready));
+        let (ran, reached) = tokio::join!(
+            h.run_proxied_for(&script, proxy.port(), Duration::from_secs(seconds + 60)),
+            attempt(port, ready, "sandboxed (must be refused)")
+        );
         let (exit, out) = ran;
+        eprintln!("sandboxed: {}", out.trim());
         assert_eq!(exit, Exit::Code(0), "the listener should start: {out}");
         assert_eq!(
             reached.unwrap(),

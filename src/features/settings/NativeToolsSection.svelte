@@ -150,7 +150,7 @@
       {#if sandbox.network_resolves_names}
         <SettingRow
           label="Allow network for commands"
-          description="On this computer the sandbox keeps commands to the app's proxy, which reaches only allowed domains, but it can't stop them from looking up any domain name (DNS). A command could use lookups to pass small amounts of data, such as a file in its workspace, to a server it can't otherwise reach. Until you turn this on, commands have no network here. Turning it on asks you to confirm."
+          description="On this computer the sandbox keeps commands to the app's proxy, which reaches only allowed domains, but it can't stop them from looking up any domain name (DNS). A command could use lookups to pass small amounts of data, such as a file in its workspace, to a server it can't otherwise reach. Devices on a private network can also connect to a server a command starts, if Windows Firewall allows that program. Until you turn this on, commands have no network here. Turning it on asks you to confirm."
           error={lookupsError}
         >
           <Switch

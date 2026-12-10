@@ -681,7 +681,7 @@ everything" and allow only:
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — git's configuration and hooks in them included, unlike on macOS (see below) |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
-| Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work |
+| Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
 | Other | No clipboard, no typing or clicking into other windows |
 
 Everything else is refused with *Access is denied* (or the program's own words for it, such
@@ -742,8 +742,12 @@ command may connect to that relay and nothing else; the relay passes each connec
 command's proxy. Windows ties one thing to this setup that the app can't turn off: the
 command can look up any domain name (DNS), even one it may not connect to. A lookup can carry
 a little data to whoever runs that name's DNS server, so a command could pass small amounts of
-data from its workspace to a server it can't otherwise reach. For that reason commands have
-no network on Windows until you turn on **Allow network for commands** in *Settings → Native
+data from its workspace to a server it can't otherwise reach. The same setup lets devices on
+a network Windows treats as private (home or work) connect to a server a command starts,
+such as a development server, wherever Windows Firewall allows that program (an inbound
+rule for it, as Windows adds when you choose *Allow* in its firewall prompt). Such a server
+can show those devices whatever the command can read. Programs on this computer still can't
+connect to it. For these reasons commands have no network on Windows until you turn on **Allow network for commands** in *Settings → Native
 tools → Commands* and confirm in the dialog that follows; then *Network* below it works as
 described in [Network for commands](#network-for-commands). Turning it off takes effect from
 the next command. Other differences from macOS:
@@ -936,6 +940,11 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 - Only TCP through the proxy: no UDP, `ping` or direct DNS lookups — except on Windows,
   where a command can look up any name once network is allowed (see [Network on
   Windows](#the-windows-sandbox)).
+- On Windows, once network is allowed, devices on a private network can connect to a
+  server a command starts if Windows Firewall allows its program (see [Network on
+  Windows](#the-windows-sandbox)). Check *Windows Security → Firewall & network protection
+  → Allow an app through firewall* for programs your commands run, such as `node`,
+  `python` or PowerShell.
 - On macOS, a `localhost` port you allow is open to every program a command starts, without going
   through the proxy, so the result doesn't list those connections. Whatever listens there
   (a database with its data, a dev server) is in reach of a command, so allow only the

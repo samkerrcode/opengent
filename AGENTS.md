@@ -64,7 +64,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   client PID and connects to the proxy; the command gets egress deny, host loopback off, inbound on and
   `allowedProxyPeer` = the relay profile, so it reaches only that listener, and the proxy variables are pointed
   at the relay's port. The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
-  ports and the internet are refused; stale relay profiles are pruned). Inbound-on also lets Windows' DNS client
+  ports and the internet are refused; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
+  which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect
+  to a command's listener where the firewall allows its program (#167; documented limit), and lets Windows' DNS client
   resolve any name, so `network_resolves_names` is true for mxc and `NativeTools::commands_network` gives commands
   network only with `settings.native_tools.allow_name_lookups`, changed only through
   `SettingsStore::set_name_lookups` (the app's `set_name_lookups` after a native dialog), never `update`. Addresses: `AddressKind`
