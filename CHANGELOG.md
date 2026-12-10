@@ -12,7 +12,9 @@ Entries are one or two lines, written for users, and start with the area they to
 **Breaking**. How a feature works belongs in the feature guide, not here. New entries go
 under *Unreleased*.
 
-## 0.4.0 (Unreleased)
+## Unreleased
+
+## 0.4.0 — 2026-12-10
 
 ### Added
 
