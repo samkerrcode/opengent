@@ -115,6 +115,8 @@ See the **[feature guide](docs/features.md)** for everything the app does and ho
 | **Account** | None | Vendor sign-in |
 | **Tool permissions** | Per tool (*Allow* / *Ask* / *Disable*), enforced in Rust; a grant reverts to *Ask* when the tool's definition changes | Varies by vendor |
 | **File access** | Built-in tools confined to a per-chat workspace and the folders you grant, read-only by default | Varies by vendor |
+| **Command execution** | Locked in the operating system's own kernel-enforced sandbox (Seatbelt on macOS, a BaseContainer on Windows 11 24H2+), so even a misled model can reach only the workspace, the folders you grant and the network domains you allow | Varies by vendor |
+| **HTML artifacts** | Model-written pages run only on *Run preview*, in an isolated, sandboxed frame with no network and no access to the app | Varies by vendor |
 | **Scheduled agents** | Built in, run on your machine | Varies by vendor |
 | **Automation** | A headless `opengent` command line on the same data and permissions | Varies by vendor |
 | **Your data** | Chats on your disk, keys in the OS keychain, no telemetry | Usually stored in the vendor's cloud |
