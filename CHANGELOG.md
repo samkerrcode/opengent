@@ -108,6 +108,8 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
+  limit on high-DPI displays.
 - **Platform**: When the app can't start (for example, its database was made by a newer
   version, or its data folder can't be read), it now shows the error and the data folder in a
   dialog, then quits. Previously it closed with no message.
