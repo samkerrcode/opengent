@@ -145,7 +145,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - Node 24 LTS (`nvm use` reads `.nvmrc`); `npm install` once; `cargo` uses the committed `Cargo.lock`.
 - `npm run tauri:dev` – run the desktop app (generates product artifacts first).
 - `npm run tauri:build` – release bundle (unsigned unless signing is configured). Only when asked; see Workflow.
-- `npm run verify` – svelte-check, vitest, cargo fmt/clippy/test.
+- `npm run verify` – line endings (`scripts/check-line-endings.mjs`: every tracked file is LF text unless
+  `.gitattributes` marks it `binary`), svelte-check, vitest, cargo fmt/clippy/test.
 - `cargo build -p opengent-cli` – the CLI (`target/debug/opengent help`); `OPENGENT_DATA_DIR=/tmp/og` points it (and
   the app) at a scratch data root. `crates/cli/tests/cli.rs` drives the real binary against in-process model/MCP mocks.
 - CI (`.github/workflows/ci.yml`): PRs run `verify`'s checks, the bindings drift check and `npm run build` on macOS +

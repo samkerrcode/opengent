@@ -1,0 +1,5 @@
+# Only line endings, to match .gitattributes (`* text=auto eol=lf`): editors on Windows then
+# write LF too, so the working tree already matches what Git stores. No `root = true`, so
+# contributors' own ~/.editorconfig settings (indent, whitespace, ...) still apply.
+[*]
+end_of_line = lf

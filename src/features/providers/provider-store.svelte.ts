@@ -11,7 +11,7 @@ class ProviderStore {
   error = $state<string | null>(null);
   /** Capability snapshots keyed `provider_id\u0000model`; refreshed on load/select/test. */
   caps = $state<Record<string, Capabilities>>({});
-  /** Last connectivity probe: `provider_id` for server reachability, `provider_id model`
+  /** Last connectivity probe: `provider_id` for server reachability, `provider_id\u0000model`
       for model-level run outcomes (a listed model that never responds counts as offline). */
   health = $state<Record<string, boolean>>({});
 
