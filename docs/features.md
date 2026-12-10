@@ -217,7 +217,7 @@ A **provider** is a saved connection to a model service. You can add several of 
 
 All types support streaming, tool calling (including several calls in one step) and image
 input where the model does. More native providers are on the
-[roadmap](../README.md#native-providers).
+[roadmap](../README.md#planned-features).
 
 #### OpenAI
 
@@ -1513,7 +1513,7 @@ their stateless mode; what each vendor may retain is covered in
 and the send time of each of your messages.
 
 **Limits.** Local chat data isn't encrypted by the app; it relies on your OS account and disk
-encryption. Per-chat encryption is on the [roadmap](../README.md#proposed-features).
+encryption. Per-chat encryption is on the [roadmap](../README.md#planned-features).
 
 ### Secrets
 
