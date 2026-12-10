@@ -42,6 +42,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
+      # Every tracked text file is LF and nothing but declared binaries reads as binary.
+      - run: npm run check:eol
       - run: npm run gen:product
       - run: npm run check
       - run: npm test

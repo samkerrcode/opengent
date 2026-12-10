@@ -17,7 +17,8 @@
     "tauri:build": "npm run gen:product && tauri build --config src-tauri/tauri.product.conf.json",
     "gen:types": "cargo test --workspace --lib export_bindings_ && node scripts/check-bindings.mjs",
     "release:prep": "node scripts/release-prep.mjs",
-    "verify": "npm run check && npm test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+    "check:eol": "node scripts/check-line-endings.mjs",
+    "verify": "npm run check:eol && npm run check && npm test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.4",
