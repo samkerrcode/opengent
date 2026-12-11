@@ -29,6 +29,10 @@ pub enum ToolAccess {
     /// Changes or replaces existing content but can't delete anything. First-party only (the
     /// native file tools); never derived from MCP hints, which have no such level.
     Modify,
+    /// Runs arbitrary programs: what a call does depends on its input, so it may read, change or
+    /// delete anything it can write to. First-party only (`run_command`); never derived from MCP
+    /// hints.
+    Executes,
     /// `destructiveHint: true` — may delete or overwrite.
     Destructive,
     /// The server gave no read-only/destructive hints. The MCP spec defaults such tools to

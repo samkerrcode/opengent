@@ -14,6 +14,13 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Commands**: `run_command` now carries its own **Executes** badge, in violet, instead of the
+  red *Destructive* one. It still means a command can change or delete files in folders it can
+  write to, and its default permission is still *Ask*; *Destructive* is now only shown for MCP
+  tools whose server declares them destructive.
+
 ## 0.4.0 — 2026-12-10
 
 ### Added
