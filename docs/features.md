@@ -539,7 +539,9 @@ such limit. This holds for the file tools; on Windows, commands can still write 
 
 **What.** `run_command` lets a model run a shell command in the chat's workspace: **bash**
 on macOS, **Windows PowerShell** on Windows. It gets back the exit code and the command's
-output. It is one more native tool, with the *Destructive* badge.
+output. It is one more native tool, with the *Executes* badge: what a call does depends on the
+command, so it can read, change or delete files in any folder it can write to (the workspace
+and read-write granted folders). Like every tool that isn't read-only, it defaults to *Ask*.
 
 > **Sandbox on macOS and Windows 11 24H2 or later.** There, commands run in a sandbox that
 > keeps them to the workspace and the folders you grant, and lets them reach only the

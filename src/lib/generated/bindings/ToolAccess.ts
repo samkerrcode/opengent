@@ -5,4 +5,4 @@
  * Untrusted metadata: shown to the user to inform permission choices, never used to grant
  * anything.
  */
-export type ToolAccess = "read_only" | "write" | "modify" | "destructive" | "unannotated";
+export type ToolAccess = "read_only" | "write" | "modify" | "executes" | "destructive" | "unannotated";

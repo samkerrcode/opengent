@@ -59,7 +59,7 @@ pub(crate) const TOOL: ToolDef = ToolDef {
     name: RUN_COMMAND,
     title: "Run command",
     description: DESCRIPTION,
-    access: ToolAccess::Destructive,
+    access: ToolAccess::Executes,
     parameters: || {
         json!({
             "type": "object",
@@ -280,6 +280,12 @@ mod tests {
     use super::*;
     use crate::native::paths::tests::tree;
     use crate::sandbox::CommandOutcome;
+
+    #[test]
+    fn run_command_is_badged_executes_not_destructive() {
+        // Display only: `Destructive` is kept for MCP tools that declare it (#209).
+        assert_eq!(TOOL.access, ToolAccess::Executes);
+    }
 
     #[test]
     fn arguments_are_checked() {
