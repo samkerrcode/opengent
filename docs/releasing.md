@@ -13,7 +13,8 @@ to cut one.
 
 Releases are published on the repository's
 [GitHub Releases](https://github.com/samkerrcode/opengent/releases) page. Each one is built by
-the [`Release` workflow](../.github/workflows/release.yml) from a `v*` tag on `main` and carries:
+the [`Release` workflow](../.github/workflows/release.yml) from a `v*` tag on `main` (or, for an
+[urgent fix](#urgent-fixes), on a short-lived release branch) and carries:
 
 | Asset | Platform | Notes |
 |---|---|---|
@@ -76,11 +77,33 @@ integrators depend on:
 
 | Bump | When |
 |---|---|
-| Minor — `0.1.0` → `0.2.0` | New features, or any breaking change. Breaking changes are called out in the [changelog](../CHANGELOG.md). |
-| Patch — `0.1.0` → `0.1.1` | Bug and security fixes only. |
+| Minor — `0.1.0` → `0.2.0` | New features, anything that adds to or changes the surface below, or any breaking change. Breaking changes are called out in the [changelog](../CHANGELOG.md). |
+| Patch — `0.1.0` → `0.1.1` | Bug and security fixes, and minor enhancements that add no new surface. |
+
+The bump depends on the surface a change touches, not on whether it is a fix or an enhancement.
+A release is a minor if anything since the last tag adds or changes any of:
+
+- a SQLite migration;
+- a setting, built-in tool, provider, IPC command, or CLI command, option or exit code;
+- an import format, or a default users would notice.
+
+Everything else, such as UX polish, clearer errors, accessibility, performance and reliability
+work, or an improvement to how an existing feature behaves, can ship in a patch. Because a patch
+never carries a migration, a user can always go back to the previous patch of the same minor
+without losing access to their data.
 
 Versions are not tied to roadmap phase numbers. Phases and proposed features ship in whatever
-order they're ready, and a minor release contains whatever has landed on `main`.
+order they're ready, and a release contains whatever has landed on `main`: a patch if all of it
+passes the test above, otherwise a minor. Frequent minors with few patches in between are normal
+while the project is 0.x.
+
+<a id="urgent-fixes"></a>**Urgent fixes.** When a fix can't wait for the next minor but `main`
+already holds changes that would make the release a minor, cut a short-lived `release/X.Y.x`
+branch from the last `vX.Y.Z` tag and cherry-pick the fix (already merged to `main`) onto it,
+keeping only its own *Unreleased* changelog entry. Then follow the steps below with that branch in
+place of `main`: run `release:prep` in a PR to the release branch, and tag from it. Afterwards, in a
+`chore/` PR to `main`, move the fix's changelog entry out of *Unreleased* into the new patch's
+section, then delete the release branch. `main` keeps its version; the next minor is newer anyway.
 
 **1.0.0** is the stability commitment, not a feature count: it ships when the items above are
 ones we're prepared to keep compatible, and the installers are signed and notarized (Phase 7).
