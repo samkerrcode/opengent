@@ -3,6 +3,8 @@
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import { hostLabel, isBuiltinCall, unsandboxedCall, writtenPath } from "$features/native/native";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
+  import CommandArgs from "$features/native/CommandArgs.svelte";
+  import { commandArgs } from "$features/native/command-view";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
@@ -88,6 +90,10 @@
   // Argument/result formatting only runs when the panel is actually visible — results
   // can be tens of KB and re-stringifying them per streamed delta is wasteful.
   const argsText = $derived(open ? pretty(segment.call.arguments) : "");
+  // A `run_command` call is shown formatted (the exact command, highlighted) unless this card
+  // is switched to Raw; other tools show their JSON.
+  const command = $derived(open ? commandArgs(segment.call, nativeStore.status) : null);
+  let raw = $state(false);
   const output = $derived(open ? resultText(segment.content) : "");
 
   // "Always allow" is saved to the run's scope: the agent for agent chats, else this chat.
@@ -244,7 +250,18 @@
 
   {#if open}
     <div class="detail selectable">
-      {#if argsText && argsText !== "null"}
+      {#if command}
+        <div class="kv">
+          <div class="k-row">
+            <span class="k">Arguments</span>
+            <div class="view" role="group" aria-label="Arguments view">
+              <button type="button" aria-pressed={!raw} onclick={() => (raw = false)}>Formatted</button>
+              <button type="button" aria-pressed={raw} onclick={() => (raw = true)}>Raw</button>
+            </div>
+          </div>
+          {#if raw}<pre>{argsText}</pre>{:else}<CommandArgs args={command} />{/if}
+        </div>
+      {:else if argsText && argsText !== "null"}
         <div class="kv"><span class="k">Arguments</span><pre>{argsText}</pre></div>
       {/if}
       {#if output}
@@ -367,6 +384,29 @@
   .kv {
     display: grid;
     gap: 4px;
+  }
+  .k-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .view {
+    display: flex;
+    gap: 2px;
+  }
+  .view button {
+    padding: 1px 7px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  .view button[aria-pressed="true"] {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+  .view button:not([aria-pressed="true"]):hover {
+    color: var(--fg);
   }
   .k {
     font-size: 10.5px;

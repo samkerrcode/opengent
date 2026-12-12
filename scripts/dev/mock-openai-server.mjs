@@ -19,6 +19,9 @@
 //   show_chart from <file> [x_column] [y_column]" charts a workspace file (columns
 //   default to `x` and `y`). `create_chart`, its name in 0.3.x, is an alias.
 //   "use tool show_canvas" sends a small self-contained canvas (a tip calculator).
+//   "use tool run_command" sends a harmless multi-line bash script holding a tab, a
+//   no-break space, a bidi override, a Cyrillic look-alike and a combining stroke, for the
+//   approval view.
 //   Other tools get `{ "text": "hello from the mock …" }`.
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
@@ -59,9 +62,20 @@ const MOCK_CANVAS = `<!doctype html>
   </script>
 </body></html>`;
 
-// Arguments the mock sends for a tool call; `show_chart` and `show_canvas` get input they
-// will accept.
+// A script for the `run_command` approval view: it writes and counts one small file.
+const MOCK_COMMAND = [
+  "set -eu",
+  "cat > notes.txt <<'EOF'",
+  "\tindented with a tab",
+  "EOF",
+  'echo "lines:\u00a0$(wc -l < notes.txt)" # \u202edone',
+  "echo ex\u0430mple r\u0336m",
+].join("\n");
+
+// Arguments the mock sends for a tool call; `show_chart`, `show_canvas` and `run_command`
+// get input they will accept.
 function toolArguments(name, prompt, fallback) {
+  if (name === "run_command") return JSON.stringify({ command: MOCK_COMMAND, timeout_ms: 45000 });
   if (name === "show_canvas") return JSON.stringify({ title: "Tip calculator", html: MOCK_CANVAS });
   if (name !== "show_chart") return JSON.stringify({ text: fallback });
   const file = /use tool (?:show_chart|create_chart) from (\S+)(?: (\S+))?(?: (\S+))?/.exec(prompt);

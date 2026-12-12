@@ -102,8 +102,7 @@ pub(crate) fn parse(args: &Value) -> PathResult<Request> {
     }
     let timeout_ms = match args.get("timeout_ms") {
         None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
-        Some(v) => v
-            .as_u64()
+        Some(v) => whole_number(v)
             .filter(|n| (1..=MAX_TIMEOUT_MS).contains(n))
             .ok_or_else(|| format!("`timeout_ms` must be an integer from 1 to {MAX_TIMEOUT_MS}"))?,
     };
@@ -117,6 +116,17 @@ pub(crate) fn parse(args: &Value) -> PathResult<Request> {
         command: command.to_owned(),
         timeout: Duration::from_millis(timeout_ms),
         workdir,
+    })
+}
+
+/// A JSON number with no fractional part, however it is written: `45000`, `45000.0` and
+/// `4.5e4` are all 45000 (the app's approval card can't tell them apart, so neither does
+/// this). Negative and fractional numbers are `None`.
+fn whole_number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let f = v.as_f64()?;
+        // `u64::MAX as f64` rounds up to 2^64, so `<` keeps the cast exact.
+        (f >= 0.0 && f.fract() == 0.0 && f < u64::MAX as f64).then_some(f as u64)
     })
 }
 
@@ -296,6 +306,11 @@ mod tests {
             parse(&json!({ "command": "ls", "timeout_ms": 600000, "workdir": "@src" })).unwrap();
         assert_eq!(r.timeout, Duration::from_secs(600));
         assert_eq!(r.workdir.as_deref(), Some("@src"));
+        // A whole number written as a float is the same timeout.
+        for whole in [json!(45000.0), serde_json::from_str("4.5e4").unwrap()] {
+            let r = parse(&json!({ "command": "ls", "timeout_ms": whole })).unwrap();
+            assert_eq!(r.timeout, Duration::from_secs(45));
+        }
         for bad in [
             json!({}),
             json!({ "command": "  " }),
@@ -303,6 +318,10 @@ mod tests {
             json!({ "command": "ls", "timeout_ms": 0 }),
             json!({ "command": "ls", "timeout_ms": 600001 }),
             json!({ "command": "ls", "timeout_ms": "10" }),
+            json!({ "command": "ls", "timeout_ms": 1.5 }),
+            json!({ "command": "ls", "timeout_ms": -1000.0 }),
+            json!({ "command": "ls", "timeout_ms": 600001.0 }),
+            json!({ "command": "ls", "timeout_ms": 1e300 }),
             json!({ "command": "ls", "workdir": 1 }),
         ] {
             assert!(parse(&bad).is_err(), "accepted {bad}");
