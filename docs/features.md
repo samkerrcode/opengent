@@ -35,7 +35,7 @@ Each feature is described the same way:
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
-| | [Approvals](#approvals) | Allow once / Always allow / Deny on a card showing the arguments |
+| | [Approvals](#approvals) | Allow once / Always allow / Deny on a card showing the arguments; commands shown highlighted, exactly as they run |
 | | [Tool loading](#tool-loading) | All, on-demand (`find_tools`), or automatic |
 | [Agents](#agents) | [Agents](#agents) | Reusable role with models, instructions and its own tools |
 | | [Fallback model](#fallback-model) | A second model takes over when the first can't start |
@@ -574,6 +574,17 @@ While commands run unsandboxed, a red **Not sandboxed** badge is shown on every
 ⚒ Tools menu, and next to the switch in Settings. Without a sandbox and until you turn the
 switch on, *Run command* is listed as *not available* and isn't offered to models at all.
 With the sandbox, the switch and the badge aren't shown.
+
+A `run_command` card shows the command as it will run: real line breaks, shell highlighting
+(bash, or PowerShell on Windows) and line numbers for a script, with **Working directory**
+(the chat workspace unless the call names one) and **Timeout** below it. Characters that
+wouldn't show as themselves — tabs and other control characters, right-to-left overrides and
+other bidi controls, zero-width characters and spaces other than a plain space — are drawn as
+small boxed markers (`␉`, `U+202E`, `U+00A0`, …; hover one for its code point), and the
+command is always shown left to right in the order it runs, so it can't look different from
+what executes. **Raw** above it shows the call's arguments as JSON; **Formatted** goes back.
+The choice is per card. Very long commands (over 20,000 characters) are shown without
+highlighting, still with markers.
 
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
 `@folder/...`, checked like any native tool path). It gets a small, fixed environment:
@@ -1231,7 +1242,9 @@ remaining tool calls all require approval.
 ### Approvals
 
 **What.** When a tool set to *Ask* is called, the reply pauses on an approval card showing
-the tool, its arguments and its badge.
+the tool, its arguments and its badge. A `run_command` call shows its command formatted and
+highlighted, with a **Formatted / Raw** switch for the JSON arguments (see
+[Commands](#commands)); other tools show their arguments as JSON.
 
 **How to use.** Choose **Allow once**, **Always allow**, or **Deny**. *Always allow* is saved
 for the current chat or agent only — never to the global defaults.

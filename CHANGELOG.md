@@ -16,6 +16,13 @@ under *Unreleased*.
 
 ### Changed
 
+- **Commands**: A `run_command` card, while it waits for approval and afterwards, now shows
+  the command as it will run instead of escaped JSON: real line breaks, bash (PowerShell on
+  Windows) highlighting, line numbers for scripts, and the working directory and timeout as
+  labelled fields. Control, bidi and zero-width characters and unusual spaces are drawn as
+  visible markers, and the command is always shown in the order it runs. A **Formatted / Raw**
+  switch on the card shows the full arguments as JSON.
+
 - **Commands**: `run_command` now carries its own **Executes** badge, in violet, instead of the
   red *Destructive* one. It still means a command can change or delete files in folders it can
   write to, and its default permission is still *Ask*; *Destructive* is now only shown for MCP

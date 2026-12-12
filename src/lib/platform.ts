@@ -3,3 +3,6 @@ export const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.us
 
 /** Prefix for shortcut hints: `⌘N` on macOS, `Ctrl+N` elsewhere. */
 export const modKey = isMac ? "⌘" : "Ctrl+";
+
+/** Windows: `run_command` runs PowerShell there, bash elsewhere. */
+export const isWindows = typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
