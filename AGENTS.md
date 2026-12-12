@@ -63,7 +63,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   that pipes each connection over two named pipes (DACL: that AC SID only) to a host `Bridge`, which checks the
   client PID and connects to the proxy; the command gets egress deny, host loopback off, inbound on and
   `allowedProxyPeer` = the relay profile, so it reaches only that listener, and the proxy variables are pointed
-  at the relay's port. The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  at the relay's port. Once a command has claimed a relay, the next one is started in the
+  background (`Relay::claim`; a spare is bound to no proxy until claimed, never reused, and
+  dropped after `SPARE_IDLE`). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
   ports and the internet are refused; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
   which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect
   to a command's listener where the firewall allows its program (#167; documented limit), and lets Windows' DNS client
