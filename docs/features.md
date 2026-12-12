@@ -768,8 +768,10 @@ the next command. Other differences from macOS:
 - Ports on this computer that you allow (`localhost:<port>`) are reached only through the
   proxy, by programs that use it such as `curl`. Database clients and other programs that
   connect directly can't reach them.
-- A command that may use the network takes about a second longer to start while its relay
-  starts.
+- Starting a relay takes about two seconds, so once a command has used one, the app starts
+  the next command's relay in the background. Each relay still serves one command only; one
+  nobody uses within five minutes is stopped. The first command that may use the network
+  after the app starts, or after a pause, still waits for its relay.
 
 **Limits.**
 

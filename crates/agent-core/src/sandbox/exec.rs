@@ -424,7 +424,11 @@ pub(super) async fn run(
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let capture = capture.clone();
         let read = move || {
+            let mut first = true;
             read_chars(reader, |bytes| {
+                if std::mem::take(&mut first) {
+                    tracing::debug!(ms = started.elapsed().as_millis(), "command: first output");
+                }
                 capture.lock().expect("capture lock").push(bytes)
             });
             let _ = done_tx.send(());
@@ -448,9 +452,11 @@ pub(super) async fn run(
         },
         _ = expired(started, &limits) => Ended::Exit(Exit::TimedOut),
     };
+    tracing::debug!(ms = started.elapsed().as_millis(), "command: exited");
     // Stop whatever is left: everything on a timeout or cancellation, background processes
     // otherwise.
     tree.end(matches!(ended, Ended::Exit(Exit::TimedOut))).await;
+    tracing::debug!(ms = started.elapsed().as_millis(), "command: ended");
     let exit = match ended {
         Ended::Exit(exit) => exit,
         Ended::Cancelled => return Err("cancelled".into()),

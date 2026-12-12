@@ -23,6 +23,10 @@ under *Unreleased*.
   visible markers, and the command is always shown in the order it runs. A **Formatted / Raw**
   switch on the card shows the full arguments as JSON.
 
+- **Tools**: On Windows, a command that may use the network starts about two seconds faster:
+  once a command has used a network relay, the next command's relay is started in the
+  background. Each relay still serves only one command.
+
 - **Commands**: `run_command` now carries its own **Executes** badge, in violet, instead of the
   red *Destructive* one. It still means a command can change or delete files in folders it can
   write to, and its default permission is still *Ask*; *Destructive* is now only shown for MCP
