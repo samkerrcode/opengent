@@ -392,7 +392,8 @@ fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String)
 }
 
 /// Starts `launch` in a BaseContainer confined to `policy`. A proxied command gets a relay
-/// of its own, started while the request is checked, and its proxy variables point at it.
+/// of its own (claimed while the request is checked: usually a spare started ahead), and
+/// its proxy variables point at it.
 fn start(
     mut launch: Launch,
     policy: &SandboxPolicy,
@@ -401,8 +402,17 @@ fn start(
     if policy.network == Network::Unrestricted {
         return Err("this sandbox doesn't allow unrestricted network access".into());
     }
+    let begun = Instant::now();
     let relay = match policy.network {
-        Network::Proxy { port } => Some(std::thread::spawn(move || Relay::start(port))),
+        Network::Proxy { port } => Some(std::thread::spawn(move || {
+            let started = Instant::now();
+            let relay = Relay::claim(port);
+            tracing::debug!(
+                ms = started.elapsed().as_millis(),
+                "command sandbox: relay claimed"
+            );
+            relay
+        })),
         Network::Blocked | Network::Unrestricted => None,
     };
     let home = dirs::home_dir()
@@ -414,6 +424,11 @@ fn start(
         .map(PathBuf::from)
         .collect();
     let paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
+    tracing::debug!(
+        ms = begun.elapsed().as_millis(),
+        denied = paths.deny.len(),
+        "command sandbox: planned"
+    );
     // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
     // on the relay's port or profile name. The request spawned is checked again below, so
     // a later SDK that reads them can't run it in a weaker tier.
@@ -421,7 +436,12 @@ fn start(
         port: 1,
         profile: "opengent.commandrelay.check".into(),
     });
+    let checking = Instant::now();
     check(&request(&launch, &paths, stand_in.as_ref())?)?;
+    tracing::debug!(
+        ms = checking.elapsed().as_millis(),
+        "command sandbox: checked"
+    );
     let relay = match relay {
         Some(started) => Some(
             started
@@ -439,15 +459,26 @@ fn start(
     }
     let request = request(&launch, &paths, peer.as_ref())?;
     if peer.is_some() {
+        let checking = Instant::now();
         check(&request)?;
+        tracing::debug!(
+            ms = checking.elapsed().as_millis(),
+            "command sandbox: checked again"
+        );
     }
     let options = v1::SpawnOptions {
         telemetry: Some(v1::TelemetryConfig {
             enabled: Some(false),
         }),
     };
+    let spawning = Instant::now();
     let mut process = v1::spawn(request, options)
         .map_err(|e| format!("Windows couldn't start it in the sandbox ({e})"))?;
+    tracing::debug!(
+        ms = spawning.elapsed().as_millis(),
+        total_ms = begun.elapsed().as_millis(),
+        "command sandbox: spawned"
+    );
     for warning in process.warnings() {
         tracing::warn!(%warning, "command sandbox");
     }
@@ -1697,6 +1728,11 @@ mod tests {
         let refused: Vec<String> = report.refused.iter().map(|(t, _)| t.to_string()).collect();
         assert_eq!(refused, ["denied.test:80"]);
 
+        // The relay started for the next command, unclaimed, goes too.
+        tokio::task::spawn_blocking(relay::discard_spare)
+            .await
+            .unwrap();
+
         let packages = dirs::data_local_dir().unwrap().join("Packages");
         let mine = format!("opengent.commandrelay.{}.", std::process::id());
         let left: Vec<String> = std::fs::read_dir(packages)
@@ -1828,6 +1864,101 @@ mod tests {
             "a proxied command took a connection: {out}"
         );
         assert!(out.contains("ACCEPTED 0"), "{out}");
+    }
+
+    /// A spare relay passes nothing on until a command claims it: a command given an
+    /// unclaimed relay as its peer gets its connection closed, and nothing reaches the
+    /// proxy; once bound, the same connection reaches it. And every claim is a relay no
+    /// other command had.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_a_spare_relay_reaches_no_proxy_until_claimed() {
+        let support = host().unwrap();
+        let h = Host::new();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let relay = Relay::start().unwrap();
+        let script = format!(
+            "try {{ $c = New-Object Net.Sockets.TcpClient('127.0.0.1', {}); $s = $c.GetStream(); \
+             $s.Write([byte[]](104, 105), 0, 2); $s.ReadTimeout = 5000; \
+             'READ ' + $s.ReadByte() }} catch {{ 'FAILED' }}",
+            relay.port()
+        );
+        let run = |relay: &Relay| {
+            let launch = shell_launch(
+                &script,
+                &ShellDirs {
+                    cwd: h.workspace.clone(),
+                    home: h.workspace.join(".home"),
+                    tmp: h.workspace.join(".tmp"),
+                },
+                |name| std::env::var_os(name),
+            );
+            let policy = SandboxPolicy::for_run(&h.workspace, [], vec![h.data.clone()]);
+            let paths = Paths::plan(&policy, &[], None, support, &RealDisk).unwrap();
+            let peer = Peer {
+                port: relay.port(),
+                profile: relay.profile().to_owned(),
+            };
+            let request = request(&launch, &paths, Some(&peer)).unwrap();
+            check(&request).unwrap();
+            let process = v1::spawn(request, v1::SpawnOptions::default()).unwrap();
+            let (code, out) = run_to_end(
+                Contained {
+                    process,
+                    _relay: None,
+                },
+                MINUTE,
+            )
+            .unwrap();
+            assert_eq!(code, 0, "{out}");
+            out
+        };
+        // Whether the proxy gets a connection within `wait`.
+        let accepted = |wait: Duration| {
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                if proxy.accept().is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+
+        let out = run(&relay);
+        // Closed without a byte back.
+        assert_eq!(out.trim(), "READ -1");
+        // After the command ended: any connection would have arrived by now.
+        assert!(
+            !accepted(Duration::from_secs(2)),
+            "an unclaimed relay reached the proxy: {out}"
+        );
+
+        relay.bind(proxy.local_addr().unwrap().port());
+        let ran = std::thread::scope(|s| {
+            let reached = s.spawn(|| accepted(MINUTE));
+            let out = run(&relay);
+            (reached.join().unwrap(), out)
+        });
+        assert!(ran.0, "a claimed relay didn't reach its proxy: {}", ran.1);
+        drop(relay);
+
+        // Claims never hand out the same relay twice.
+        let port = proxy.local_addr().unwrap().port();
+        let first = Relay::claim(port).unwrap();
+        relay::discard_spare();
+        let second = Relay::claim(port).unwrap();
+        // Ready by now unless its start failed: then the third is a new one anyway.
+        std::thread::sleep(Duration::from_secs(5));
+        let third = Relay::claim(port).unwrap();
+        let profiles = [first.profile(), second.profile(), third.profile()];
+        assert!(
+            profiles[0] != profiles[1] && profiles[1] != profiles[2] && profiles[0] != profiles[2],
+            "{profiles:?}"
+        );
+        drop((first, second, third));
+        relay::discard_spare();
     }
 
     /// Opens a CONNECT tunnel to `allowed.test:{PORT}` (an echo server), sends 4 MB while

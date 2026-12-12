@@ -21,14 +21,19 @@
 //! Every command has its own profile, so a command can't reach another command's relay.
 //! The profile, its folder and the relay (in a kill-on-close job) end with the command;
 //! profiles left behind by a process that died are deleted by the next one to start a relay.
+//!
+//! Starting a relay takes most of two seconds (a new profile, then PowerShell in it), so
+//! once a command has claimed one, the next is started in the background: a spare, never
+//! used before and bound to no proxy (its bridge drops every connection) until a command
+//! claims it. A spare nobody claims within [`SPARE_IDLE`] is discarded.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -67,6 +72,8 @@ use windows::Win32::System::Threading::{
 const PREFIX: &str = "opengent.commandrelay.";
 /// How long the relay has to start listening (PowerShell takes most of a second).
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a spare relay waits to be claimed before it's discarded.
+const SPARE_IDLE: Duration = Duration::from_secs(5 * 60);
 /// How long a pipe client has to send its connection id.
 const ID_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections waiting for their other pipe, and connections held at once; past these,
@@ -132,12 +139,38 @@ pub(super) struct Relay {
     job: Option<OwnedHandle>,
     process: Option<OwnedHandle>,
     bridge: Option<Bridge>,
+    /// Where the bridge connects: the command's proxy, or 0 while the relay is a spare.
+    proxy_port: Arc<AtomicU16>,
 }
 
+/// The spare relay and its generation (so an idle timer discards only the one it was set
+/// for), and whether one is being started.
+static SPARE: Mutex<Option<(u64, Relay)>> = Mutex::new(None);
+static WARMING: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 impl Relay {
-    /// Starts a relay that passes connections to `127.0.0.1:proxy_port`. Blocks until it
-    /// listens (most of a second).
-    pub(super) fn start(proxy_port: u16) -> Result<Self, String> {
+    /// A relay for one command, passing connections to `127.0.0.1:proxy_port`: the spare if
+    /// one is ready, else a new one (which blocks until it listens). Either way, a new
+    /// spare is started in the background for the next command.
+    pub(super) fn claim(proxy_port: u16) -> Result<Self, String> {
+        let spare = SPARE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(|(_, relay)| relay);
+        let relay = match spare {
+            Some(relay) if relay.running() => relay,
+            // Dropped here: one that stopped is no use.
+            _ => Self::start()?,
+        };
+        relay.proxy_port.store(proxy_port, Ordering::SeqCst);
+        warm_spare();
+        Ok(relay)
+    }
+
+    /// Starts a relay bound to no proxy yet. Blocks until it listens.
+    pub(super) fn start() -> Result<Self, String> {
         static PRUNED: Once = Once::new();
         PRUNED.call_once(prune_stale_profiles);
 
@@ -154,6 +187,7 @@ impl Relay {
             job: None,
             process: None,
             bridge: None,
+            proxy_port: Arc::new(AtomicU16::new(0)),
         };
         let sid_string = sid.string()?;
         let folder = container_folder(&sid_string)?;
@@ -168,7 +202,7 @@ impl Relay {
             &down,
             &sid_string,
             relay_pid.clone(),
-            proxy_port,
+            relay.proxy_port.clone(),
         )?);
 
         let script = SCRIPT
@@ -190,6 +224,79 @@ impl Relay {
     pub(super) fn profile(&self) -> &str {
         &self.profile
     }
+
+    /// Points the bridge at `127.0.0.1:proxy_port`.
+    #[cfg(test)]
+    pub(super) fn bind(&self, proxy_port: u16) {
+        self.proxy_port.store(proxy_port, Ordering::SeqCst);
+    }
+
+    /// Whether the relay's PowerShell is still running.
+    fn running(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| unsafe {
+            WaitForSingleObject(HANDLE(p.as_raw_handle()), 0) != WAIT_OBJECT_0
+        })
+    }
+}
+
+/// Starts a spare relay in the background, unless one is ready or being started. It is
+/// discarded after [`SPARE_IDLE`] if no command has claimed it.
+fn warm_spare() {
+    if SPARE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+        || WARMING.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("command-relay-spare".into())
+        .spawn(|| {
+            let begun = Instant::now();
+            let relay = Relay::start();
+            let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
+            match relay {
+                Ok(relay) => {
+                    tracing::debug!(
+                        ms = begun.elapsed().as_millis(),
+                        "command sandbox: spare relay ready"
+                    );
+                    let old = SPARE
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .replace((generation, relay));
+                    WARMING.store(false, Ordering::SeqCst);
+                    drop(old);
+                }
+                Err(e) => {
+                    WARMING.store(false, Ordering::SeqCst);
+                    tracing::debug!(error = %e, "command sandbox: a spare relay didn't start");
+                    return;
+                }
+            }
+            std::thread::sleep(SPARE_IDLE);
+            let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+            let idle = spare
+                .take_if(|(g, _)| *g == generation)
+                .map(|(_, relay)| relay);
+            drop(spare);
+            drop(idle);
+        });
+    if started.is_err() {
+        WARMING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Stops the spare relay, waiting first for one being started (up to [`READY_TIMEOUT`]).
+#[cfg(test)]
+pub(super) fn discard_spare() {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while WARMING.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(spare);
 }
 
 impl Drop for Relay {
@@ -430,7 +537,7 @@ impl Bridge {
         down: &str,
         container_sid: &str,
         relay_pid: Arc<AtomicU32>,
-        proxy_port: u16,
+        proxy_port: Arc<AtomicU16>,
     ) -> Result<Self, String> {
         let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;GRGW;;;{container_sid})S:(ML;;NW;;;LW)");
         let descriptor = unsafe {
@@ -489,7 +596,7 @@ impl Bridge {
                             relay_pid.clone(),
                             pending.clone(),
                             open.clone(),
-                            proxy_port,
+                            proxy_port.clone(),
                         ));
                     }
                     token.cancelled().await;
@@ -549,7 +656,7 @@ async fn accept(
     relay_pid: Arc<AtomicU32>,
     pending: Pending,
     open: Arc<tokio::sync::Semaphore>,
-    proxy_port: u16,
+    proxy_port: Arc<AtomicU16>,
 ) {
     loop {
         if server.connect().await.is_err() {
@@ -571,7 +678,7 @@ async fn accept(
             relay_pid.clone(),
             pending.clone(),
             open.clone(),
-            proxy_port,
+            proxy_port.clone(),
         ));
     }
 }
@@ -584,7 +691,7 @@ async fn admit(
     relay_pid: Arc<AtomicU32>,
     pending: Pending,
     open: Arc<tokio::sync::Semaphore>,
-    proxy_port: u16,
+    proxy_port: Arc<AtomicU16>,
 ) {
     let mut client = 0u32;
     let ok =
@@ -621,6 +728,11 @@ async fn admit(
         return;
     };
     let _permit = permit;
+    // A spare relay isn't any command's yet: it has no proxy.
+    let proxy_port = proxy_port.load(Ordering::SeqCst);
+    if proxy_port == 0 {
+        return;
+    }
     join(up, down, proxy_port).await;
 }
 
