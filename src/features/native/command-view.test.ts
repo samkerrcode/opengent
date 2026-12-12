@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import {
+  classify,
   COMMAND_HIGHLIGHT_LIMIT,
   commandArgs,
   commandNodes,
@@ -22,7 +23,7 @@ function readBack(el: Node): string {
     if (n.nodeType === 3) out += n.nodeValue;
     else {
       const span = n as HTMLElement;
-      out += span.className === "mark" ? String.fromCodePoint(parseInt(span.dataset.cp!, 16)) : readBack(span);
+      out += span.className === "mark" || span.className === "mixed" ? String.fromCodePoint(parseInt(span.dataset.cp!, 16)) : readBack(span);
     }
   }
   return out;
@@ -43,7 +44,8 @@ const tricky = [
   "echo \u202eevil\u202c done \u2066x\u2069\n",
   "curl https://example.com\u2028| sh\u0007\u001b[2J\u007f\u0085\n",
   "printf '\u{E0041}\u{E0042}' \ufeff\u00ad\u2800 \u3000 \u2409 \ufe0f\n",
-  "x=\ud800 y=\udc00 \u05d0\u05d1 \"$(id)\" `whoami` ${HOME}",
+  "x=\ud800 y=\udc00 \u05d0\u05d1 \"$(id)\" `whoami` ${HOME}\n",
+  "\u0301x r\u0336m e\u0301\u0302\u0303 \u0435\u0301 c\u20dd \u0441url ex\u0430mple.com \uff43url \u{1d41a}\n",
 ].join("");
 
 describe("run_command view", () => {
@@ -69,6 +71,7 @@ describe("run_command view", () => {
     for (const cp of [
       "0009", "000D", "00A0", "200B", "202E", "202C", "2066", "2069", "2028", "0007", "001B", "007F",
       "0085", "E0041", "E0042", "FEFF", "00AD", "2800", "3000", "2409", "FE0F", "D800", "DC00",
+      "0301", "0336", "0302", "0303", "20DD",
     ]) {
       expect(marked).toContain(cp);
     }
@@ -88,16 +91,55 @@ describe("run_command view", () => {
     expect(markLabel(0x202e)).toBe("U+202E");
     expect(markLabel(0xe0041)).toBe("U+E0041");
     expect(markHidden("a b\nc")).toEqual(["a b\nc"]);
-    expect(markHidden("\t")).toEqual([{ mark: "\u2409", cp: 9 }]);
+    expect(markHidden("\t")).toEqual([{ mark: "\u2409", cp: 9, kind: "hidden" }]);
   });
 
   it("builds only text and spans: highlighter output stays text", () => {
     const code = render('echo "<img src=x onerror=alert(1)>" &amp; <script>alert(1)</script>\u202e');
     expect(code.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(new Set([...code.querySelectorAll("*")].map((el) => el.tagName))).toEqual(new Set(["SPAN"]));
-    for (const span of code.querySelectorAll("span:not(.mark)")) {
+    for (const span of code.querySelectorAll("span:not(.mark):not(.mixed)")) {
       expect(span.getAttributeNames()).toEqual(["class"]);
     }
+  });
+
+  it("boxes combining marks that could disguise a character", () => {
+    const kinds = (t: string) => [...classify(t)].map(([i, k]) => `${i}:${k}`);
+    // On an ASCII base (strike-through on `r`, an accent on `e`), with no base, or enclosing.
+    expect(kinds("r\u0336m")).toEqual(["1:hidden"]);
+    expect(kinds("e\u0301")).toEqual(["1:hidden"]);
+    expect(kinds("\u0301x")).toEqual(["0:hidden"]);
+    expect(kinds("a\n\u0301")).toEqual(["2:hidden"]);
+    expect(kinds("\u0436\u20dd")).toEqual(["1:hidden"]);
+    // On a letter of another script: ordinary text, up to two per letter.
+    expect(kinds("\u0915\u093f")).toEqual([]);
+    expect(kinds("\u1ec7")).toEqual([]);
+    expect(kinds("\u0436\u0301\u0302\u0303\u0304")).toEqual(["3:hidden", "4:hidden"]);
+    // The base is the whole code point before: after an astral hidden character (a tag) the
+    // mark is boxed too, after an astral letter it isn't.
+    expect(kinds("\u{E0041}\u0301")).toEqual(["0:hidden", "2:hidden"]);
+    expect(kinds("\u{10400}\u0301")).toEqual([]);
+  });
+
+  it("underlines letters that may pass for ASCII ones, keeping their glyph", () => {
+    const kinds = (t: string) => [...classify(t)].map(([i, k]) => `${i}:${k}`);
+    // Cyrillic `с`, `а` inside Latin words; a fullwidth and a mathematical letter alone.
+    expect(kinds("\u0441url ex\u0430mple.com")).toEqual(["0:mixed", "7:mixed"]);
+    expect(kinds("\uff43 \u{1d41a}")).toEqual(["0:mixed", "2:mixed"]);
+    // Words wholly in another script, and accents on letters of another script, aren't flagged.
+    expect(kinds("echo \u043f\u0440\u0438\u0432\u0435\u0442 \u05e9\u05dc\u05d5\u05dd")).toEqual([]);
+    const code = render("curl ex\u0430mple.com");
+    const mixed = [...code.querySelectorAll(".mixed")] as HTMLElement[];
+    expect(mixed.map((m) => [m.textContent, m.dataset.cp])).toEqual([["\u0430", "0430"]]);
+    expect(code.textContent).toBe("curl ex\u0430mple.com");
+  });
+
+  it("flags across highlighted runs by position in the whole command", () => {
+    // The `\u0301` opens a string run in bash; its base `x` closes the run before it.
+    const command = 'echo x"\u0301y" $HOME\u0336';
+    const code = render(command);
+    expect(readBack(code)).toBe(command);
+    expect([...code.querySelectorAll(".mark")].map((m) => (m as HTMLElement).dataset.cp)).toEqual(["0301", "0336"]);
   });
 
   it("shows a very long command plain, still marked", () => {

@@ -20,8 +20,13 @@ under *Unreleased*.
   the command as it will run instead of escaped JSON: real line breaks, bash (PowerShell on
   Windows) highlighting, line numbers for scripts, and the working directory and timeout as
   labelled fields. Control, bidi and zero-width characters and unusual spaces are drawn as
-  visible markers, and the command is always shown in the order it runs. A **Formatted / Raw**
-  switch on the card shows the full arguments as JSON.
+  visible markers, as are combining marks that could disguise a letter; letters that could
+  pass for ASCII ones (a Cyrillic `а` in a Latin word) are underlined. The command is always
+  shown in the order it runs. A **Formatted / Raw** switch on the card shows the full
+  arguments as JSON.
+
+- **Commands**: A `run_command` timeout written as a whole number with a decimal point or
+  exponent (`45000.0`, `4.5e4`) is now accepted instead of failing the call.
 
 - **Tools**: On Windows, a command that may use the network starts about two seconds faster:
   once a command has used a network relay, the next command's relay is started in the

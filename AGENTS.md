@@ -182,7 +182,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   Responses API (OpenAI type); the latter rejects requests with `store` ≠ false, item ids, strict-incompatible tools or
   altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool show_chart" sends a valid inline
   chart and "use tool show_chart from <file> [x] [y]" charts a workspace file; "use tool run_command" sends a multi-line
-  script with hidden characters (tab, no-break space, bidi override) for the approval view. Responses round trip:
+  script with hidden characters (tab, no-break space, bidi override, a Cyrillic look-alike, a combining stroke) for the
+  approval view. Responses round trip:
   `OPENGENT_TEST_OPENAI_API_KEY=x OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL=http://localhost:8787/v1
   OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_lists`
   (drop the base URL/model for real OpenAI). xAI speaks the same protocol, so its live test

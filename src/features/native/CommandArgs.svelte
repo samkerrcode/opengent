@@ -91,6 +91,12 @@
     font-style: normal;
     font-weight: 500;
   }
+  /* A letter that may pass for an ASCII one: its own glyph, underlined. */
+  .command :global(.mixed) {
+    text-decoration: underline wavy var(--warning);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 2px;
+  }
   .fields {
     display: grid;
     grid-template-columns: max-content 1fr;

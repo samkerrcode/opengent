@@ -580,9 +580,14 @@ A `run_command` card shows the command as it will run: real line breaks, shell h
 (the chat workspace unless the call names one) and **Timeout** below it. Characters that
 wouldn't show as themselves — tabs and other control characters, right-to-left overrides and
 other bidi controls, zero-width characters and spaces other than a plain space — are drawn as
-small boxed markers (`␉`, `U+202E`, `U+00A0`, …; hover one for its code point), and the
-command is always shown left to right in the order it runs, so it can't look different from
-what executes. **Raw** above it shows the call's arguments as JSON; **Formatted** goes back.
+small boxed markers (`␉`, `U+202E`, `U+00A0`, …; hover one for its code point), and so are
+combining marks that could disguise the character before them (a strike-through or accent
+on a plain letter, one with nothing before it, more than two on one letter). Letters and
+digits that could pass for plain ones — a Cyrillic `а` inside an otherwise Latin word such as
+`exаmple.com`, fullwidth or mathematical letters anywhere — keep their look but get a wavy
+underline. The command is always shown left to right in the order it runs, so it can't look
+different from what executes. A word written wholly in another script isn't flagged, nor is
+an accented letter written as one character (`é`) unless it sits in a Latin word. **Raw** above it shows the call's arguments as JSON; **Formatted** goes back.
 The choice is per card. Very long commands (over 20,000 characters) are shown without
 highlighting, still with markers.
 

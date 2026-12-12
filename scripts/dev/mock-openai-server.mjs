@@ -20,7 +20,8 @@
 //   default to `x` and `y`). `create_chart`, its name in 0.3.x, is an alias.
 //   "use tool show_canvas" sends a small self-contained canvas (a tip calculator).
 //   "use tool run_command" sends a harmless multi-line bash script holding a tab, a
-//   no-break space and a bidi override, for the approval view.
+//   no-break space, a bidi override, a Cyrillic look-alike and a combining stroke, for the
+//   approval view.
 //   Other tools get `{ "text": "hello from the mock …" }`.
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
@@ -68,6 +69,7 @@ const MOCK_COMMAND = [
   "\tindented with a tab",
   "EOF",
   'echo "lines:\u00a0$(wc -l < notes.txt)" # \u202edone',
+  "echo ex\u0430mple r\u0336m",
 ].join("\n");
 
 // Arguments the mock sends for a tool call; `show_chart`, `show_canvas` and `run_command`
