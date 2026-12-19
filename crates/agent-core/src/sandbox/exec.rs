@@ -253,6 +253,33 @@ pub fn shell_launch(
     }
 }
 
+/// For tests that don't test the shell itself: [`shell_launch`]'s environment and directories,
+/// but on Windows `cmd.exe /d /s /c` instead of Windows PowerShell, which can take seconds to
+/// start on a busy CI runner where `cmd.exe` takes milliseconds (#164). Unix keeps `bash -c`.
+///
+/// `script` is a `cmd.exe` command line on Windows. It must not contain `"`: Rust quotes the
+/// argument for the C runtime's rules, and `/s` then strips only that outer pair.
+#[cfg(test)]
+pub(super) fn quick_launch(script: &str, dirs: &ShellDirs) -> Launch {
+    #[cfg_attr(unix, allow(unused_mut))]
+    let mut launch = shell_launch(script, dirs, |name| std::env::var_os(name));
+    #[cfg(windows)]
+    {
+        assert!(
+            !script.contains('"'),
+            "a quote in a cmd test script: {script}"
+        );
+        let system_root = launch
+            .env
+            .get(std::ffi::OsStr::new("SystemRoot"))
+            .cloned()
+            .unwrap_or_else(|| r"C:\Windows".into());
+        launch.program = PathBuf::from(system_root).join(r"System32\cmd.exe");
+        launch.args = vec!["/d".into(), "/s".into(), "/c".into(), script.into()];
+    }
+    launch
+}
+
 /// The `-Command` text that runs `script` in Windows PowerShell: the script travels as UTF-8
 /// base64 inside a fixed bootstrap that decodes it and dot-sources it (same scope, and `exit`
 /// still ends the process). Not `-EncodedCommand`: with it, Windows PowerShell writes the
@@ -705,7 +732,61 @@ mod tests {
         out
     }
 
-    /// The same command in bash or PowerShell.
+    /// Runs a [`quick_launch`] script (bash, or `cmd.exe` on Windows).
+    async fn quick(command: &str, limits: Limits) -> CommandOutcome {
+        let (d, base) = dirs();
+        let out = run(
+            Confined::Launch(quick_launch(command, &d)),
+            limits,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(base);
+        out
+    }
+
+    /// How long a heartbeat test waits for its command to be ready before it gives up.
+    const READY_WITHIN: Duration = Duration::from_secs(60);
+
+    /// How many beats (about one a second) a heartbeat lasts: past `READY_WITHIN` and the
+    /// observation that follows, but finite, so a test that finds a survivor doesn't leave it
+    /// running for good.
+    const BEATS: u32 = 120;
+
+    /// A [`quick_launch`] script that starts a background process appending a line to `beat`
+    /// about once a second for `BEATS` beats, then goes on with `rest`. On Windows the beat is
+    /// a `cmd.exe` loop whose `ping` is the wait, so its writer has a child of its own.
+    fn with_beat(rest: &str) -> String {
+        if cfg!(windows) {
+            format!(
+                "start /b cmd /d /c for /l %i in (1,1,{BEATS}) do @(echo x^>^>beat^& ping -n 2 127.0.0.1 ^>NUL)& {rest}"
+            )
+        } else {
+            format!("(for i in $(seq {BEATS}); do echo x >> beat; sleep 1; done) & {rest}")
+        }
+    }
+
+    /// Whether every path in `paths` had content within `READY_WITHIN`.
+    async fn all_have_content(paths: &[&std::path::Path]) -> bool {
+        tokio::time::timeout(READY_WITHIN, async {
+            while paths.iter().any(|p| size(p) == 0) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Asserts that `beat` has stopped growing: it doesn't change over four beats.
+    async fn assert_beat_stopped(beat: &std::path::Path, what: &str) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = size(beat);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(size(beat), before, "{what}");
+    }
+
+    /// The same command for Unix (bash) or Windows (PowerShell, or `cmd.exe` for [`quick`]).
     fn pick<'a>(bash: &'a str, ps: &'a str) -> &'a str {
         if cfg!(windows) {
             ps
@@ -940,97 +1021,102 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_tree() {
         let (d, base) = dirs();
-        // A grandchild appends to `beat` about once a second for as long as it lives; the
-        // command prints `ready` once it has started it, then outlasts the timeout.
-        let beat = d.cwd.join("beat");
-        let (command, secs) = if cfg!(windows) {
-            (
-                "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','for /l %i in (0,0,1) do @(echo x>>beat & ping -n 2 127.0.0.1 >NUL)'; Write-Output ready; Start-Sleep -Seconds 600",
-                // Room for a cold PowerShell to reach `ready` before the timeout fires.
-                45,
-            )
-        } else {
-            (
-                "(while true; do echo x >> beat; sleep 1; done) & echo ready; sleep 600",
-                3,
-            )
-        };
-        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
-        let started = Instant::now();
+        // A grandchild appends to `beat` about once a second; the command writes `ready` once
+        // it has started it, then outlasts the timeout (its wait outlasts `READY_WITHIN` too).
+        // The clock is paused until both have content, so the timeout fires only once the
+        // grandchild runs, however long the shell took to start.
+        let (beat, ready) = (d.cwd.join("beat"), d.cwd.join("ready"));
+        let command = with_beat(pick(
+            "echo x > ready; sleep 120",
+            "echo x>ready& ping -n 121 127.0.0.1 >NUL",
+        ));
+        let pause = Arc::new(Pause::default());
+        let guard = pause.hold();
+        let release = tokio::spawn({
+            let (beat, ready) = (beat.clone(), ready.clone());
+            async move {
+                let in_time = all_have_content(&[&ready, &beat]).await;
+                // Released either way, so a command that wasn't ready still ends.
+                let released = Instant::now();
+                drop(guard);
+                (in_time, released)
+            }
+        });
         let out = run(
-            Confined::Launch(launch),
-            limits(secs),
+            Confined::Launch(quick_launch(&command, &d)),
+            Limits {
+                timeout: Duration::from_secs(1),
+                max_output: 1_000,
+                pause: Some(pause),
+            },
             &CancellationToken::new(),
         )
         .await
         .unwrap();
+        let returned = Instant::now();
+        let (in_time, released) = release.await.unwrap();
+        assert!(
+            in_time,
+            "the grandchild or `ready` didn't appear within {READY_WITHIN:?}: {}",
+            report(&out)
+        );
         assert_eq!(out.exit, Exit::TimedOut, "{}", report(&out));
+        // The timeout fired a second after the release (not sooner: paused time counts for
+        // nothing), and ending the tree didn't hang.
+        let after_release = returned.duration_since(released);
         assert!(
-            started.elapsed() < Duration::from_secs(secs + 15),
-            "{}",
+            after_release >= Duration::from_millis(900) && after_release < Duration::from_secs(10),
+            "timed out {after_release:?} after the release: {}",
             report(&out)
         );
-        // Without `ready`, the timeout may have fired before the grandchild existed.
-        assert!(out.output.contains("ready"), "{}", report(&out));
-        // Give the beat a moment to show up, then check it has stopped.
-        for _ in 0..30 {
-            if size(&beat) > 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(
-            size(&beat) > 0,
-            "the grandchild never ran: {}",
-            report(&out)
-        );
-        std::thread::sleep(Duration::from_secs(1));
-        let after_kill = size(&beat);
-        std::thread::sleep(Duration::from_secs(4));
-        assert_eq!(size(&beat), after_kill, "a grandchild outlived the timeout");
+        assert_beat_stopped(&beat, "a grandchild outlived the timeout").await;
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn background_processes_are_stopped_when_the_command_ends() {
         let (d, base) = dirs();
-        // The background process would write `survived` 10 s after it starts. If the run
-        // waited for it, the file would exist by the time `run` returns; if it outlived the
-        // command, it would appear later. Neither depends on how long the shell took to start.
-        let marker = d.cwd.join("survived");
-        let command = pick(
-            "(sleep 10; echo x > survived) & echo started",
-            "Start-Process -NoNewWindow -FilePath $env:ComSpec -ArgumentList '/c','ping -n 11 127.0.0.1 >NUL & echo x > survived'; Write-Output started",
-        );
-        let launch = shell_launch(command, &d, |n| std::env::var_os(n));
+        // A background process appends to `beat` about once a second, for longer than the
+        // command's timeout; the command waits (up to a minute) for its first beat, so it is
+        // known to run, then ends. If the run waited for it, it would time out instead of
+        // exiting; if it outlived the command, `beat` would keep growing. Neither depends on
+        // how long the shell took to start.
+        let beat = d.cwd.join("beat");
+        let command = with_beat(pick(
+            "for i in $(seq 600); do [ -s beat ] && break; sleep 0.1; done; echo started",
+            "(for /l %i in (1,1,60) do @if not exist beat ping -n 2 127.0.0.1 >NUL)& echo started",
+        ));
         let out = run(
-            Confined::Launch(launch),
-            finishes(),
+            Confined::Launch(quick_launch(&command, &d)),
+            Limits {
+                // Past the command's own wait for the beat, short of the beat's lifetime.
+                timeout: READY_WITHIN + Duration::from_secs(10),
+                ..finishes()
+            },
             &CancellationToken::new(),
         )
         .await
         .unwrap();
-        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
-        assert!(out.output.contains("started"), "{}", report(&out));
-        assert!(
-            !marker.exists(),
-            "the run waited for the background process: {}",
+        assert_eq!(
+            out.exit,
+            Exit::Code(0),
+            "the run waited for the background process? {}",
             report(&out)
         );
-        std::thread::sleep(Duration::from_secs(13));
+        assert!(out.output.contains("started"), "{}", report(&out));
         assert!(
-            !marker.exists(),
-            "a background process outlived the command"
+            size(&beat) > 0,
+            "the background process never ran: {}",
+            report(&out)
         );
+        assert_beat_stopped(&beat, "a background process outlived the command").await;
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn cancelling_kills_the_tree() {
         let (d, base) = dirs();
-        let launch = shell_launch(pick("sleep 30", "Start-Sleep -Seconds 30"), &d, |n| {
-            std::env::var_os(n)
-        });
+        let launch = quick_launch(pick("sleep 30", "ping -n 31 127.0.0.1 >NUL"), &d);
         let cancel = CancellationToken::new();
         let c = cancel.clone();
         tokio::spawn(async move {
@@ -1123,10 +1209,10 @@ mod tests {
 
     #[tokio::test]
     async fn long_output_keeps_head_and_tail() {
-        let out = sh(
+        let out = quick(
             pick(
                 "echo FIRST; for i in $(seq 1 20000); do echo line$i; done; echo LAST",
-                "Write-Output FIRST; 1..20000 | ForEach-Object { \"line$_\" }; Write-Output LAST",
+                "echo FIRST& (for /l %i in (1,1,20000) do @echo line%i)& echo LAST",
             ),
             Limits {
                 max_output: 2_000,

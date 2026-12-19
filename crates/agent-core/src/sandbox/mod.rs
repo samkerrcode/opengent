@@ -554,24 +554,21 @@ mod tests {
             if self.fail {
                 return Err("profile rejected".into());
             }
-            Ok(Confined::Launch(test_launch(if cfg!(windows) {
-                "Write-Output confined"
-            } else {
-                "echo confined"
-            })))
+            Ok(Confined::Launch(test_launch("echo confined")))
         }
     }
 
+    /// A quick shell command (`bash`, or `cmd.exe` on Windows: see [`exec::quick_launch`]).
+    /// These tests check the launch path's policy, not the shell.
     fn test_launch(command: &str) -> Launch {
         let dir = std::env::temp_dir();
-        shell_launch(
+        exec::quick_launch(
             command,
             &ShellDirs {
                 cwd: dir.clone(),
                 home: dir.clone(),
                 tmp: dir,
             },
-            |name| std::env::var_os(name),
         )
     }
 
@@ -588,11 +585,7 @@ mod tests {
     async fn the_launch_path_enforces_or_needs_the_opt_in() {
         let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
         let cancel = CancellationToken::new();
-        let echo = if cfg!(windows) {
-            "Write-Output plain"
-        } else {
-            "echo plain"
-        };
+        let echo = "echo plain";
 
         let null = Sandbox::with_backend(Arc::new(NullBackend));
         let e = null
@@ -669,11 +662,7 @@ mod tests {
         }
         fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
             *self.confined.lock().unwrap() += 1;
-            Ok(Confined::Launch(test_launch(if cfg!(windows) {
-                "Write-Output confined"
-            } else {
-                "echo confined"
-            })))
+            Ok(Confined::Launch(test_launch("echo confined")))
         }
     }
 
@@ -689,11 +678,7 @@ mod tests {
     async fn a_failed_check_refuses_commands_even_with_the_opt_in() {
         let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
         let cancel = CancellationToken::new();
-        let echo = if cfg!(windows) {
-            "Write-Output plain"
-        } else {
-            "echo plain"
-        };
+        let echo = "echo plain";
         let backend = Arc::new(Flaky::new(1));
         let sandbox = Sandbox::with_backend(backend.clone());
 
@@ -720,11 +705,7 @@ mod tests {
     async fn a_failed_check_is_retried_and_a_pass_is_kept() {
         let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
         let cancel = CancellationToken::new();
-        let echo = if cfg!(windows) {
-            "Write-Output plain"
-        } else {
-            "echo plain"
-        };
+        let echo = "echo plain";
         let backend = Arc::new(Flaky::new(2));
         let sandbox = Sandbox::with_recheck(backend.clone(), Duration::ZERO);
 
@@ -813,11 +794,7 @@ mod tests {
         }
         fn confine(&self, launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
             *self.seen.lock().unwrap() = Some(launch);
-            Ok(Confined::Launch(test_launch(if cfg!(windows) {
-                "Write-Output confined"
-            } else {
-                "echo confined"
-            })))
+            Ok(Confined::Launch(test_launch("echo confined")))
         }
     }
 
@@ -825,11 +802,7 @@ mod tests {
     async fn a_proxy_is_given_only_where_it_can_be_enforced() {
         let mut policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
         let cancel = CancellationToken::new();
-        let echo = if cfg!(windows) {
-            "Write-Output plain"
-        } else {
-            "echo plain"
-        };
+        let echo = "echo plain";
         let var = |launch: &Launch, name: &str| {
             launch
                 .env
@@ -891,7 +864,7 @@ mod tests {
         let ran = null
             .run(
                 test_launch(if cfg!(windows) {
-                    "Write-Output \"[$env:HTTPS_PROXY]\""
+                    "if defined HTTPS_PROXY (echo [%HTTPS_PROXY%]) else (echo [])"
                 } else {
                     "echo \"[$HTTPS_PROXY]\""
                 }),
@@ -1034,7 +1007,7 @@ mod tests {
         let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
         let sandbox = Sandbox::with_backend(Arc::new(SelfStarting));
         let both = if cfg!(windows) {
-            "Write-Output out; [Console]::Error.WriteLine('err'); exit 3"
+            "echo out& echo err 1>&2& exit 3"
         } else {
             "echo out; echo err >&2; exit 3"
         };
@@ -1054,8 +1027,10 @@ mod tests {
         );
         assert!(!out.incomplete);
 
+        // On Windows a loop inside `cmd.exe` itself: this backend kills only its own process,
+        // so a child such as `ping` would be left behind.
         let sleep = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
+            "for /l %i in (0,0,1) do @rem"
         } else {
             "sleep 30"
         };
