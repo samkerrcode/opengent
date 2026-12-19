@@ -37,6 +37,14 @@ under *Unreleased*.
 - **Commands**: A `run_command` timeout written as a whole number with a decimal point or
   exponent (`45000.0`, `4.5e4`) is now accepted instead of failing the call.
 
+### Fixed
+
+- **Commands**: On Windows, sandboxed commands no longer leave a `sandbox.{…}` folder in
+  the workspace's `.home\AppData\Local\Packages` each time they run. Their temporary files
+  now go to the workspace's `.tmp` and tools' caches to `.home\AppData\Local`, as documented.
+  Before, Windows sent both to a new folder for every command, so caches were never reused
+  (#217). Folders left by earlier versions stay until the chat is deleted.
+
 ### Security
 
 - **Tools**: On Windows, commands can no longer change git's hooks or configuration in the

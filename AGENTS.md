@@ -51,7 +51,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   would be granted; probe checks a deny-all profile stops a command and a canary policy holds). Windows
   (`native-sandbox` feature, default): `mxc` (BaseContainer through `mxc-sdk`; every request is checked with
   `v1::probe` and refused unless it runs in a BaseContainer with no host ACL changes; folders beside the way to a
-  grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d).
+  grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d;
+  Windows points a container's `TEMP`/`TMP`/`LOCALAPPDATA` at a `Packages\sandbox.{guid}` folder it makes under the
+  launch's `LOCALAPPDATA`: `shell_launch`'s script sets them back and `mxc::ContainerFolders` removes the folder after, #217).
   Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
   Network: `network` (domain rules `DomainRule`/`normalize_domains`, `is_public`) and `proxy` (one loopback HTTP

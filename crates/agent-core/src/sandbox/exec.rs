@@ -232,7 +232,8 @@ pub fn shell_launch(
         for name in ["TEMP", "TMP"] {
             env.insert(name.into(), tmp.clone().into_os_string());
         }
-        let bootstrap = ps_bootstrap(&format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"));
+        let restore = ps_restore_dirs(&env);
+        let bootstrap = ps_bootstrap(&format!("{restore}{PS_PRELUDE}{command}{PS_EPILOGUE}"));
         Launch {
             program: PathBuf::from(system_root)
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
@@ -297,6 +298,39 @@ pub(super) fn ps_bootstrap(script: &str) -> String {
         ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(\
          [Convert]::FromBase64String('{encoded}'))))"
     )
+}
+
+/// Lines that set `TEMP`, `TMP` and `LOCALAPPDATA` back to their values in `env`. Starting a BaseContainer
+/// (the Windows sandbox) points them at a folder of the container's own in
+/// `LOCALAPPDATA\Packages`, a new one for every command and removed after it (#217), so
+/// without these the command's temporary files and tools' caches would go there and not to
+/// the workspace's `.tmp` and `.home`. Its child processes inherit the shell's values. A
+/// value that isn't valid Unicode is left alone (the sandbox refuses such an environment).
+#[cfg(windows)]
+fn ps_restore_dirs(env: &BTreeMap<OsString, OsString>) -> String {
+    let mut lines = String::new();
+    for name in ["TEMP", "TMP", "LOCALAPPDATA"] {
+        if let Some(value) = env.get(std::ffi::OsStr::new(name)).and_then(|v| v.to_str()) {
+            lines.push_str(&format!("$env:{name} = {}\n", ps_literal(value)));
+        }
+    }
+    lines
+}
+
+/// `s` as a PowerShell single-quoted string. PowerShell also ends one at the typographic
+/// single quotes, so each of them is doubled too.
+#[cfg(windows)]
+fn ps_literal(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Windows PowerShell's system module folders, as its own default lists them.
@@ -954,6 +988,41 @@ mod tests {
         assert_eq!(lines[0], shown(&d.cwd), "{}", out.output);
         assert!(lines.contains(&shown(&d.home).as_str()), "{}", out.output);
         assert!(lines.contains(&shown(&d.tmp).as_str()), "{}", out.output);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The script sets `TEMP`, `TMP` and `LOCALAPPDATA` itself (a container's start changes
+    /// them): quotes in their paths, typographic ones included, survive the quoting.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_shell_sets_its_folders_back_with_any_quotes_in_them() {
+        assert_eq!(ps_literal("a'b\u{2019}c"), "'a''b\u{2019}\u{2019}c'");
+        let (mut d, base) = dirs();
+        d.tmp = base.join("it's \u{2018}t\u{2019}");
+        d.home = base.join("\u{201A}h\u{201B}");
+        std::fs::create_dir_all(&d.tmp).unwrap();
+        std::fs::create_dir_all(&d.home).unwrap();
+        let mut launch = shell_launch("$env:TEMP; $env:TMP; $env:LOCALAPPDATA", &d, |n| {
+            std::env::var_os(n)
+        });
+        // What a container's start does.
+        for name in ["TEMP", "TMP", "LOCALAPPDATA"] {
+            launch
+                .env
+                .insert(name.into(), base.join("elsewhere").into());
+        }
+        let out = run(
+            Confined::Launch(launch),
+            finishes(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        let tmp = plain(&d.tmp).display().to_string();
+        let local = plain(&d.home).join(r"AppData\Local").display().to_string();
+        let lines: Vec<&str> = out.output.lines().map(str::trim).collect();
+        assert_eq!(lines, [&tmp, &tmp, &local], "{}", report(&out));
         let _ = std::fs::remove_dir_all(base);
     }
 
