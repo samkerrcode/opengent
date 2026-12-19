@@ -191,8 +191,10 @@ impl Roots {
     /// `name` is resolved by the workspace branch of [`Roots::resolve`], so the same
     /// containment rules apply and nothing outside the workspace is looked at or named.
     fn workspace_hint(&self, name: &str, rest: &[&str]) -> Option<String> {
-        // `@@x` would come back here as an alias; `@` alone names the workspace root.
-        if name.is_empty() || name.starts_with('@') {
+        // Only a plain workspace name is looked up, never another alias: `@@x` would come
+        // back here as `@x`, and `lexical` trims, so `@ @x` would too (and `@ inputs` must not
+        // be answered for `inputs`). `@` alone names the workspace root.
+        if name.is_empty() || name != name.trim() || name.starts_with('@') {
             return None;
         }
         let found = self.resolve(name, Access::Read).ok()?;
@@ -200,20 +202,25 @@ impl Roots {
             return None;
         }
         let meta = std::fs::metadata(&found.path).ok()?;
-        Some(if meta.is_dir() {
+        if meta.is_dir() {
             let mut path = vec![found.display.as_str()];
             path.extend(rest);
-            format!(
+            Some(format!(
                 ". `{}/` is a folder in the workspace: use `{}` (no `@`)",
                 found.display,
                 path.join("/")
-            )
-        } else {
-            format!(
+            ))
+        } else if meta.is_file() && rest.is_empty() {
+            Some(format!(
                 ". `{0}` is a file in the workspace: use `{0}` (no `@`)",
                 found.display
-            )
-        })
+            ))
+        } else {
+            // `@a.txt/out.csv` gets no hint: `a.txt` alone would drop part of the path and
+            // could steer a write onto an unrelated file. Sockets, FIFOs and the like aren't
+            // files the tools can use.
+            None
+        }
     }
 }
 
@@ -434,6 +441,48 @@ pub(crate) mod tests {
             .resolve("@away/secret.txt", Access::Read)
             .unwrap_err();
         assert_eq!(e, "unknown folder `@away`; granted: @ro, @rw");
+    }
+
+    #[test]
+    fn workspace_hint_only_when_it_keeps_the_whole_path() {
+        let t = tree();
+        // A file with more path after it: no hint, so a retry can't land on `a.txt`.
+        for input in ["@a.txt/output.csv", "@a.txt/x/y"] {
+            let e = t.roots.resolve(input, Access::Write).unwrap_err();
+            assert_eq!(e, "unknown folder `@a.txt`; granted: @ro, @rw", "{input}");
+        }
+        // Bare `@` and a name with stray spaces: unchanged.
+        let e = t.roots.resolve("@", Access::Read).unwrap_err();
+        assert_eq!(e, "unknown folder `@`; granted: @ro, @rw");
+        let e = t.roots.resolve("@ sub/x", Access::Read).unwrap_err();
+        assert_eq!(e, "unknown folder `@ sub`; granted: @ro, @rw");
+    }
+
+    #[test]
+    fn a_granted_alias_wins_over_a_workspace_entry_of_the_same_name() {
+        let t = tree();
+        std::fs::create_dir_all(t.base.join("ws/ro")).unwrap();
+        let r = t.roots.resolve("@ro/r.txt", Access::Read).unwrap();
+        assert_eq!(r.path, t.base.join("ro/r.txt"));
+        assert_eq!(r.display, "@ro/r.txt");
+        let r = t.roots.resolve("ro", Access::Read).unwrap();
+        assert_eq!(
+            r.path,
+            t.base.join("ws/ro"),
+            "without `@` it's the workspace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_hint_skips_entries_that_are_not_files_or_folders() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tree();
+        let fifo = t.base.join("ws/pipe");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let e = t.roots.resolve("@pipe", Access::Read).unwrap_err();
+        assert_eq!(e, "unknown folder `@pipe`; granted: @ro, @rw");
     }
 
     #[test]
