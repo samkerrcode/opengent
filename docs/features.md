@@ -550,7 +550,8 @@ is checked when a path is used, so a folder another program swaps for a symlink 
 very moment is a remaining edge case. In a granted folder, nothing inside a `.git` folder
 can be written (in any letter case, and the other spellings git treats as `.git`): git runs
 its hooks and configured commands outside any sandbox. Reading works; the workspace has no
-such limit. This holds for the file tools; on Windows, commands can still write there (see
+such limit. This holds for the file tools; commands are held to a similar rule by the
+sandbox, which on Windows protects only the repositories it finds (see
 [Commands](#commands), *Limits*).
 
 ### Commands
@@ -715,7 +716,7 @@ everything" and allow only:
 | | Allowed |
 |---|---|
 | Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
-| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — git's configuration and hooks in them included, unlike on macOS (see below) |
+| Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except the configuration and hooks of the git repositories found there (see below) |
 | Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
 | Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
 | Other | No clipboard, no typing or clicking into other windows |
@@ -742,7 +743,9 @@ failed has no `run_command`; the next one does. A check that passed holds until 
 quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
 (see below), with data going both ways, and can reach neither another service on this
 computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
-reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
+reason is logged. And it checks that git's configuration can be protected (see below) in a
+test repository; if not, a command with a read-write folder that holds a repository is refused
+(grant that folder read-only instead), and the reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while
 they run, and the app never allows that — such a command is refused, not run another way.
 The SDK's telemetry is turned off for every command.
@@ -770,6 +773,42 @@ is hidden only as well as the folder it points to). About 500 folders are hidden
 those in your home folder and the app's data folder first: past that (with very many chats,
 or a granted folder that sits beside hundreds of others) the names in the rest become
 listable.
+
+**Git repositories in granted folders.** For the same reason as on macOS (see [The macOS
+sandbox](#the-macos-sandbox)), a command can't change what git runs or reads its settings
+from in a repository in a folder you granted read-write. Windows' sandbox has rules only for
+paths, not for names, so before each command the app looks through each read-write folder
+for repositories: `.git` folders and `.git` files (a submodule's or linked worktree's), up
+to 8 folders deep, 5,000 folders and 256 repositories (submodules and linked worktrees
+included) per command, without entering `node_modules`, `target`, `.venv`, `venv`,
+`__pycache__`, `.tox`, `.gradle`, `.next`, `bower_components`, `AppData`, `.cache`,
+`.cargo`, `.rustup`, `.npm`, `.nuget` or `.m2`. In each repository's git folder,
+and in those of its submodules and linked worktrees, the command can't change `config`,
+`config.worktree`, `commondir`, `hooks`, `info` (`info/exclude` included) or what's in
+`modules` and `worktrees` beyond the submodules' and worktrees' own working files, nor any
+`.git` file. Each git folder is kept open until the command ends, so it can't be renamed or
+removed — nor can a folder that holds it: renaming or moving a project folder with a
+repository in it fails while a command runs. These hold however a path is spelled (any letter
+case, the short name `GIT~1`, trailing dots or spaces, an alternate data stream such as
+`config:x`) and through a junction, symbolic link or hard link. An entry that didn't exist
+when the command started (`commondir`, say, or a new submodule's folder) can't be stopped from
+being created. When the command ends, the app tries to move any that now exist aside to
+`<name>.blocked` (or `<name>.blocked-2` and so on; it never replaces a file), where git doesn't
+read them, and the command's result lists each one and where it went. If one can't be moved
+(another program has it open, say), the result says so instead and asks you to remove it
+before you run git in that folder. The app can't tell who made such an entry: if you (or your
+editor) add a submodule, linked worktree, hooks folder or the like to that repository while a
+command is running, it's moved aside too — move it back from `<name>.blocked` once the command
+has ended. If you stop the run while a command is running, its result isn't shown; what was
+moved aside is still recorded in the app's log. Common git operations still work there: `git
+add`, `commit`, `switch`, `merge`, `rebase`, `stash` and branches named `config`, also in
+submodules and linked worktrees. Refused there, as on macOS: `git config`,
+`git remote add`, `git submodule add`, `git worktree add` and `prune`, and `git push -u` or
+`git branch -u` — run those yourself. Unlike macOS, a command can create a repository in a
+granted folder (`git init`, `git clone`); it's protected from the next command on, but
+whatever the command put in it stays (see *Limits* under [Commands](#commands)). Looking
+through a folder with many subfolders adds up to a few tenths of a second to each command's
+start (about 0.3 seconds for a whole home folder).
 
 **Network on Windows.** Windows' sandbox can't let a command connect to just one port on
 this computer: once local connections are open, all of them are. So the app starts a small
@@ -820,11 +859,16 @@ gui/<your user id>` lists the services running in your session. `PATH` is the ap
 started from Finder, that is the system default, so programs installed elsewhere (such as
 Homebrew's) need their full path.
 
-On Windows, git's configuration in read-write granted folders is **not** protected: a
-command can write a repository's `.git/config` and `.git/hooks` there, or create a new
-repository, and git runs those hooks and configured commands as you, outside any sandbox, the
-next time you, your shell prompt or your editor runs `git` in that folder. The file tools
-refuse writes inside `.git` on every platform, but commands don't. Grant a repository
+On Windows, git's configuration in read-write granted folders is protected only in the
+repositories found when each command starts (see [The Windows
+sandbox](#the-windows-sandbox)). Not protected: a repository a command creates there (with
+`git init`, `git clone` or by hand — its hooks and configuration are the command's, and stay
+after it ends), one deeper than 8 folders, in a skipped folder (such as `node_modules`) or
+past the 5,000-folder limit; and an entry that didn't exist when a command started (such as
+`.git/commondir`), from the moment the command creates it until it ends and the app moves it
+aside — git run in that folder meanwhile, by you, your shell prompt or your editor, would use
+it — and one the app couldn't move aside, until you remove it (the result says which). The
+file tools refuse writes inside `.git` on every platform. Grant a repository
 read-only unless a command needs to change it, and keep **Run command** on *Ask* in a
 read-write one so you see each command first.
 
@@ -842,8 +886,10 @@ a Mac OS Extended (HFS+) volume, which ignores some invisible characters in name
 command may be able to make a folder git reads as `.git`; APFS, the default since macOS
 10.13, doesn't. Files your tools load from a project (`.envrc`, `.vscode/tasks.json`,
 `package.json` scripts, a `Makefile`) can be changed like any other file; they show up in
-`git diff`. On Windows, git's configuration isn't protected yet. Review what a model changed
-before you run a project's tools, and look out for new folders you didn't expect.
+`git diff`. The same holds on Windows, where a folder laid out as a bare repository, hooks kept
+outside `.git` and an unfinished rebase's to-do list aren't protected either. Review what a
+model changed before you run a project's tools, and look out for new folders you didn't
+expect.
 
 ### Network for commands
 

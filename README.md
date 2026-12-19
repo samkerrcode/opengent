@@ -233,9 +233,10 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
     then also lets them look up any domain name (DNS), and devices on a private network can
     reach a server a command starts if Windows Firewall allows it;
   - commands can read the registry and `ProgramData`
-    ([#145](https://github.com/samkerrcode/opengent/issues/145)), and can write git hooks and
-    configuration in read-write granted folders
-    ([#182](https://github.com/samkerrcode/opengent/issues/182)) — grant repositories read-only
+    ([#145](https://github.com/samkerrcode/opengent/issues/145));
+  - git hooks and configuration in read-write granted folders are protected only in the
+    repositories found when each command starts, not in one a command creates
+    ([#183](https://github.com/samkerrcode/opengent/issues/183)) — grant repositories read-only
     unless a command needs to change them.
 
   See [the Windows sandbox](docs/features.md#the-windows-sandbox) for details.

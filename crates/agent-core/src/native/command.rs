@@ -245,6 +245,9 @@ pub(crate) fn format(ran: &Ran, timeout: Duration, network: Option<&Report>) -> 
              held its output open; anything it printed afterwards is missing.]",
         );
     }
+    for note in &o.notes {
+        notes.push_str(&format!("\n[{note}]"));
+    }
     // A model that takes a denial for a wrong path keeps probing; say what it is.
     if ran.enforced && denied(&o.output) {
         let network = if network.is_some() {
@@ -369,6 +372,7 @@ mod tests {
                 omitted: 0,
                 incomplete: false,
                 elapsed: Duration::from_millis(1200),
+                notes: Vec::new(),
             },
             enforced: false,
         }
@@ -398,6 +402,23 @@ mod tests {
         let mut fine = ran(Exit::Code(0), "ok");
         fine.enforced = true;
         assert!(!format(&fine, t, None).unwrap().contains("sandbox"));
+    }
+
+    #[test]
+    fn the_sandboxs_notes_follow_the_output() {
+        let t = Duration::from_secs(30);
+        let mut r = ran(Exit::Code(0), "done");
+        r.outcome.notes = vec!["Moved aside: a".into(), "Moved aside: b".into()];
+        let text = format(&r, t, None).unwrap();
+        assert!(
+            text.ends_with("done\n[Moved aside: a]\n[Moved aside: b]"),
+            "{text}"
+        );
+        // A timeout keeps them too.
+        r.outcome.exit = Exit::TimedOut;
+        assert!(format(&r, t, None)
+            .unwrap_err()
+            .contains("[Moved aside: b]"));
     }
 
     #[test]

@@ -107,6 +107,8 @@ mxc-sdk = { version = "=1.0.1", default-features = false, optional = true }
 # WinRT: PDF rendering (`native-pdf`), plus the OS version and IANA time zone for the
 # model's environment context (`Globalization`, `System_Profile`). `Win32_System_Threading`:
 # the `CREATE_NO_WINDOW` flag for `run_command` (already enabled through process-wrap).
+# `Win32_Storage_FileSystem`: a rename that never replaces (`MoveFileExW`), for the Windows
+# sandbox's git guard.
 windows = { version = "=0.62.2", features = [
     "Data_Pdf",
     "Foundation",
@@ -115,6 +117,7 @@ windows = { version = "=0.62.2", features = [
     "Storage_Streams",
     "System_Profile",
     "UI",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_System_WinRT",
 ] }

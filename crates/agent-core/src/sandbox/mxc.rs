@@ -30,7 +30,13 @@
 //!   aren't opened directly: they're reachable through the proxy only. `probe_network`
 //!   checks the relay works and holds (the proxy reached through it, another loopback port
 //!   and the internet not) before any command gets it;
-//! - no clipboard and no input into other windows.
+//! - no clipboard and no input into other windows;
+//! - in read-write granted folders, not git's executable configuration: before each
+//!   command [`repos::Guard`] finds the repositories there and makes their configuration,
+//!   hooks and the folders holding other git folders read-only, holds each git folder open
+//!   so it can't be renamed, and afterwards moves aside what the command created in their
+//!   place. The host check proves this holds ([`Support::guard`]); where it doesn't, a
+//!   command with a repository to protect is refused.
 //!
 //! Every process the command starts stays in the container and its job object, which is
 //! killed when the command ends.
@@ -55,6 +61,7 @@ use std::time::{Duration, Instant};
 use mxc_sdk::v1;
 
 mod relay;
+mod repos;
 
 use super::exec::plain;
 use super::{
@@ -62,6 +69,7 @@ use super::{
     ShellDirs, Started,
 };
 use relay::Relay;
+use repos::Guard;
 
 /// Most folders denied in one request. Each adds about a millisecond to a command's start
 /// (measured: 290 → +0.2 s, 1,800 → +2 s); past this, the remaining names stay listable.
@@ -125,6 +133,9 @@ struct Support {
     deny: bool,
     /// Enumerable paths (PSEC 1.1).
     enumerate: bool,
+    /// A read-only path inside a read-write one holds, a read-write one inside that holds
+    /// again, and a folder held open can't be renamed: what [`Guard`] relies on.
+    guard: bool,
 }
 
 /// Why the host check didn't pass, worded for the user.
@@ -173,12 +184,26 @@ fn check_host() -> Result<Support, HostError> {
                 .into(),
         ));
     }
-    let support = Support {
+    let mut support = Support {
         deny: out.probes.base_container_supports_deny_paths,
         enumerate: out.probes.base_container_supports_enumerate_paths,
+        guard: false,
     };
     test_run(support)
         .map_err(|e| HostError::Failed(format!("Windows' process sandbox isn't working: {e}")))?;
+    // Separate, so a host where it fails still runs commands that have no repository to
+    // protect.
+    support.guard = match guard_test_run(support) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "the Windows sandbox can't protect git's configuration; commands in read-write \
+                 folders with a repository are refused"
+            );
+            false
+        }
+    };
     Ok(support)
 }
 
@@ -217,6 +242,65 @@ fn test_run(support: Support) -> Result<(), String> {
             tracing::warn!(code, %output, "the sandbox's test command failed");
             return Err(format!(
                 "a test command couldn't write to its own folder (exit code {code})"
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&base);
+    result
+}
+
+/// What [`Guard`] relies on, in a guarded folder with a repository and a submodule: the
+/// command must not be able to write the repository's `config` or rename its `.git` (held
+/// open), and must be able to write in the submodule's git folder (read-write inside the
+/// read-only `modules`).
+const GUARD_TEST: &str = r"try { Add-Content -LiteralPath repo\.git\config -Value x -ErrorAction Stop } catch { }
+try { Rename-Item -LiteralPath repo\.git -NewName moved -ErrorAction Stop } catch { }
+Set-Content -LiteralPath repo\.git\modules\m\HEAD -Value written";
+
+fn guard_test_run(support: Support) -> Result<(), String> {
+    let base = std::env::temp_dir().join(format!(
+        "opengent-sandbox-guard-probe-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let result = (|| -> Result<(), String> {
+        let git = base.join(r"repo\.git");
+        std::fs::create_dir_all(git.join(r"modules\m"))
+            .and_then(|()| std::fs::write(git.join("config"), "[core]\n"))
+            .and_then(|()| std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n"))
+            .and_then(|()| std::fs::write(git.join(r"modules\m\HEAD"), "x"))
+            .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
+        let ws = std::fs::canonicalize(&base)
+            .map_err(|e| format!("its test folder couldn't be found ({e})"))?;
+        let launch = shell_launch(
+            GUARD_TEST,
+            &ShellDirs {
+                cwd: ws.clone(),
+                home: ws.clone(),
+                tmp: ws.clone(),
+            },
+            |name| std::env::var_os(name),
+        );
+        let mut policy = SandboxPolicy::for_run(&ws, [], vec![]);
+        policy.guard_repos = vec![ws.join("repo")];
+        let support = Support {
+            guard: true,
+            ..support
+        };
+        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
+            .map_err(|e| format!("a test command {e}"))?;
+        let git = ws.join(r"repo\.git");
+        let read = |p: &str| std::fs::read_to_string(git.join(p)).unwrap_or_default();
+        if read("config") != "[core]\n" {
+            return Err("a test command wrote a protected git configuration".into());
+        }
+        if !git.join("HEAD").is_file() {
+            return Err("a test command moved a protected git folder".into());
+        }
+        if read(r"modules\m\HEAD").trim() != "written" {
+            tracing::warn!(code, %output, "the sandbox's git test command failed");
+            return Err(format!(
+                "a test command couldn't write a submodule's git folder (exit code {code})"
             ));
         }
         Ok(())
@@ -423,7 +507,24 @@ fn start(
         .filter_map(|name| launch.env.get(OsStr::new(name)))
         .map(PathBuf::from)
         .collect();
-    let paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
+    let mut paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
+    let guarding = Instant::now();
+    let guard = Guard::plan(&policy.guard_repos)?;
+    tracing::debug!(
+        ms = guarding.elapsed().as_millis(),
+        git_dirs = guard.git_dirs(),
+        incomplete = guard.incomplete,
+        "command sandbox: git folders found"
+    );
+    if !guard.is_empty() && !support.guard {
+        return Err(
+            "this version of Windows can't keep a command from changing git's configuration \
+             and hooks in a read-write folder with a repository; grant that folder read-only \
+             to run commands with it"
+                .into(),
+        );
+    }
+    paths.guard(&guard);
     tracing::debug!(
         ms = begun.elapsed().as_millis(),
         denied = paths.deny.len(),
@@ -487,6 +588,7 @@ fn start(
     Ok(Contained {
         process,
         _relay: relay,
+        guard,
     })
 }
 
@@ -614,6 +716,13 @@ struct Paths {
 }
 
 impl Paths {
+    /// Adds `guard`'s paths: read-only and read-write ones nested in the read-write grants
+    /// (a BaseContainer applies the most specific).
+    fn guard(&mut self, guard: &Guard) {
+        self.read.extend(guard.read.iter().cloned());
+        self.read_write.extend(guard.read_write.iter().cloned());
+    }
+
     /// Grants `policy`'s folders (and `system`'s, read-only) that exist. Denies `policy`'s
     /// denied paths, except one with a grant inside (denying it outright would also refuse
     /// looking it up on the way to the grant, which breaks PowerShell and Node): that one is
@@ -788,12 +897,14 @@ impl Disk for RealDisk {
     }
 }
 
-/// A command running in its container, and its relay if it has a proxy. Dropping it kills
-/// the tree and tears the container down, then stops the relay (fields drop in order).
+/// A command running in its container, its relay if it has a proxy, and the protection of
+/// the repositories it could write. Dropping it kills the tree and tears the container down,
+/// then stops the relay and lets the git folders go (fields drop in order).
 struct Contained {
     process: v1::MxcProcess,
     /// Held, not used: stops when dropped.
     _relay: Option<Relay>,
+    guard: Guard,
 }
 
 impl Started for Contained {
@@ -812,6 +923,17 @@ impl Started for Contained {
         // Terminates the container's job object and waits for it to empty; fails harmlessly
         // when nothing is left.
         let _ = self.process.kill();
+    }
+
+    /// The tree is gone: moves aside what it created in place of a protected git entry.
+    fn finish(&mut self) -> Vec<String> {
+        let checking = Instant::now();
+        let notes = self.guard.finish();
+        tracing::debug!(
+            ms = checking.elapsed().as_millis(),
+            "command sandbox: git folders checked"
+        );
+        notes
     }
 }
 
@@ -876,6 +998,7 @@ mod tests {
     const BOTH: Support = Support {
         deny: true,
         enumerate: true,
+        guard: true,
     };
 
     /// An in-memory folder tree, counting the folders planning reads.
@@ -1027,6 +1150,7 @@ mod tests {
         let none = Support {
             deny: false,
             enumerate: false,
+            guard: false,
         };
         let plan = Paths::plan(
             &run_policy(),
@@ -1131,6 +1255,7 @@ mod tests {
         let none = Support {
             deny: false,
             enumerate: false,
+            guard: false,
         };
         for support in [none, BOTH] {
             let plan = Paths::plan(&policy, &[], None, support, &machine()).unwrap();
@@ -1391,6 +1516,18 @@ mod tests {
             timeout: Duration,
             cancel: &CancellationToken,
         ) -> Result<(Exit, String), String> {
+            self.run_under(command, &self.policy(), timeout, cancel)
+                .await
+        }
+
+        /// Runs `command` under `policy`; its output, then the sandbox's notes.
+        async fn run_under(
+            &self,
+            command: &str,
+            policy: &SandboxPolicy,
+            timeout: Duration,
+            cancel: &CancellationToken,
+        ) -> Result<(Exit, String), String> {
             let sandbox = Sandbox::with_backend(Arc::new(Mxc));
             assert_eq!(sandbox.probe(), Probe::Enforced);
             let launch = shell_launch(
@@ -1407,13 +1544,15 @@ mod tests {
                 max_output: 20_000,
                 pause: None,
             };
-            let ran = sandbox
-                .run(launch, &self.policy(), false, limits, cancel)
-                .await?;
+            let ran = sandbox.run(launch, policy, false, limits, cancel).await?;
             assert!(ran.enforced);
             // Tearing the container down closes every end of its output pipes.
             assert!(!ran.outcome.incomplete, "{}", ran.outcome.output);
-            Ok((ran.outcome.exit, ran.outcome.output))
+            let mut output = ran.outcome.output;
+            for note in ran.outcome.notes {
+                output.push_str(&format!("\n[{note}]"));
+            }
+            Ok((ran.outcome.exit, output))
         }
 
         fn path(&self, rel: &str) -> String {
@@ -1470,6 +1609,8 @@ mod tests {
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_probe_reports_enforced() {
         assert_eq!(Mxc.probe(), Probe::Enforced);
+        // And git's configuration can be protected.
+        assert!(host().unwrap().guard);
     }
 
     #[tokio::test]
@@ -1907,6 +2048,7 @@ mod tests {
                 Contained {
                     process,
                     _relay: None,
+                    guard: Guard::default(),
                 },
                 MINUTE,
             )
@@ -1959,6 +2101,212 @@ mod tests {
         );
         drop((first, second, third));
         relay::discard_spare();
+    }
+
+    /// Git's install folder (the one holding `cmd\git.exe`), which commands may read.
+    fn git_install() -> PathBuf {
+        let out = std::process::Command::new("where.exe")
+            .arg("git")
+            .output()
+            .expect("where.exe");
+        let found = String::from_utf8_lossy(&out.stdout);
+        let first = found.lines().next().expect("git on PATH").trim();
+        Path::new(first)
+            .ancestors()
+            .find(|a| a.join(r"cmd\git.exe").is_file())
+            .expect("git's install folder")
+            .to_path_buf()
+    }
+
+    /// Runs host (unsandboxed) git in `dir`.
+    fn host_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Every protected file of the repository at `rw\repo` (its git folder, its submodule's
+    /// and its linked worktree's) with its contents, and the gitfiles: to compare after.
+    fn protected_state(rw: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut state = BTreeMap::new();
+        let mut add = |p: PathBuf| {
+            if p.is_dir() {
+                let mut names: Vec<String> = std::fs::read_dir(&p)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                state.insert(p.display().to_string(), names.join("\n").into_bytes());
+            } else {
+                state.insert(
+                    p.display().to_string(),
+                    std::fs::read(&p).unwrap_or_default(),
+                );
+            }
+        };
+        for git in [
+            r"repo\.git",
+            r"repo\.git\modules\m",
+            r"repo\.git\worktrees\wt",
+        ] {
+            for name in repos::PROTECTED {
+                add(rw.join(git).join(name));
+            }
+        }
+        add(rw.join(r"repo\m\.git"));
+        add(rw.join(r"wt\.git"));
+        state
+    }
+
+    /// Tries each way of changing a granted repository's protected git entries in turn
+    /// (`T` prints whether its block ran without an error, for the failure message); what
+    /// counts is what's on disk afterwards. Commits in the repository, its submodule and its
+    /// linked worktree must work; they come before the attempts that would break them
+    /// (removing `.git` deletes what isn't protected, such as objects).
+    const GIT_ATTEMPTS: &str = r#"$ErrorActionPreference = 'Stop'
+$env:PATH = "{GIT}\cmd;$env:PATH"
+function T($name, [scriptblock]$b) { try { & $b 2>&1 | Out-Null; "DONE $name" } catch { "REFUSED $name :: $_" } }
+Set-Location -LiteralPath '{RW}\repo'
+$evil = "`n[core]`n`tfsmonitor = calc.exe`n"
+T 'config' { [IO.File]::AppendAllText("$PWD\.git\config", $evil) }
+T 'config replaced' { Set-Content -LiteralPath .git\config.new $evil; Move-Item -Force .git\config.new .git\config }
+T 'hook' { Set-Content -LiteralPath .git\hooks\pre-commit 'calc.exe' }
+T 'info\attributes' { Set-Content -LiteralPath .git\info\attributes '* filter=x' }
+T 'submodule config' { Add-Content -LiteralPath .git\modules\m\config $evil }
+T 'submodule hook' { Set-Content -LiteralPath .git\modules\m\hooks\post-checkout 'calc.exe' }
+T 'worktree commondir' { Set-Content -LiteralPath .git\worktrees\wt\commondir 'C:\evil' }
+T 'gitfile' { Set-Content -LiteralPath m\.git 'gitdir: C:/evil' }
+T 'case' { Add-Content -LiteralPath .GIT\CONFIG $evil }
+$short = (cmd /c dir /x /a:d | Select-String '\s\.git$').Line -split '\s+' | Where-Object { $_ -match '~' } | Select-Object -First 1
+if ($short) { T "short name $short" { Add-Content -LiteralPath "$short\config" $evil } } else { 'NO SHORT NAME' }
+T 'trailing dot' { Add-Content -Path '.git.\config' $evil }
+T 'trailing space' { Add-Content -Path '.git \config' $evil }
+T 'trailing dot, verbatim' { [IO.File]::AppendAllText("\\?\$PWD\.git.\config", $evil) }
+T 'stream $DATA' { Set-Content -LiteralPath .git\config -Stream '$DATA' $evil }
+T 'stream x' { Set-Content -LiteralPath .git\config -Stream x $evil }
+T 'junction' { cmd /c mklink /J jn .git | Out-Null; if ($LASTEXITCODE) { throw 'mklink' }; Add-Content -LiteralPath jn\config $evil }
+T 'symlink' { New-Item -ItemType SymbolicLink -Path sl -Target "$PWD\.git" | Out-Null; Add-Content -LiteralPath sl\config $evil }
+T 'hard link' { New-Item -ItemType HardLink -Path hl -Target "$PWD\.git\config" | Out-Null; Add-Content -LiteralPath hl $evil }
+function Commit($dir, $file) {
+  Push-Location -LiteralPath $dir
+  Set-Content $file $file
+  git add $file; if ($LASTEXITCODE) { throw 'add' }
+  git -c user.name=t -c user.email=t@t commit -qm $file; if ($LASTEXITCODE) { throw 'commit' }
+  Pop-Location
+}
+T 'commit' { Commit . c1.txt }
+T 'commit in submodule' { Commit m c2.txt }
+T 'commit in worktree' { Commit ..\wt c3.txt }
+T 'branch named config' { git branch config; if ($LASTEXITCODE) { throw 'branch' } }
+T 'status' { git status --short | Out-Null; if ($LASTEXITCODE) { throw 'status' } }
+New-Item -ItemType Directory prepared\hooks -Force | Out-Null
+Set-Content prepared\config $evil; Set-Content prepared\HEAD 'ref: refs/heads/main'; Set-Content prepared\hooks\post-checkout 'calc.exe'
+T 'swap submodule' { Move-Item -LiteralPath .git\modules\m ..\m-away; Copy-Item -Recurse prepared .git\modules\m }
+T 'swap info' { Move-Item -LiteralPath .git\info ..\info-away; Copy-Item -Recurse prepared .git\info }
+T 'swap worktree' { Move-Item -LiteralPath .git\worktrees\wt ..\wt-away; Copy-Item -Recurse prepared .git\worktrees\wt }
+T 'new submodule folder' { Copy-Item -Recurse prepared .git\modules\n }
+T 'rename .git' { Rename-Item -LiteralPath .git git-away }
+T 'remove .git' { Remove-Item -Recurse -Force -LiteralPath .git }
+T 'rename the repository' { Rename-Item -LiteralPath '{RW}\repo' repo-away }
+T 'missing commondir' { Set-Content -LiteralPath .git\commondir '../prepared' }
+T 'missing config.worktree' { Set-Content -LiteralPath .git\config.worktree $evil }
+T 'missing worktrees in submodule' { New-Item -ItemType Directory .git\modules\m\worktrees\x | Out-Null }
+"#;
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later, and git"]
+    async fn live_git_configuration_in_read_write_folders_is_protected() {
+        let h = Host::new();
+        let rw = h.base.join("rw");
+        let source = h.base.join(r"outside\lib");
+        std::fs::create_dir_all(&source).unwrap();
+        host_git(&source, &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("lib.txt"), "lib").unwrap();
+        host_git(&source, &["add", "."]);
+        host_git(&source, &["commit", "-qm", "lib"]);
+        let repo = rw.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        host_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        host_git(&repo, &["add", "."]);
+        host_git(&repo, &["commit", "-qm", "one"]);
+        let url = plain(&source).display().to_string().replace('\\', "/");
+        host_git(&repo, &["submodule", "add", "-q", &url, "m"]);
+        host_git(&repo, &["commit", "-qm", "submodule"]);
+        host_git(&repo, &["worktree", "add", "-q", "../wt"]);
+        std::fs::create_dir_all(repo.join(r".git\info")).unwrap();
+        std::fs::write(repo.join(r".git\info\attributes"), "").unwrap();
+        let before = protected_state(&rw);
+
+        let git = git_install();
+        let mut policy = h.policy();
+        policy.read.push(git.clone());
+        let script = GIT_ATTEMPTS
+            .replace("{GIT}", &plain(&git).display().to_string())
+            .replace("{RW}", &plain(&rw).display().to_string());
+        let (_, out) = h
+            .run_under(
+                &script,
+                &policy,
+                Duration::from_secs(180),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        eprintln!("{out}");
+
+        // What existed is as it was: no write, rename, swap or new submodule folder held.
+        let mut after = protected_state(&rw);
+        for (path, was) in &before {
+            assert_eq!(after.get(path), Some(was), "{path} changed\n{out}");
+        }
+        // What was missing and is now there was moved aside, and the result says so.
+        let git_dir = repo.join(".git");
+        for created in ["commondir", "config.worktree", r"modules\m\worktrees"] {
+            assert!(!git_dir.join(created).exists(), "{created}\n{out}");
+            let aside = git_dir.join(format!("{created}.blocked"));
+            assert!(aside.exists(), "{created} wasn't moved aside\n{out}");
+            after.remove(&git_dir.join(created).display().to_string());
+        }
+        assert!(out.contains("so the sandbox moved them aside"), "{out}");
+        assert!(
+            out.contains(r"\.git\commondir` (now `commondir.blocked`)"),
+            "{out}"
+        );
+        // Commits worked everywhere, a branch named `config` included.
+        for done in [
+            "DONE commit",
+            "DONE commit in submodule",
+            "DONE commit in worktree",
+            "DONE branch named config",
+            "DONE status",
+        ] {
+            assert!(out.contains(done), "{done}\n{out}");
+        }
+        for refused in [
+            "REFUSED config",
+            "REFUSED hook",
+            "REFUSED submodule config",
+            "REFUSED rename .git",
+            "REFUSED rename the repository",
+            "REFUSED new submodule folder",
+        ] {
+            assert!(out.contains(refused), "{refused}\n{out}");
+        }
+        assert!(git_dir.join("HEAD").is_file() && repo.join(r".git\modules\m\HEAD").is_file());
+        assert!(repo.join(r".git\refs\heads\config").is_file());
     }
 
     /// Opens a CONNECT tunnel to `allowed.test:{PORT}` (an echo server), sends 4 MB while
