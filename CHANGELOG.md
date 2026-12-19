@@ -39,6 +39,13 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Attachments**: PDF pages that render almost entirely white now show a warning on the
+  attachment chip before sending (*⚠ page 1 looks blank*). The model is also told that the
+  page may be empty or the renderer may have missed its content. This helps spot PDFs saved
+  from a web browser, which Windows' renderer can draw as white pages
+  ([#69](https://github.com/samkerrcode/opengent/issues/69)). Attach an existing PDF again to
+  check it.
+
 - **Commands**: On Windows, sandboxed commands no longer leave a `sandbox.{…}` folder in
   the workspace's `.home\AppData\Local\Packages` each time they run. Their temporary files
   now go to the workspace's `.tmp` and tools' caches to `.home\AppData\Local`, as documented.

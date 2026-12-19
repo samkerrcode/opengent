@@ -20,7 +20,56 @@ pub const PDF_MAGIC: &[u8] = b"%PDF-";
 /// Identifies the renderer output stored for a PDF. Bump it whenever `RenderOptions`
 /// defaults or the renderers change what they produce, so stored pages are re-rendered
 /// the next time the same file is attached.
-pub const RENDER_VERSION: u32 = 2;
+pub const RENDER_VERSION: u32 = 3;
+
+/// A channel value below this is ink; lighter pixels (white, faint tints, the near-white
+/// edges of anti-aliasing) are not.
+const INK_BELOW: u8 = 224;
+/// A page with fewer ink pixels than one in this many looks blank. A single short line of
+/// text is several times more than that.
+const BLANK_UNDER_ONE_IN: u64 = 10_000;
+
+/// Whether a rendered page is (almost) all white. Some renderers silently drop content they
+/// do not support (#69: `Windows.Data.Pdf` ignores a soft mask's transfer function and can
+/// draw a whole page as white), so a blank page is reported rather than sent as if it were
+/// faithful. A genuinely empty page is flagged too: the flag is a warning, not an error.
+///
+/// `pixels` is `height` rows of `stride` bytes, each row starting with `width` pixels of
+/// `channels` 8-bit samples; the first three are the colour (RGB or BGR), any rest ignored.
+#[cfg_attr(
+    not(all(
+        feature = "native-pdf",
+        any(target_os = "macos", target_os = "windows")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn looks_blank(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    channels: usize,
+) -> bool {
+    let row_len = width.saturating_mul(channels);
+    if channels < 3 || stride < row_len || width == 0 || height == 0 {
+        return false;
+    }
+    // Blank means fewer ink pixels than one in `BLANK_UNDER_ONE_IN`, so the scan stops as soon
+    // as it has found that many (115 on a full-size page) instead of reading every pixel.
+    let enough = (width as u64 * height as u64).div_ceil(BLANK_UNDER_ONE_IN);
+    let ink = pixels
+        .chunks(stride)
+        .take(height)
+        .flat_map(|row| {
+            row.get(..row_len)
+                .unwrap_or_default()
+                .chunks_exact(channels)
+        })
+        .filter(|px| px[..3].iter().any(|&c| c < INK_BELOW))
+        .take(usize::try_from(enough).unwrap_or(usize::MAX))
+        .count() as u64;
+    ink < enough
+}
 
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
@@ -68,6 +117,8 @@ impl RenderOptions {
 pub struct PageImage {
     pub mime: &'static str,
     pub bytes: Vec<u8>,
+    /// The rendered image is (almost) all white (`looks_blank`). Not set for thumbnails.
+    pub looks_blank: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,8 +133,9 @@ pub struct RenderedPdf {
 }
 
 pub trait PdfRasterizer: Send + Sync {
-    /// Renders the leading pages of `bytes` on an opaque white background. Encrypted,
-    /// corrupt and empty documents are `Error::InvalidInput` with a user-facing reason.
+    /// Renders the leading pages of `bytes` on an opaque white background, flagging pages
+    /// that come out blank. Encrypted, corrupt and empty documents are
+    /// `Error::InvalidInput` with a user-facing reason.
     fn render(&self, bytes: &[u8], opts: &RenderOptions) -> Result<RenderedPdf>;
 }
 
@@ -345,6 +397,77 @@ pub(crate) mod fixtures {
         )
     }
 
+    /// A 200 × 100 pt page whose fill is drawn through an alpha soft mask shaped like a
+    /// 20 × 20 pt square in the top-right corner (#69).
+    #[derive(Clone, Copy)]
+    pub enum SoftMask {
+        /// The mask as it is: only the corner is red.
+        Plain,
+        /// `/TR {1 exch sub}` inverts the mask: red everywhere except the corner.
+        Inverted,
+        /// `Inverted`, then the corner painted near-white grey without the mask, as
+        /// browsers' "Save as PDF" output does. A renderer that drops the inversion shows
+        /// an all but white page.
+        InvertedCovered,
+    }
+
+    pub fn soft_mask_pdf(kind: SoftMask) -> Vec<u8> {
+        let transfer = match kind {
+            SoftMask::Plain => "",
+            SoftMask::Inverted | SoftMask::InvertedCovered => " /TR 7 0 R",
+        };
+        let cover = match kind {
+            SoftMask::InvertedCovered => " /G2 gs 0.945 g 180 80 20 20 re f",
+            _ => "",
+        };
+        raw(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+                 /Resources << /ExtGState << /G1 5 0 R /G2 8 0 R >> >> /Contents 4 0 R >>"
+                    .to_owned(),
+                stream("", &format!("/G1 gs 1 0 0 rg 0 0 200 100 re f{cover}")),
+                format!(
+                    "<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R{transfer} >> >>"
+                ),
+                stream(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 200 100] \
+                     /Group << /S /Transparency >> ",
+                    "0 g 180 80 20 20 re f",
+                ),
+                stream(
+                    "/FunctionType 4 /Domain [0 1] /Range [0 1] ",
+                    "{1 exch sub}",
+                ),
+                "<< /Type /ExtGState /SMask /None >>".to_owned(),
+            ],
+            "",
+        )
+    }
+
+    /// One 200 × 100 pt page with nothing on it.
+    pub fn empty_pdf() -> Vec<u8> {
+        raw(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << >> \
+                 /Contents 4 0 R >>"
+                    .to_owned(),
+                stream("", ""),
+            ],
+            "",
+        )
+    }
+
+    fn stream(dict: &str, content: &str) -> String {
+        format!(
+            "<< {dict}/Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    }
+
     fn build(pages: &[Page], trailer_extra: &str) -> Vec<u8> {
         let kids: Vec<String> = (0..pages.len())
             .map(|i| format!("{} 0 R", 3 + 2 * i))
@@ -371,12 +494,14 @@ pub(crate) mod fixtures {
                 p.rotate,
                 4 + 2 * i
             ));
-            let content = format!("1 0 0 rg {x} {y} 20 20 re f");
-            objects.push(format!(
-                "<< /Length {} >>\nstream\n{content}\nendstream",
-                content.len()
-            ));
+            objects.push(stream("", &format!("1 0 0 rg {x} {y} 20 20 re f")));
         }
+        raw(&objects, trailer_extra)
+    }
+
+    /// Numbers `objects` from 1 (the first is the catalog) and adds the cross-reference
+    /// table and trailer.
+    fn raw(objects: &[String], trailer_extra: &str) -> Vec<u8> {
         let mut out = String::from("%PDF-1.4\n");
         let mut offsets = Vec::with_capacity(objects.len());
         for (i, body) in objects.iter().enumerate() {
@@ -405,9 +530,109 @@ mod tests {
 
     #[test]
     fn fixture_is_ascii_and_starts_with_the_pdf_marker() {
-        let pdf = fixtures::pdf(&[fixtures::page(200, 100)]);
-        assert!(pdf.starts_with(PDF_MAGIC));
-        assert!(pdf.is_ascii());
+        for pdf in [
+            fixtures::pdf(&[fixtures::page(200, 100)]),
+            fixtures::soft_mask_pdf(fixtures::SoftMask::InvertedCovered),
+            fixtures::empty_pdf(),
+        ] {
+            assert!(pdf.starts_with(PDF_MAGIC));
+            assert!(pdf.is_ascii());
+        }
+    }
+
+    /// A `width` × `height` RGBX page of `rgb`, rows padded to `stride` with ink-coloured
+    /// bytes that must never be counted.
+    fn page_of(rgb: [u8; 3], width: usize, height: usize, stride: usize) -> Vec<u8> {
+        let mut row = [rgb[0], rgb[1], rgb[2], 0].repeat(width);
+        row.resize(stride, 0);
+        row.repeat(height)
+    }
+
+    fn paint(page: &mut [u8], stride: usize, pixels: usize, rgb: [u8; 3]) {
+        for i in 0..pixels {
+            let at = (i / 100) * stride + (i % 100) * 4;
+            page[at..at + 3].copy_from_slice(&rgb);
+        }
+    }
+
+    #[test]
+    fn a_white_or_faintly_tinted_page_looks_blank() {
+        let (w, h, stride) = (100, 200, 416);
+        assert!(looks_blank(
+            &page_of([255; 3], w, h, stride),
+            w,
+            h,
+            stride,
+            4
+        ));
+        // Near-white tints and anti-aliased edges are not ink.
+        assert!(looks_blank(
+            &page_of([241; 3], w, h, stride),
+            w,
+            h,
+            stride,
+            4
+        ));
+        // One ink pixel in 20,000 is still blank.
+        let mut page = page_of([255; 3], w, h, stride);
+        paint(&mut page, stride, 1, [0, 0, 0]);
+        assert!(looks_blank(&page, w, h, stride, 4));
+    }
+
+    #[test]
+    fn a_page_with_a_little_ink_does_not_look_blank() {
+        let (w, h, stride) = (100, 200, 400);
+        let mut page = page_of([255; 3], w, h, stride);
+        // Two ink pixels in 20,000 is the threshold: one in 10,000.
+        paint(&mut page, stride, 2, [200, 255, 255]);
+        assert!(!looks_blank(&page, w, h, stride, 4));
+        // Any one dark channel is ink, whatever the byte order.
+        assert!(!looks_blank(
+            &page_of([255, 255, 0], w, h, stride),
+            w,
+            h,
+            stride,
+            4
+        ));
+        assert!(!looks_blank(
+            &page_of([0, 0, 0], w, h, stride),
+            w,
+            h,
+            stride,
+            4
+        ));
+    }
+
+    /// The threshold on a full-size page (`RenderOptions::default().max_pixels`): one ink
+    /// pixel in 10,000 is 115 of 1,150,000.
+    #[test]
+    fn the_blank_threshold_is_one_ink_pixel_in_ten_thousand() {
+        let (w, h) = (1000, 1150);
+        let mut page = vec![255; w * h * 3];
+        let ink = |page: &mut Vec<u8>, n: usize| {
+            for i in 0..n {
+                page[i * 997 * 3] = 0;
+            }
+        };
+        ink(&mut page, 114);
+        assert!(looks_blank(&page, w, h, w * 3, 3), "114 ink pixels");
+        ink(&mut page, 115);
+        assert!(!looks_blank(&page, w, h, w * 3, 3), "115 ink pixels");
+    }
+
+    #[test]
+    fn unusable_pixel_layouts_never_look_blank() {
+        let page = page_of([255; 3], 10, 10, 40);
+        assert!(!looks_blank(&page, 0, 10, 40, 4));
+        assert!(!looks_blank(&page, 10, 0, 40, 4));
+        assert!(
+            !looks_blank(&page, 10, 10, 39, 4),
+            "stride shorter than a row"
+        );
+        assert!(
+            !looks_blank(&page, 10, 10, 40, 2),
+            "fewer than three channels"
+        );
     }
 }
 
@@ -478,6 +703,11 @@ mod native_tests {
         let out = native().render(&pdf, &by_long_edge()).unwrap();
         assert_eq!(out.page_count, 2);
         assert_eq!(out.pages.len(), 2);
+
+        assert!(
+            out.pages.iter().all(|p| !p.looks_blank),
+            "pages have content"
+        );
 
         let landscape = decode(&out.pages[0]);
         assert_eq!((landscape.width, landscape.height), (1568, 784));
@@ -603,6 +833,61 @@ mod native_tests {
         assert!(is_red(image.rgb_at(0.1, 0.05)), "square is top-left");
         assert!(is_white(image.rgb_at(0.1, 0.95)));
         assert!(is_white(image.rgb_at(0.9, 0.05)));
+    }
+
+    #[test]
+    fn an_empty_page_is_flagged_as_blank() {
+        let out = native()
+            .render(&fixtures::empty_pdf(), &by_long_edge())
+            .unwrap();
+        assert!(out.pages[0].looks_blank);
+        assert!(!out.thumbnail.looks_blank, "thumbnails are never checked");
+    }
+
+    fn render_mask(kind: fixtures::SoftMask) -> (PageImage, [u8; 3], [u8; 3]) {
+        let out = native()
+            .render(&fixtures::soft_mask_pdf(kind), &by_long_edge())
+            .unwrap();
+        let page = out.pages.into_iter().next().unwrap();
+        let image = decode(&page);
+        let (center, corner) = (image.rgb_at(0.5, 0.5), image.rgb_at(0.95, 0.1));
+        (page, center, corner)
+    }
+
+    /// The control for the inverted masks below: a renderer that ignores soft masks
+    /// altogether would paint the whole page red.
+    #[test]
+    fn honours_an_alpha_soft_mask() {
+        let (page, center, corner) = render_mask(fixtures::SoftMask::Plain);
+        assert!(is_white(center), "outside the mask: {center:?}");
+        assert!(is_red(corner), "inside the mask: {corner:?}");
+        assert!(!page.looks_blank);
+    }
+
+    /// `/TR {1 exch sub}` inverts the mask. `Windows.Data.Pdf` ignores it (#69); a new renderer is #228.
+    #[test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "Windows.Data.Pdf ignores a soft mask's transfer function (#228)"
+    )]
+    fn honours_a_soft_mask_transfer_function() {
+        let (page, center, corner) = render_mask(fixtures::SoftMask::Inverted);
+        assert!(is_red(center), "outside the inverted mask: {center:?}");
+        assert!(is_white(corner), "inside the inverted mask: {corner:?}");
+        assert!(!page.looks_blank);
+    }
+
+    /// The shape of the pages in #69: whatever the renderer makes of the inverted mask,
+    /// the page is either drawn or reported blank, never silently sent white.
+    #[test]
+    fn a_page_lost_to_an_inverted_mask_is_flagged() {
+        let (page, center, _) = render_mask(fixtures::SoftMask::InvertedCovered);
+        if is_red(center) {
+            assert!(!page.looks_blank, "drawn correctly");
+        } else {
+            assert!(is_white(center), "{center:?}");
+            assert!(page.looks_blank, "drawn white but not flagged");
+        }
     }
 
     /// Only the crop box is shown, mapped from its own origin: the square drawn at the

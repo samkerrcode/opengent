@@ -8,4 +8,9 @@ page_count: number | null,
 /**
  * PDFs only: leading pages stored as images (at most `page_count`).
  */
-pages_rendered: number, };
+pages_rendered: number, 
+/**
+ * PDFs only: numbers (from 1, ascending) of the stored pages that came out (almost) all
+ * white. Either the page is empty or the renderer could not draw what is on it (#69).
+ */
+blank_pages: Array<number>, };

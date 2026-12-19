@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { attachmentKind, blockedReason, importLabel, pdfLabel } from "./attachments";
+import { attachmentKind, blankPagesLabel, blockedReason, importLabel, mergePending, pdfLabel } from "./attachments";
 
 // Shared with the Rust test `reasons_match_the_ui`, so the two gates can't drift apart.
 const reasons = JSON.parse(readFileSync(new URL("./attachment-reasons.json", import.meta.url), "utf8")) as Record<
@@ -60,5 +60,35 @@ describe("importLabel", () => {
     expect(importLabel({ name: "a.pdf", done: 0, total: 1 })).toBe("Rendering a.pdf…");
     expect(importLabel({ name: "b.pdf", done: 1, total: 3 })).toBe("Rendering b.pdf (2 of 3)…");
     expect(importLabel({ name: null, done: 3, total: 3 })).toBeNull();
+  });
+});
+
+describe("blankPagesLabel", () => {
+  it("is null when no page looks blank", () => {
+    expect(blankPagesLabel([])).toBeNull();
+    expect(blankPagesLabel(undefined)).toBeNull();
+  });
+
+  it("names the blank pages, and shortens long lists", () => {
+    expect(blankPagesLabel([1])).toBe("page 1 looks blank");
+    expect(blankPagesLabel([2, 5])).toBe("pages 2, 5 look blank");
+    expect(blankPagesLabel([1, 2, 3, 4])).toBe("pages 1, 2, 3, 4 look blank");
+    expect(blankPagesLabel([1, 2, 3, 4, 9, 12])).toBe("pages 1, 2, 3 and 3 more look blank");
+  });
+});
+
+describe("mergePending", () => {
+  const a = { id: "a", pages: 3 };
+  const b = { id: "b", pages: 1 };
+
+  it("adds a new file at the end", () => {
+    expect(mergePending([a], b)).toEqual([a, b]);
+  });
+
+  it("replaces a file attached again in place, with what Rust returned this time", () => {
+    const rerendered = { id: "a", pages: 10 };
+    const merged = mergePending([a, b], rerendered);
+    expect(merged).toEqual([rerendered, b]);
+    expect(merged[0]).toBe(rerendered);
   });
 });
