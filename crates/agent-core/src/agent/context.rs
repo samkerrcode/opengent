@@ -290,9 +290,10 @@ fn builtin_section(b: &NativeBrief) -> String {
          this chat are copied into `inputs/`: when an <attachment> tag has a `path`, read or \
          edit the file at that path. The inline attachment is the original; the workspace \
          copy may have later edits, so read it before changing it, and never recreate it \
-         from the inline attachment with write_file. Paths are always relative: `notes.txt` is in the \
-         workspace and `@name/path` is in a folder the user granted. Absolute paths, `..` and \
-         `~` are rejected. Files you write stay in the workspace for the rest of the chat.",
+         from the inline attachment with write_file. Paths are always relative: `notes.txt` and \
+         `inputs/data.csv` are workspace paths. Use `@name/path` only for a folder listed as \
+         granted, and never put `@` before a workspace path such as `inputs/…`. Absolute paths, \
+         `..` and `~` are rejected. Files you write stay in the workspace for the rest of the chat.",
     );
     if b.folders.is_empty() {
         s.push_str(" No other folders are granted.");
@@ -1476,6 +1477,8 @@ mod tests {
         assert!(!only.contains("run_command"), "not offered");
         assert!(only.contains("You can call built-in native tools."));
         assert!(only.contains("`inputs/`") && only.contains("relative"));
+        assert!(only.contains("`inputs/data.csv` are workspace paths"));
+        assert!(only.contains("`@name/path` only for a folder listed as granted"));
         assert!(only.contains("- @src (read-only)") && only.contains("- @out (read-write)"));
         assert!(only.contains("Disabled native tools: write_file."));
         assert!(only.contains("cannot be called"));
