@@ -124,6 +124,15 @@ const MIGRATIONS: &[&str] = &[
     // `end_turn`, `step_limit`, `max_tokens`, …). NULL for older rows and for replies that
     // didn't complete (their `status` says why). Unknown values read as NULL.
     "ALTER TABLE messages ADD COLUMN end_reason TEXT;",
+    // v9: the file name each attachment of a chat was copied to in the chat's native tool
+    // workspace (`inputs/<name>`), so the path the model is shown never changes between turns.
+    "CREATE TABLE workspace_inputs (
+        chat_id       TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        name          TEXT NOT NULL,
+        PRIMARY KEY (chat_id, attachment_id)
+    );
+    CREATE INDEX workspace_inputs_by_attachment ON workspace_inputs(attachment_id);",
 ];
 
 /// The schema version this build creates and understands.

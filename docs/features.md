@@ -151,6 +151,12 @@ with images or PDFs pending, they are flagged and Send is blocked until you remo
 reopening an old chat with images or PDFs on a text-only model replaces each one with a
 labeled placeholder rather than dropping it silently.
 
+When [native tools](#native-tools--workspace) are on for the chat, each attachment is also
+copied into the chat's workspace (`inputs/`) before the model's first request, and the model
+is told where: every attachment it sees carries its workspace path, such as
+`inputs/notes.txt`. Asked to change or reuse an attached file, the model works on that copy
+instead of writing out the file again. The path stays the same for the rest of the chat.
+
 A PDF is turned into page images once, when you attach it, by the PDF renderer built into
 the operating system (CoreGraphics on macOS, Windows.Data.Pdf on Windows), running inside
 the app itself. Each page is drawn on a white background at up to 1,568 pixels on its longer
@@ -479,7 +485,8 @@ also grant folders from your disk, read-only or read-write.
    folders are granted in the same card and are shared by all its chats and schedules.
 
 Ask the model to work with files by name: "summarize inputs/report.csv", "write the plan to
-plan.md", "fix the typo in @website/index.html".
+plan.md", "fix the typo in @website/index.html". The model knows where each attached file is,
+so "fix the typos in the file I attached" works too.
 
 When a `write_file` or `edit_file` call finishes, its card shows where the file is on your
 disk (shortened with `~`) with **Reveal in Finder** (**Show in Explorer** on Windows),
@@ -504,7 +511,14 @@ ACLs or extended attributes are not kept, so the new file gets the folder's defa
 Granted folders are checked again whenever a reply starts: a folder that was moved,
 deleted or replaced is left out with a notice. Your home folder, a drive root, the app's
 data folder and any folder containing them can't be granted. The workspace is created on the
-first tool call; files the model writes stay there for the rest of the chat. **Deleting a
+first tool call, or when a reply that can use native tools starts in a chat with
+attachments: those are copied into `inputs/` then. Each attachment keeps the file name it was
+first given for the rest of the chat, and the model is shown that path with the attachment
+(and told the copy may have changed since). If an attachment can't be copied, the model gets
+no path for it in that reply. A second attachment with the same name gets
+a numbered one (`notes (2).txt`). An attachment's copy that was edited is left as it is; one
+that was deleted is copied again at the next reply. Files the model writes stay in the
+workspace for the rest of the chat. **Deleting a
 chat deletes its workspace.** Permissions work like any other tool's (see
 [Scopes](#permission-scopes)) and are enforced in Rust at every call; turning native tools
 off in Settings stops them immediately, also in replies already running. The location on a tool

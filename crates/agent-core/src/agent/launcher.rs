@@ -314,8 +314,8 @@ pub async fn launch<S: RunSink>(
                 }
             }
             let chat = repo::get_summary(conn, chat_id)?;
-            // Copied into the native tool workspace on the first tool call; not needed when
-            // the built-ins are off for this run.
+            // Copied into the native tool workspace before the first request; not needed
+            // when the native tools are off for this run.
             let inputs = if native_enabled {
                 store.for_chat(conn, chat_id)?
             } else {
@@ -452,12 +452,16 @@ pub async fn launch<S: RunSink>(
         } else {
             None
         };
-        if let Some((tools, prompt, def_tokens)) =
-            toolset::prepare(&services.mcp, builtin, &history, window, scope)
-        {
-            tool_ctx.definition_tokens = def_tokens;
-            tool_ctx.prompt = prompt;
-            run_tools = Some(tools);
+        let placer = builtin.clone();
+        if let Some(prepared) = toolset::prepare(&services.mcp, builtin, &history, window, scope) {
+            // Copied now, not on the first tool call, so each attachment's tag can show
+            // where its file is.
+            if let Some(host) = placer.filter(|_| prepared.native) {
+                tool_ctx.input_paths = host.place_inputs().await;
+            }
+            tool_ctx.definition_tokens = prepared.definition_tokens;
+            tool_ctx.prompt = prepared.prompt;
+            run_tools = Some(prepared.tools);
         }
     }
 

@@ -16,6 +16,11 @@ under *Unreleased*.
 
 ### Changed
 
+- **Tools**: With native tools on, a chat's attachments are copied into the workspace's
+  `inputs/` folder when a reply starts, and the model is told each one's path there, so it
+  reads or edits the attached file instead of writing out a copy of it. Each path stays the
+  same for the rest of the chat.
+
 - **Commands**: A `run_command` card, while it waits for approval and afterwards, now shows
   the command as it will run instead of escaped JSON: real line breaks, bash (PowerShell on
   Windows) highlighting, line numbers for scripts, and the working directory and timeout as
