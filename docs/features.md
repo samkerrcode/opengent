@@ -500,6 +500,9 @@ as a line break) gets no cd command.
 
 **How it works.** Paths are always relative: `notes.txt` is in the chat's workspace and
 `@name/src/app.js` is in the granted folder called `name` (its folder name, made unique).
+`@` is only for granted folders: if the model writes `@inputs/data.csv` and no folder is
+granted as `inputs`, the error tells it that `inputs/` is a workspace folder and to use
+`inputs/data.csv` instead.
 Absolute paths, `..`, `~` and (on Windows) drive letters and `file:stream` paths are
 rejected, and a symlink can't lead a tool out
 of the workspace or a granted folder, so tools never touch anything else on your disk — and

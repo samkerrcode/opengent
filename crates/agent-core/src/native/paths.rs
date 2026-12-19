@@ -106,11 +106,15 @@ impl Roots {
                         .iter()
                         .filter_map(|f| f.alias.as_ref().map(|a| format!("@{a}")))
                         .collect();
-                    if known.is_empty() {
+                    let mut e = if known.is_empty() {
                         format!("unknown folder `@{a}`; no folders are granted")
                     } else {
                         format!("unknown folder `@{a}`; granted: {}", known.join(", "))
+                    };
+                    if let Some(hint) = self.workspace_hint(a, &parts) {
+                        e.push_str(&hint);
                     }
+                    e
                 })?,
         };
         let display = match (&root.alias, parts.is_empty()) {
@@ -179,6 +183,36 @@ impl Roots {
             root,
             path,
             display,
+        })
+    }
+
+    /// For an unknown alias `@name`: when `name` is a folder or file in the workspace, a
+    /// hint to use the workspace path without `@` (a model may take `inputs/` for an alias).
+    /// `name` is resolved by the workspace branch of [`Roots::resolve`], so the same
+    /// containment rules apply and nothing outside the workspace is looked at or named.
+    fn workspace_hint(&self, name: &str, rest: &[&str]) -> Option<String> {
+        // `@@x` would come back here as an alias; `@` alone names the workspace root.
+        if name.is_empty() || name.starts_with('@') {
+            return None;
+        }
+        let found = self.resolve(name, Access::Read).ok()?;
+        if found.is_root() {
+            return None;
+        }
+        let meta = std::fs::metadata(&found.path).ok()?;
+        Some(if meta.is_dir() {
+            let mut path = vec![found.display.as_str()];
+            path.extend(rest);
+            format!(
+                ". `{}/` is a folder in the workspace: use `{}` (no `@`)",
+                found.display,
+                path.join("/")
+            )
+        } else {
+            format!(
+                ". `{0}` is a file in the workspace: use `{0}` (no `@`)",
+                found.display
+            )
         })
     }
 }
@@ -346,6 +380,60 @@ pub(crate) mod tests {
         }
         let err = t.roots.resolve("/etc/passwd", Access::Read).unwrap_err();
         assert!(!err.contains(&t.base.display().to_string()));
+    }
+
+    #[test]
+    fn unknown_alias_naming_a_workspace_entry_suggests_its_path() {
+        let t = tree();
+        // A folder: the rest of the path is kept.
+        let e = t
+            .roots
+            .resolve("@sub/forecast.csv", Access::Read)
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "unknown folder `@sub`; granted: @ro, @rw. `sub/` is a folder in the workspace: \
+             use `sub/forecast.csv` (no `@`)"
+        );
+        let e = t.roots.resolve("@sub", Access::Read).unwrap_err();
+        assert!(e.ends_with("use `sub` (no `@`)"), "{e}");
+        // A file.
+        let e = t.roots.resolve("@a.txt", Access::Read).unwrap_err();
+        assert_eq!(
+            e,
+            "unknown folder `@a.txt`; granted: @ro, @rw. `a.txt` is a file in the workspace: \
+             use `a.txt` (no `@`)"
+        );
+        // A missing name: unchanged.
+        let e = t.roots.resolve("@nope/x", Access::Read).unwrap_err();
+        assert_eq!(e, "unknown folder `@nope`; granted: @ro, @rw");
+        let e = t.roots.resolve("@@sub/x", Access::Read).unwrap_err();
+        assert_eq!(e, "unknown folder `@@sub`; granted: @ro, @rw");
+        // With no folders granted.
+        let mut none = t.roots.clone();
+        none.folders.clear();
+        let e = none.resolve("@sub/x", Access::Write).unwrap_err();
+        assert_eq!(
+            e,
+            "unknown folder `@sub`; no folders are granted. `sub/` is a folder in the \
+             workspace: use `sub/x` (no `@`)"
+        );
+        assert_eq!(
+            none.resolve("@nope", Access::Read).unwrap_err(),
+            "unknown folder `@nope`; no folders are granted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_hint_never_names_what_a_link_leads_to_outside() {
+        let t = tree();
+        std::os::unix::fs::symlink(t.base.join("out"), t.base.join("ws/away")).unwrap();
+        let e = t
+            .roots
+            .resolve("@away/secret.txt", Access::Read)
+            .unwrap_err();
+        assert_eq!(e, "unknown folder `@away`; granted: @ro, @rw");
     }
 
     #[test]

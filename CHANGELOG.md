@@ -16,6 +16,10 @@ under *Unreleased*.
 
 ### Changed
 
+- **Tools**: When the model addresses a workspace folder or file as if it were a granted
+  folder (`@inputs/data.csv`), the error now points it to the workspace path
+  (`inputs/data.csv`), so it can retry right away instead of taking a detour.
+
 - **Tools**: With native tools on, a chat's attachments are copied into the workspace's
   `inputs/` folder when a reply starts, and the model is told each one's path there, so it
   reads or edits the attached file instead of writing out a copy of it. Each path stays the
