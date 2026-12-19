@@ -1,6 +1,6 @@
 //! Per-chat workspaces: `<data root>/workspaces/<chat id>/`, owner-only, with the chat's
-//! attachments copied into `inputs/`. Created when a run that offers the native tools starts and
-//! deleted with the chat.
+//! attachments copied into `inputs/`. Created when a run that offers the native tools starts
+//! in a chat with attachments, or by the first native tool call; deleted with the chat.
 //!
 //! A workspace is represented by `Workspace`, not just a path: creation validates each
 //! directory as a real direct child of the trusted workspaces directory before changing
@@ -29,6 +29,8 @@ pub(crate) const HOME_DIR: &str = ".home";
 pub(crate) const TMP_DIR: &str = ".tmp";
 const MAX_NAME_CHARS: usize = 120;
 const MAX_SUFFIX: u32 = 100;
+/// The longest suffix `numbered` adds: ` (100)`.
+const MAX_SUFFIX_CHARS: usize = 6;
 
 /// A validated workspace directory. The paths are private so new filesystem operations are
 /// added here, at the containment boundary, rather than improvised by callers.
@@ -43,13 +45,14 @@ impl Workspace {
     }
 
     /// Places each attachment in `inputs/` and returns its file name there, by attachment
-    /// id. A name in `known` (given in an earlier run) is kept for good, so the path the
-    /// model is shown never changes: its file is copied again only if it is gone, and an
-    /// edited one is left as it is. A new attachment gets the first name that no other
-    /// attachment holds (compared case-insensitively, for macOS and Windows): a free one
-    /// (copied there), or one already holding the same bytes (a copy made before names were
-    /// recorded); a different file with that name gets a ` (2)` suffix. Failures are logged
-    /// and skipped: that attachment gets no name, and the tools still work without it.
+    /// id: only for a regular file that is there now. A name in `known` (given in an earlier
+    /// run) is kept for good, so the path the model is shown never changes: its file is
+    /// copied again only if it is gone, and an edited one is left as it is. A new attachment
+    /// gets the first name that no other attachment holds (compared case-insensitively, for
+    /// macOS and Windows): a free one (copied there), or one already holding the same bytes
+    /// (a copy made before names were recorded); a different file with that name gets a
+    /// ` (2)` suffix. Failures are logged and skipped: that attachment gets no name in this
+    /// run (a known name stays reserved), and the tools still work without it.
     pub(crate) fn copy_inputs(
         &self,
         inputs: &[AttachmentMeta],
@@ -67,17 +70,13 @@ impl Workspace {
             }
             let name = &known[&meta.id];
             // Read back from the database: only a plain name this module could have made.
-            if safe_name(name) != *name {
+            if !is_input_name(name) {
                 tracing::warn!("ignoring an invalid recorded workspace input name");
                 continue;
             }
-            let dest = self.inputs.join(name);
-            if std::fs::symlink_metadata(&dest).is_err() {
-                if let Err(e) = store.copy_original(meta, &dest) {
-                    tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
-                }
+            if self.restore(meta, name, store) {
+                placed.insert(meta.id.clone(), name.clone());
             }
-            placed.insert(meta.id.clone(), name.clone());
         }
         for meta in new {
             if cancel.is_cancelled() {
@@ -90,16 +89,22 @@ impl Workspace {
                     continue;
                 }
                 let dest = self.inputs.join(&name);
-                let found = if std::fs::symlink_metadata(&dest).is_err() {
-                    match store.copy_original(meta, &dest) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
-                            break;
+                let found = match std::fs::symlink_metadata(&dest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match store.copy_original(meta, &dest) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
+                                break;
+                            }
                         }
                     }
-                } else {
-                    same_content(&dest, meta)
+                    Err(e) => {
+                        tracing::warn!(error = %e, "couldn't inspect the workspace's inputs");
+                        break;
+                    }
+                    // Only a regular file (never a link) with exactly these bytes.
+                    Ok(_) => same_content(&dest, meta),
                 };
                 if found {
                     taken.insert(name.to_lowercase());
@@ -109,6 +114,32 @@ impl Workspace {
             }
         }
         placed
+    }
+
+    /// Whether the recorded `name` holds a regular file, copying the attachment back if it
+    /// is gone. Anything else there (a folder, a link) is left untouched.
+    fn restore(&self, meta: &AttachmentMeta, name: &str, store: &AttachmentStore) -> bool {
+        let dest = self.inputs.join(name);
+        match std::fs::symlink_metadata(&dest) {
+            Ok(m) if m.is_file() && !is_link_or_reparse(&m) => true,
+            Ok(_) => {
+                tracing::warn!("a workspace input's name holds something other than a file");
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match store.copy_original(meta, &dest) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't inspect the workspace's inputs");
+                false
+            }
+        }
     }
 }
 
@@ -273,24 +304,38 @@ fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if forbidden(c) { '_' } else { c })
         .collect();
-    let trimmed: String = cleaned
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+    let edge = |c: char| c == '.' || c.is_whitespace();
+    // Trimmed again after the cut, which can end the name on a space or dot.
+    let cut: String = cleaned
+        .trim_matches(edge)
         .chars()
         .take(MAX_NAME_CHARS)
         .collect();
+    let trimmed = cut.trim_end_matches(edge);
     if trimmed.is_empty() {
         "attachment".into()
     } else {
-        trimmed
+        trimmed.to_owned()
     }
+}
+
+fn forbidden(c: char) -> bool {
+    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+/// Whether a recorded name is one `numbered(&safe_name(…), n)` can make: a plain file name
+/// within the length limit plus a suffix, with no separator, no character `safe_name`
+/// replaces, and no space or dot at either end.
+fn is_input_name(name: &str) -> bool {
+    let edge = |c: char| c == '.' || c.is_whitespace();
+    let count = name.chars().count();
+    count > 0
+        && count <= MAX_NAME_CHARS + MAX_SUFFIX_CHARS
+        && !name.chars().any(forbidden)
+        && !name.starts_with(edge)
+        && !name.ends_with(edge)
 }
 
 /// `name (n).ext` for the nth copy.
@@ -345,6 +390,70 @@ mod tests {
         assert_eq!(numbered("report.pdf", 2), "report (2).pdf");
         assert_eq!(numbered(".env", 3), ".env (3)");
         assert_eq!(numbered("notes", 1), "notes");
+    }
+
+    #[test]
+    fn every_generated_name_passes_the_recorded_name_check() {
+        let long = "a".repeat(200);
+        let space_at_cut = format!("{} tail.txt", "b".repeat(MAX_NAME_CHARS - 1));
+        let dot_at_cut = format!("{}.{}", "c".repeat(MAX_NAME_CHARS - 1), "d".repeat(20));
+        for raw in [
+            "notes.txt",
+            long.as_str(),
+            &format!("{long}.txt"),
+            space_at_cut.as_str(),
+            dot_at_cut.as_str(),
+            " .. ",
+            "../x?.md",
+            ".env",
+        ] {
+            let base = safe_name(raw);
+            assert_eq!(safe_name(&base), base, "{raw:?}: safe_name is idempotent");
+            for n in [1, 2, MAX_SUFFIX] {
+                let name = numbered(&base, n);
+                assert!(is_input_name(&name), "{name:?} from {raw:?}");
+            }
+        }
+        for bad in [
+            "", ".", "..", "../x", "a\\b", "a/b", "x ", "x.", " x", "a:b", "a\nb",
+        ] {
+            assert!(!is_input_name(bad), "{bad:?}");
+        }
+        assert!(!is_input_name(
+            &"e".repeat(MAX_NAME_CHARS + MAX_SUFFIX_CHARS + 1)
+        ));
+    }
+
+    #[test]
+    fn a_recorded_name_is_shown_only_while_a_file_is_there() {
+        let f = fixture();
+        let chat = ChatId::new();
+        let ws_path = f.native.ensure_workspace(chat).unwrap();
+        let store = std::sync::Arc::new(AttachmentStore::new(f.root.attachments_dir()));
+        let db = Db::open(&f.root.database_path()).unwrap();
+        let src = f.tmp.join("notes.txt");
+        std::fs::write(&src, "one").unwrap();
+        let (s, p) = (store.clone(), src.clone());
+        let meta = db.call_blocking(move |c| s.import_file(c, &p)).unwrap();
+        let lock = f.native.workspace_lock(chat);
+        let _read = lock.read().unwrap();
+        let ws = f.native.open_workspace(chat).unwrap();
+        let cancel = CancellationToken::new();
+        let one = std::slice::from_ref(&meta);
+        let known = ws.copy_inputs(one, &HashMap::new(), &store, &cancel);
+        let copy = ws_path.join("inputs/notes.txt");
+
+        // Something other than a file under the name: left alone, no path.
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        assert!(ws.copy_inputs(one, &known, &store, &cancel).is_empty());
+        assert!(copy.is_dir(), "the folder was left alone");
+        std::fs::remove_dir(&copy).unwrap();
+
+        // Gone, and it can't be copied back (the stored original is gone too): no path.
+        std::fs::remove_file(f.root.attachments_dir().join(&meta.sha256)).unwrap();
+        assert!(ws.copy_inputs(one, &known, &store, &cancel).is_empty());
+        assert!(!copy.exists());
     }
 
     #[test]

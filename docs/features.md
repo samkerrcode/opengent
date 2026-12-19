@@ -510,10 +510,12 @@ on macOS, and its read-only attribute on Windows; Windows access-control lists a
 ACLs or extended attributes are not kept, so the new file gets the folder's defaults.
 Granted folders are checked again whenever a reply starts: a folder that was moved,
 deleted or replaced is left out with a notice. Your home folder, a drive root, the app's
-data folder and any folder containing them can't be granted. The workspace is created when a
-reply that can use native tools starts, and the chat's attachments are copied into `inputs/`
-then. Each attachment keeps the file name it was first given for the rest of the chat, and
-the model is shown that path with the attachment. A second attachment with the same name gets
+data folder and any folder containing them can't be granted. The workspace is created on the
+first tool call, or when a reply that can use native tools starts in a chat with
+attachments: those are copied into `inputs/` then. Each attachment keeps the file name it was
+first given for the rest of the chat, and the model is shown that path with the attachment
+(and told the copy may have changed since). If an attachment can't be copied, the model gets
+no path for it in that reply. A second attachment with the same name gets
 a numbered one (`notes (2).txt`). An attachment's copy that was edited is left as it is; one
 that was deleted is copied again at the next reply. Files the model writes stay in the
 workspace for the rest of the chat. **Deleting a

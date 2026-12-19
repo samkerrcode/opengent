@@ -195,10 +195,13 @@ impl Inner {
     /// Copies the chat's attachments into `inputs/` under the names recorded for this chat
     /// (new ones get a name, recorded for later turns). Without the recorded names nothing
     /// is copied: a guessed name could differ from the one an earlier turn was shown.
+    /// A path is returned only once its name is recorded, so a path the model has been
+    /// shown is always the one later turns show too.
     fn place(&self, workspace: &Workspace, cancel: &CancellationToken) -> InputPaths {
         if self.inputs.is_empty() {
             return InputPaths::new();
         }
+        let started = std::time::Instant::now();
         let (store, chat_id) = (self.attachments.clone(), self.chat_id);
         let known = match self
             .db
@@ -210,7 +213,7 @@ impl Inner {
                 return InputPaths::new();
             }
         };
-        let placed = workspace.copy_inputs(&self.inputs, &known, &self.attachments, cancel);
+        let mut placed = workspace.copy_inputs(&self.inputs, &known, &self.attachments, cancel);
         let added: Vec<(String, String)> = placed
             .iter()
             .filter(|(id, _)| !known.contains_key(*id))
@@ -218,15 +221,26 @@ impl Inner {
             .collect();
         if !added.is_empty() {
             let store = self.attachments.clone();
-            // A failure here heals itself: the next run finds the same bytes under the
-            // same name and records it then.
+            let ids: Vec<String> = added.iter().map(|(id, _)| id.clone()).collect();
+            // The copies stay; unrecorded, they get no path this run. The next run finds
+            // the same bytes under the same name (the model wasn't pointed at them) and
+            // records them then.
             if let Err(e) = self
                 .db
                 .call_blocking(move |c| store.record_input_names(c, chat_id, &added))
             {
                 tracing::warn!(error = %e, "couldn't record the workspace's input names");
+                for id in ids {
+                    placed.remove(&id);
+                }
             }
         }
+        tracing::debug!(
+            inputs = self.inputs.len(),
+            placed = placed.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "placed the chat's attachments in its workspace"
+        );
         placed
             .into_iter()
             .map(|(id, name)| (id, input_path(&name)))
@@ -292,8 +306,12 @@ impl BuiltinHost {
     /// Makes the workspace and copies the chat's attachments into it before the run's
     /// first request, so their paths can be shown to the model. Call it only when the
     /// native tools are offered to the run. Best effort: on failure no paths are given,
-    /// and the first tool call tries again.
+    /// and the first tool call tries again. A chat without attachments is left alone: its
+    /// workspace is made by the first tool call, if there is one.
     pub async fn place_inputs(&self) -> Arc<InputPaths> {
+        if self.inner.inputs.is_empty() {
+            return Arc::default();
+        }
         let inner = self.inner.clone();
         let native = inner.native.clone();
         let chat_id = inner.chat_id;

@@ -287,9 +287,10 @@ fn builtin_section(b: &NativeBrief) -> String {
     let mut s = String::from(
         "\n\nNative tools: the file tools (read_file, list_files, preview_data, write_file, \
          edit_file) work in this chat's private workspace folder. Files the user attached to \
-         this chat are already copied into `inputs/`: each <attachment> tag's `path` is where \
-         its file is. To work with an attached file, read or edit it at that path; never \
-         recreate it with write_file. Paths are always relative: `notes.txt` is in the \
+         this chat are copied into `inputs/`: when an <attachment> tag has a `path`, read or \
+         edit the file at that path. The inline attachment is the original; the workspace \
+         copy may have later edits, so read it before changing it, and never recreate it \
+         from the inline attachment with write_file. Paths are always relative: `notes.txt` is in the \
          workspace and `@name/path` is in a folder the user granted. Absolute paths, `..` and \
          `~` are rejected. Files you write stay in the workspace for the rest of the chat.",
     );

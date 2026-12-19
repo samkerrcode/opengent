@@ -131,7 +131,8 @@ const MIGRATIONS: &[&str] = &[
         attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
         name          TEXT NOT NULL,
         PRIMARY KEY (chat_id, attachment_id)
-    );",
+    );
+    CREATE INDEX workspace_inputs_by_attachment ON workspace_inputs(attachment_id);",
 ];
 
 /// The schema version this build creates and understands.
