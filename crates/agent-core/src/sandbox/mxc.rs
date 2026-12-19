@@ -575,7 +575,7 @@ fn start(
     let folders = launch
         .env
         .get(OsStr::new("LOCALAPPDATA"))
-        .map(|dir| Folders::before(Path::new(dir).join("Packages")));
+        .map(|dir| ContainerFolders::before(Path::new(dir).join("Packages")));
     let spawning = Instant::now();
     // A failed start drops `folders`, which removes anything it made.
     let mut process = v1::spawn(request, options)
@@ -604,40 +604,54 @@ fn start(
 /// sets them back) and leaves it when the container ends (#217). Dropped once the container
 /// is gone, this removes the folder: the one new since, as a workspace runs one command at
 /// a time (a chat has one run, which runs its calls in turn, and a command ends only once
-/// its container is torn down). With more than one new, none is removed, as one could be
-/// another container's. Then `Packages` goes too, if the container's start made it and it's
-/// empty.
-struct Folders {
+/// its container is torn down). Best effort, and only when that one is certain: with more
+/// than one new, or either listing incomplete, none is removed, as one could be another
+/// container's or an older folder. Then `Packages` goes too, if the container's start made
+/// it and it's empty.
+struct ContainerFolders {
     packages: PathBuf,
     existed: bool,
-    names: BTreeSet<OsString>,
+    /// None when they couldn't all be listed.
+    names: Option<BTreeSet<OsString>>,
 }
 
-impl Folders {
+impl ContainerFolders {
     fn before(packages: PathBuf) -> Self {
+        let names = container_folders(&packages)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "command sandbox: couldn't list the container folders");
+            })
+            .ok();
         Self {
             existed: packages.is_dir(),
-            names: container_folders(&packages),
+            names,
             packages,
         }
     }
+
+    /// The folders new since [`ContainerFolders::before`], if both listings are complete.
+    fn made_since(&self) -> Option<Vec<OsString>> {
+        let before = self.names.as_ref()?;
+        let after = container_folders(&self.packages)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "command sandbox: couldn't list the container folders");
+            })
+            .ok()?;
+        Some(after.into_iter().filter(|n| !before.contains(n)).collect())
+    }
 }
 
-impl Drop for Folders {
+impl Drop for ContainerFolders {
     fn drop(&mut self) {
-        let new: Vec<OsString> = container_folders(&self.packages)
-            .into_iter()
-            .filter(|name| !self.names.contains(name))
-            .collect();
-        match <[OsString; 1]>::try_from(new) {
-            Ok([name]) => {
+        match self.made_since().as_deref() {
+            None | Some([]) => {}
+            Some([name]) => {
                 let folder = self.packages.join(name);
                 if let Err(e) = remove_unlinked(&folder, |p| std::fs::remove_dir_all(p)) {
                     tracing::warn!(error = %e, "command sandbox: couldn't remove the container's folder");
                 }
             }
-            Err(new) if new.is_empty() => {}
-            Err(new) => tracing::warn!(
+            Some(new) => tracing::warn!(
                 new = new.len(),
                 "command sandbox: more than one new container folder; none removed"
             ),
@@ -649,16 +663,22 @@ impl Drop for Folders {
     }
 }
 
-/// The names in `packages` shaped like a container folder's.
-fn container_folders(packages: &Path) -> BTreeSet<OsString> {
-    let Ok(entries) = std::fs::read_dir(packages) else {
-        return BTreeSet::new();
+/// The names in `packages` shaped like a container folder's; none if it doesn't exist. An
+/// error if any entry couldn't be read.
+fn container_folders(packages: &Path) -> std::io::Result<BTreeSet<OsString>> {
+    let entries = match std::fs::read_dir(packages) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
     };
-    entries
-        .flatten()
-        .map(|e| e.file_name())
-        .filter(|name| is_container_folder(name))
-        .collect()
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if is_container_folder(&name) {
+            names.insert(name);
+        }
+    }
+    Ok(names)
 }
 
 /// `sandbox.{<guid>}`, the name Windows gives a BaseContainer's folder.
@@ -1015,7 +1035,7 @@ impl Disk for RealDisk {
 struct Contained {
     process: v1::MxcProcess,
     /// Held, not used: the container's folder is removed when dropped.
-    _folders: Option<Folders>,
+    _folders: Option<ContainerFolders>,
     /// Held, not used: stops when dropped.
     _relay: Option<Relay>,
     guard: Guard,
@@ -1477,7 +1497,7 @@ mod tests {
         let earlier = packages.join(container_name(GUID));
         std::fs::create_dir_all(&earlier).unwrap();
         std::fs::create_dir(packages.join("other")).unwrap();
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         let made = packages.join(container_name("00000000-0000-0000-0000-00000000000a"));
         std::fs::create_dir_all(made.join(r"AC\Temp")).unwrap();
         std::fs::write(made.join(r"AC\Temp\t.txt"), "x").unwrap();
@@ -1491,7 +1511,7 @@ mod tests {
     #[test]
     fn none_is_removed_when_more_than_one_is_new() {
         let packages = scratch().join("Packages");
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         let names = [GUID, "00000000-0000-0000-0000-00000000000a"].map(container_name);
         for name in &names {
             std::fs::create_dir_all(packages.join(name)).unwrap();
@@ -1504,16 +1524,36 @@ mod tests {
     }
 
     #[test]
+    fn none_is_removed_when_a_listing_was_incomplete() {
+        let base = scratch();
+        // `Packages` a file: listing it fails, and isn't taken as empty.
+        let packages = base.join("Packages");
+        std::fs::write(&packages, "x").unwrap();
+        assert!(ContainerFolders::before(packages.clone()).names.is_none());
+
+        let packages = base.join("Packages2");
+        let made = packages.join(container_name(GUID));
+        std::fs::create_dir_all(&made).unwrap();
+        drop(ContainerFolders {
+            packages: packages.clone(),
+            existed: true,
+            names: None,
+        });
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn packages_goes_too_if_it_came_with_the_folder_and_is_empty() {
         let base = scratch();
         let packages = base.join("Packages");
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         std::fs::create_dir_all(packages.join(container_name(GUID))).unwrap();
         drop(folders);
         assert!(!packages.exists());
 
         // Not when something else is in it.
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         std::fs::create_dir_all(packages.join(container_name(GUID))).unwrap();
         std::fs::write(packages.join("kept.txt"), "x").unwrap();
         drop(folders);
@@ -1534,7 +1574,7 @@ mod tests {
         // `Packages` itself a link.
         let packages = base.join(r"home\Packages");
         std::fs::create_dir_all(packages.parent().unwrap()).unwrap();
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         junction(&packages, &elsewhere);
         drop(folders);
         assert!(target.join("keep.txt").is_file());
@@ -1543,7 +1583,7 @@ mod tests {
         // The container's folder a link.
         let packages = base.join(r"home2\Packages");
         std::fs::create_dir_all(&packages).unwrap();
-        let folders = Folders::before(packages.clone());
+        let folders = ContainerFolders::before(packages.clone());
         let link = packages.join(container_name(GUID));
         junction(&link, &target);
         drop(folders);
@@ -1858,13 +1898,22 @@ mod tests {
     async fn live_commands_use_the_workspace_folders_and_leave_no_container_folder() {
         let h = Host::new();
         let packages = h.workspace.join(r".home\AppData\Local\Packages");
-        for _ in 0..2 {
+        for run in 0..2 {
+            // A cache the first command writes, the second finds.
+            let cache = if run == 0 {
+                "Set-Content -LiteralPath (Join-Path $env:LOCALAPPDATA cache.txt) -Value cached"
+            } else {
+                "Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA cache.txt)"
+            };
             let (exit, out) = h
                 .run(
-                    "$env:TEMP; $env:TMP; $env:LOCALAPPDATA; [IO.Path]::GetTempPath(); \
-                     cmd /d /c echo %TEMP%; \
-                     Set-Content -LiteralPath (Join-Path $env:TEMP t.txt) -Value x; \
-                     Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Name",
+                    &format!(
+                        "$env:TEMP; $env:TMP; $env:LOCALAPPDATA; [IO.Path]::GetTempPath(); \
+                         cmd /d /c echo %TEMP%; \
+                         Set-Content -LiteralPath (Join-Path $env:TEMP t.txt) -Value x; \
+                         {cache}; \
+                         Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Name"
+                    ),
                     MINUTE,
                 )
                 .await;
@@ -1880,6 +1929,7 @@ mod tests {
                 "{out}"
             );
             assert!(h.workspace.join(r".tmp\t.txt").is_file(), "{out}");
+            assert_eq!(run == 1, lines[5..].contains(&"cached"), "{out}");
             // Present while it ran.
             assert!(lines[5..].contains(&"Packages"), "{out}");
             assert!(!packages.exists(), "{:?}", container_folders(&packages));
@@ -1888,9 +1938,10 @@ mod tests {
         // Another folder named like one (a command's, or one an earlier version left) stays.
         let earlier = packages.join(container_name(GUID));
         std::fs::create_dir_all(&earlier).unwrap();
-        let (exit, out) = h.run("$null = 1", MINUTE).await;
-        assert_eq!(exit, Exit::Code(0), "{out}");
-        let left = container_folders(&packages);
+        // And a command that fails leaves no folder either.
+        let (exit, out) = h.run("exit 3", MINUTE).await;
+        assert_eq!(exit, Exit::Code(3), "{out}");
+        let left = container_folders(&packages).unwrap();
         assert_eq!(
             left.into_iter().collect::<Vec<_>>(),
             [OsString::from(container_name(GUID))]
@@ -2644,6 +2695,9 @@ $same = [Convert]::ToBase64String($sha.ComputeHash($data)) -eq [Convert]::ToBase
         let after = size();
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(size(), after, "a grandchild outlived the timeout");
+        // The container's folder goes with it.
+        let packages = h.workspace.join(r".home\AppData\Local\Packages");
+        assert!(!packages.exists(), "{:?}", container_folders(&packages));
 
         std::fs::remove_file(&beat).unwrap();
         let cancel = CancellationToken::new();
@@ -2657,5 +2711,6 @@ $same = [Convert]::ToBase64String($sha.ComputeHash($data)) -eq [Convert]::ToBase
         let after = size();
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(size(), after, "a grandchild outlived the cancel");
+        assert!(!packages.exists(), "{:?}", container_folders(&packages));
     }
 }

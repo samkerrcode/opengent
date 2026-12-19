@@ -728,8 +728,10 @@ same container and is stopped with it.
 Windows gives each container a folder of its own in `.home\AppData\Local\Packages` and
 points the temporary-folder and `LOCALAPPDATA` variables at it. The command's shell sets
 them back to `.tmp` and `.home\AppData\Local` before your command runs, so temporary files
-and tools' caches stay where they are for every other command. The container's folder is
-removed when the command ends.
+and tools' caches stay where they are for every other command. When the command ends, the
+container's folder is removed if the app can tell it apart from other folders there. If it
+can't, the folder is left alone. Folders left by earlier versions, or by a command the app
+was closed during, stay until the chat is deleted.
 
 Models are told up front what they can't reach, and that `~`, `$HOME` and
 `$env:USERPROFILE` are the workspace's private `.home`, not your home folder. When the
