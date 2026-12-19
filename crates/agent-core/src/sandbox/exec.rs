@@ -350,7 +350,14 @@ impl Tree {
                 notes
             })
             .await
-            .unwrap_or_default(),
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "command: the sandbox's after-command check stopped");
+                vec![
+                    "The sandbox's check after this command stopped unexpectedly, so anything \
+                      it would have reported is missing; the app's log may say more."
+                        .into(),
+                ]
+            }),
         }
     }
 }
@@ -421,8 +428,8 @@ pub(super) async fn run(
         }
     };
     if cancel.is_cancelled() {
-        tree.end(false).await;
-        return Err("cancelled".into());
+        let notes = tree.end(false).await;
+        return Err(with_notes("cancelled".into(), &notes));
     }
     let capture = Arc::new(Mutex::new(Capture::new(limits.max_output)));
     let mut done = Vec::with_capacity(readers.len());
@@ -443,8 +450,11 @@ pub(super) async fn run(
             .name("command-output".into())
             .spawn(read)
         {
-            tree.end(false).await;
-            return Err(format!("the command couldn't be started ({e})"));
+            let notes = tree.end(false).await;
+            return Err(with_notes(
+                format!("the command couldn't be started ({e})"),
+                &notes,
+            ));
         }
         done.push(done_rx);
     }
@@ -465,13 +475,18 @@ pub(super) async fn run(
     tracing::debug!(ms = started.elapsed().as_millis(), "command: ended");
     let exit = match ended {
         Ended::Exit(exit) => exit,
-        Ended::Cancelled => return Err("cancelled".into()),
-        Ended::Failed(e) => return Err(format!("the command's status couldn't be read ({e})")),
+        Ended::Cancelled => return Err(with_notes("cancelled".into(), &notes)),
+        Ended::Failed(e) => {
+            return Err(with_notes(
+                format!("the command's status couldn't be read ({e})"),
+                &notes,
+            ))
+        }
     };
     // The pipes close once the tree is gone; a process that left the tree may keep one open.
     let incomplete = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err("cancelled".into()),
+        _ = cancel.cancelled() => return Err(with_notes("cancelled".into(), &notes)),
         r = tokio::time::timeout(Duration::from_secs(2), async {
             for done in done {
                 let _ = done.await;
@@ -487,6 +502,16 @@ pub(super) async fn run(
         elapsed: started.elapsed(),
         notes,
     })
+}
+
+/// A tool error with the sandbox's notes after it, so what it changed is reported even when
+/// the command didn't finish. (A run cancelled by the user drops the call's result: there
+/// the backend's own log entries are what's left.)
+fn with_notes(mut error: String, notes: &[String]) -> String {
+    for note in notes {
+        error.push_str(&format!("\n[{note}]"));
+    }
+    error
 }
 
 fn exit_of(status: ExitStatus) -> Exit {

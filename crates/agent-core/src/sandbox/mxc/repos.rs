@@ -29,7 +29,7 @@
 //! folder, and a protected entry that was missing at the start, from the moment the command
 //! creates it until the command ends.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -99,7 +99,7 @@ pub(super) struct Guard {
     /// Read-write again inside those: the git folders in `modules` and `worktrees`.
     pub read_write: Vec<PathBuf>,
     /// Protected entries that were missing at the start: [`Guard::finish`] moves aside any
-    /// that exist after the command.
+    /// that exist after the command. Emptied by it.
     watch: Vec<PathBuf>,
     /// The git folders, open without delete sharing.
     held: Vec<File>,
@@ -112,14 +112,11 @@ impl Guard {
     /// each open. `Err` when one can't be held: the command is refused rather than run
     /// with a git folder that could be swapped.
     pub fn plan(roots: &[PathBuf]) -> Result<Self, String> {
-        let mut walk = Walk {
-            roots,
-            folders: 0,
-            git_dirs: Vec::new(),
-            seen: BTreeSet::new(),
-            gitfiles: Vec::new(),
-            incomplete: false,
-        };
+        Self::plan_within(roots, MAX_FOLDERS)
+    }
+
+    fn plan_within(roots: &[PathBuf], max_folders: usize) -> Result<Self, String> {
+        let mut walk = Walk::new(roots, max_folders);
         for root in roots {
             // A granted folder inside a git folder: that one's protected entries in the grant.
             if let Some(git) = root
@@ -130,12 +127,11 @@ impl Guard {
             }
             walk.find(root);
         }
-        let mut guard = Self {
-            incomplete: walk.incomplete,
-            ..Self::default()
-        };
-        let mut read = Vec::new();
-        let mut read_write = Vec::new();
+        let mut guard = Self::default();
+        // Only what's in a grant: anything else isn't writable, and listing it would grant
+        // reading it. In the order found, once each.
+        let mut read = Kept::default();
+        let mut read_write = Kept::default();
         let mut i = 0;
         while i < walk.git_dirs.len() {
             let dir = walk.git_dirs[i].clone();
@@ -149,36 +145,29 @@ impl Guard {
                     Ok(meta) => {
                         if NESTED.contains(name) && meta.is_dir() {
                             for nested in walk.nested(&path) {
-                                read_write.push(nested.clone());
+                                read_write.add(&walk, &nested);
                                 walk.git_dir(nested);
                             }
                         }
-                        read.push(path);
+                        read.add(&walk, &path);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => guard.watch.push(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if walk.within(&path) {
+                            guard.watch.push(path);
+                        }
+                    }
                     Err(e) => {
                         tracing::debug!(path = %path.display(), error = %e, "git guard: unreadable");
                     }
                 }
             }
         }
-        read.extend(walk.gitfiles.iter().cloned());
-        // Only what's in a grant: anything else isn't writable, and listing it would grant
-        // reading it.
-        let keep = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
-            let mut kept: Vec<PathBuf> = Vec::new();
-            for p in paths {
-                let p = plain(&p);
-                if walk.within(&p) && !kept.contains(&p) {
-                    kept.push(p);
-                }
-            }
-            kept
-        };
-        guard.read = keep(read);
-        guard.read_write = keep(read_write);
-        guard.watch.retain(|p| walk.within(p));
-        guard.incomplete |= walk.incomplete;
+        for gitfile in &walk.gitfiles {
+            read.add(&walk, gitfile);
+        }
+        guard.read = read.paths;
+        guard.read_write = read_write.paths;
+        guard.incomplete = walk.incomplete;
         Ok(guard)
     }
 
@@ -192,27 +181,37 @@ impl Guard {
         self.held.len()
     }
 
-    /// After the command (its processes gone): moves aside each protected entry that was
-    /// missing at its start and now exists, to `<name>.blocked` beside it, which git never
-    /// reads. Notes for the model on what was moved, or couldn't be.
-    pub fn finish(&self) -> Vec<String> {
+    /// After the command (its processes gone), once: moves aside each protected entry that
+    /// was missing at its start and exists now, to `<name>.blocked` beside it, which git
+    /// never reads. Who made it can't be known: the command, or the user's own git in
+    /// another window meanwhile. Notes for the model (and the user, on the result's card) on
+    /// what was moved, or couldn't be.
+    pub fn finish(&mut self) -> Vec<String> {
         let mut moved = Vec::new();
         let mut stuck = Vec::new();
-        for path in &self.watch {
-            if std::fs::symlink_metadata(path).is_err() {
+        for path in std::mem::take(&mut self.watch) {
+            if std::fs::symlink_metadata(&path).is_err() {
                 continue;
             }
-            let shown = plain(path).display().to_string();
-            match move_aside(path) {
+            let shown = plain(&path).display().to_string();
+            match move_aside(&path) {
                 Ok(to) => {
-                    tracing::warn!(path = %shown, "git guard: moved aside what a command created");
                     let to = to
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    tracing::warn!(
+                        path = %shown,
+                        to = %to,
+                        "git guard: moved aside a protected git entry that appeared during a command"
+                    );
                     moved.push(format!("`{shown}` (now `{to}`)"));
                 }
                 Err(e) => {
-                    tracing::error!(path = %shown, error = %e, "git guard: couldn't move aside");
+                    tracing::error!(
+                        path = %shown,
+                        error = %e,
+                        "git guard: couldn't move aside a protected git entry that appeared during a command"
+                    );
                     stuck.push(format!("`{shown}` ({e})"));
                 }
             }
@@ -220,18 +219,23 @@ impl Guard {
         let mut notes = Vec::new();
         if !moved.is_empty() {
             notes.push(format!(
-                "The sandbox moved aside what this command created in a repository's git \
-                 folder, which git would otherwise read or run outside the sandbox: {}. \
-                 Commands can't add git configuration, hooks, submodules or linked worktrees to \
-                 a repository in a granted folder; if the task needs that, ask the user to do it.",
+                "While this command ran, git configuration, hooks or a submodule's or worktree's \
+                 folder appeared in a repository's git folder where there was none when it \
+                 started; git would read or run them outside the sandbox, so the sandbox moved \
+                 them aside: {}. Commands can't add these to a repository in a granted folder; if \
+                 the task needs that, ask the user to do it. If the user made them meanwhile \
+                 (with git in another window, say), tell them where they are now, so they can \
+                 move them back.",
                 moved.join(", ")
             ));
         }
         if !stuck.is_empty() {
             notes.push(format!(
-                "This command created {} in a repository's git folder, and the sandbox couldn't \
-                 move it aside. Tell the user to remove it before they run git in that folder: \
-                 git would read or run it outside the sandbox.",
+                "While this command ran, git configuration, hooks or a submodule's or worktree's \
+                 folder appeared in a repository's git folder where there was none when it \
+                 started, and the sandbox couldn't move them aside: {}. Tell the user to check \
+                 and remove them before running git in that folder, unless they made them \
+                 themselves: git would read or run them outside the sandbox.",
                 stuck.join(", ")
             ));
         }
@@ -239,29 +243,68 @@ impl Guard {
     }
 }
 
+/// Paths in the grants, plain, in the order added, each once (any letter case).
+#[derive(Default)]
+struct Kept {
+    paths: Vec<PathBuf>,
+    seen: HashSet<String>,
+}
+
+impl Kept {
+    fn add(&mut self, walk: &Walk, path: &Path) {
+        let path = plain(path);
+        if walk.within(&path) && self.seen.insert(key(&path)) {
+            self.paths.push(path);
+        }
+    }
+}
+
+/// A path's form for comparing: NTFS names are case-insensitive.
+fn key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
 /// The walk for one [`Guard::plan`].
-struct Walk<'a> {
-    roots: &'a [PathBuf],
+struct Walk {
+    /// The granted folders, plain.
+    roots: Vec<PathBuf>,
+    /// Most folders listed ([`MAX_FOLDERS`]).
+    max_folders: usize,
     /// Folders listed so far.
     folders: usize,
     /// Git folders found, in order; protected in that order, those found while protecting
     /// one included.
     git_dirs: Vec<PathBuf>,
-    /// Their lowercase forms (NTFS names are case-insensitive).
-    seen: BTreeSet<String>,
+    /// Their [`key`]s.
+    seen: HashSet<String>,
     gitfiles: Vec<PathBuf>,
     incomplete: bool,
+    /// Most folders waiting to be listed at once.
+    peak_queue: usize,
 }
 
-impl Walk<'_> {
-    fn within(&self, path: &Path) -> bool {
-        let path = plain(path);
-        self.roots.iter().any(|r| path.starts_with(plain(r)))
+impl Walk {
+    fn new(roots: &[PathBuf], max_folders: usize) -> Self {
+        Self {
+            roots: roots.iter().map(|r| plain(r)).collect(),
+            max_folders,
+            folders: 0,
+            git_dirs: Vec::new(),
+            seen: HashSet::new(),
+            gitfiles: Vec::new(),
+            incomplete: false,
+            peak_queue: 0,
+        }
     }
 
-    /// Counts a folder listed; false (and the walk incomplete) past [`MAX_FOLDERS`].
+    fn within(&self, path: &Path) -> bool {
+        let path = plain(path);
+        self.roots.iter().any(|r| path.starts_with(r))
+    }
+
+    /// Counts a folder listed; false (and the walk incomplete) past `max_folders`.
     fn budget(&mut self) -> bool {
-        if self.folders >= MAX_FOLDERS {
+        if self.folders >= self.max_folders {
             self.incomplete = true;
             return false;
         }
@@ -270,12 +313,13 @@ impl Walk<'_> {
     }
 
     /// Looks for `.git` entries in `root`, breadth first, never inside a `.git` folder nor
-    /// through a link (a linked folder is looked at where it is, if granted).
+    /// through a link (a linked folder is looked at where it is, if granted). No more
+    /// folders wait in the queue than are left to list.
     fn find(&mut self, root: &Path) {
         let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
         while let Some((dir, depth)) = queue.pop_front() {
             if !self.budget() {
-                tracing::warn!(max = MAX_FOLDERS, "git guard: folder limit reached");
+                tracing::warn!(max = self.max_folders, "git guard: folder limit reached");
                 return;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -306,14 +350,20 @@ impl Walk<'_> {
                     continue;
                 }
                 if kind.is_dir() && depth < MAX_DEPTH && !skipped(&name) {
+                    if self.folders + queue.len() >= self.max_folders {
+                        // It could never be listed.
+                        self.incomplete = true;
+                        continue;
+                    }
                     queue.push_back((entry.path(), depth + 1));
+                    self.peak_queue = self.peak_queue.max(queue.len());
                 }
             }
         }
     }
 
     fn git_dir(&mut self, path: PathBuf) {
-        if !self.seen.insert(path.to_string_lossy().to_lowercase()) {
+        if !self.seen.insert(key(&path)) {
             return;
         }
         if self.git_dirs.len() >= MAX_GIT_DIRS {
@@ -407,8 +457,8 @@ fn hold(dir: &Path) -> Result<File, String> {
         })
 }
 
-/// Renames `path` to the first free `<name>.blocked`, `<name>.blocked-2`, … beside it. A
-/// link is renamed itself, never followed.
+/// Renames `path` to the first free `<name>.blocked`, `<name>.blocked-2`, … beside it,
+/// never replacing anything there. A link is renamed itself, never followed.
 fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
@@ -420,15 +470,45 @@ fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
         } else {
             format!("{name}.blocked-{n}")
         });
-        match std::fs::symlink_metadata(&to) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::rename(path, &to)?;
-                return Ok(to);
-            }
-            _ => continue,
+        match rename_no_replace(path, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::other("no free name beside it"))
+}
+
+/// Renames `from` to `to` in one step that fails, with `AlreadyExists`, if `to` exists
+/// (`std::fs::rename` would replace a file there).
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call. No flags: no
+    // `MOVEFILE_REPLACE_EXISTING`, and no copy to another volume.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| io_error(e.code().0))
+}
+
+/// The `io::Error` for an HRESULT: from a Win32 error (`0x8007xxxx`) its code, so `kind()`
+/// knows it (`AlreadyExists` for `ERROR_ALREADY_EXISTS` and `ERROR_FILE_EXISTS`).
+fn io_error(hresult: i32) -> std::io::Error {
+    const FACILITY_WIN32: u32 = 7;
+    let bits = hresult as u32;
+    if (bits >> 16) & 0x1FFF == FACILITY_WIN32 {
+        std::io::Error::from_raw_os_error((bits & 0xFFFF) as i32)
+    } else {
+        std::io::Error::from_raw_os_error(hresult)
+    }
 }
 
 #[cfg(test)]
@@ -667,11 +747,10 @@ mod tests {
     }
 
     #[test]
-    fn what_a_command_created_in_place_of_a_missing_entry_is_moved_aside() {
+    fn what_appeared_in_place_of_a_missing_entry_is_moved_aside_once() {
         let g = Grant::new();
         repo(&g, "proj");
-        let guard = g.plan();
-        assert!(guard.finish().is_empty());
+        let mut guard = g.plan();
         g.dirs(&[r"proj\.git\modules\evil"]).files(&[
             (r"proj\.git\COMMONDIR", "../elsewhere\n"),
             (r"proj\.git\commondir.blocked", "in the way"),
@@ -679,7 +758,10 @@ mod tests {
         let notes = guard.finish();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].contains("commondir.blocked-2") && notes[0].contains("modules.blocked"),
+            notes[0].starts_with("While this command ran")
+                && notes[0].contains("commondir.blocked-2")
+                && notes[0].contains("modules.blocked")
+                && notes[0].contains("move them back"),
             "{notes:?}"
         );
         let git = g.0.join(r"proj\.git");
@@ -689,9 +771,97 @@ mod tests {
             "../elsewhere\n"
         );
         assert!(git.join(r"modules.blocked\evil").is_dir());
+        // What was in the way is untouched.
         assert_eq!(
             std::fs::read_to_string(git.join("commondir.blocked")).unwrap(),
             "in the way"
         );
+        // Once only: a later call changes nothing.
+        std::fs::write(git.join("commondir"), "later").unwrap();
+        assert!(guard.finish().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(git.join("commondir")).unwrap(),
+            "later"
+        );
+    }
+
+    #[test]
+    fn a_rename_aside_never_replaces_a_file_or_folder() {
+        let g = Grant::new();
+        g.files(&[("from", "new"), ("to", "kept")])
+            .dirs(&["from-dir", r"to-dir\inside"]);
+        let e = rename_no_replace(&g.0.join("from"), &g.0.join("to")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read_to_string(g.0.join("to")).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(g.0.join("from")).unwrap(), "new");
+        let e = rename_no_replace(&g.0.join("from-dir"), &g.0.join("to-dir")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert!(g.0.join(r"to-dir\inside").is_dir() && g.0.join("from-dir").is_dir());
+        // A file onto a folder's name, too.
+        let e = rename_no_replace(&g.0.join("from"), &g.0.join("to-dir")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        rename_no_replace(&g.0.join("from"), &g.0.join("free")).unwrap();
+        assert_eq!(std::fs::read_to_string(g.0.join("free")).unwrap(), "new");
+    }
+
+    #[test]
+    fn an_entry_that_cant_be_moved_aside_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let g = Grant::new();
+        repo(&g, "proj");
+        let mut guard = g.plan();
+        g.files(&[(r"proj\.git\commondir", "x")]);
+        // Open elsewhere without delete sharing: it can't be renamed.
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(g.0.join(r"proj\.git\commondir"))
+            .unwrap();
+        let notes = guard.finish();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("couldn't move them aside")
+                && notes[0].contains(r"proj\.git\commondir")
+                && notes[0].contains("Tell the user"),
+            "{notes:?}"
+        );
+        assert!(g.0.join(r"proj\.git\commondir").is_file());
+    }
+
+    #[test]
+    fn folders_waiting_to_be_listed_stay_within_the_limit() {
+        let g = Grant::new();
+        let wide: Vec<String> = (0..200).map(|i| format!(r"wide\d{i:03}")).collect();
+        g.dirs(&wide.iter().map(String::as_str).collect::<Vec<_>>());
+        repo(&g, "proj");
+        let mut walk = Walk::new(std::slice::from_ref(&g.0), 20);
+        walk.find(&g.0);
+        assert!(walk.incomplete);
+        assert!(walk.folders <= 20, "{}", walk.folders);
+        assert!(walk.peak_queue <= 20, "{}", walk.peak_queue);
+        // Shallow first: the repository beside the wide folder is still found.
+        assert_eq!(walk.git_dirs.len(), 1);
+        let guard = Guard::plan_within(std::slice::from_ref(&g.0), 20).unwrap();
+        assert!(guard.incomplete && guard.git_dirs() == 1);
+    }
+
+    #[test]
+    fn overlapping_grants_protect_each_repository_once_in_the_same_order() {
+        let g = Grant::new();
+        repo(&g, r"a\proj");
+        repo(&g, r"b\other");
+        g.files(&[(r"a\proj\sub\.git", "gitdir: ../../../b/other/.git\n")]);
+        let roots = [g.0.clone(), g.0.join("a"), g.0.join(r"a\proj")];
+        let first = Guard::plan(&roots).unwrap();
+        let second = Guard::plan(&roots).unwrap();
+        assert_eq!(first.git_dirs(), 2);
+        assert_eq!(
+            (&first.read, &first.read_write, &first.watch),
+            (&second.read, &second.read_write, &second.watch)
+        );
+        let unique: HashSet<String> = first.read.iter().map(|p| key(p)).collect();
+        assert_eq!(unique.len(), first.read.len(), "{:?}", first.read);
+        let unique: HashSet<String> = first.watch.iter().map(|p| key(p)).collect();
+        assert_eq!(unique.len(), first.watch.len(), "{:?}", first.watch);
     }
 }

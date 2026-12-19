@@ -958,6 +958,77 @@ mod tests {
         }
     }
 
+    /// A started tree with no process: it runs until cancelled, or its status can't be read
+    /// (`fail`); once it's gone, the backend has a note.
+    struct Noted {
+        fail: bool,
+    }
+
+    impl Started for Noted {
+        fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
+            Vec::new()
+        }
+        fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+            if self.fail {
+                Err(std::io::Error::other("status unreadable"))
+            } else {
+                Ok(None)
+            }
+        }
+        fn kill(&mut self) {}
+        fn finish(&mut self) -> Vec<String> {
+            vec!["Moved aside: commondir".into()]
+        }
+    }
+
+    struct Noting {
+        fail: bool,
+    }
+
+    impl SandboxBackend for Noting {
+        fn name(&self) -> &'static str {
+            "noting"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn confine(&self, _launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
+            Ok(Confined::Started(Box::new(Noted { fail: self.fail })))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_backends_notes_survive_a_cancel_and_an_unreadable_status() {
+        let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.cancel();
+        });
+        let e = Sandbox::with_backend(Arc::new(Noting { fail: false }))
+            .run(test_launch("x"), &policy, false, limits(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e, "cancelled\n[Moved aside: commondir]");
+
+        let e = Sandbox::with_backend(Arc::new(Noting { fail: true }))
+            .run(
+                test_launch("x"),
+                &policy,
+                false,
+                limits(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            e.starts_with("the command's status couldn't be read")
+                && e.ends_with("\n[Moved aside: commondir]"),
+            "{e}"
+        );
+    }
+
     #[tokio::test]
     async fn a_backend_started_process_is_run_to_its_end_or_cancelled() {
         let policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);

@@ -508,7 +508,14 @@ fn start(
         .map(PathBuf::from)
         .collect();
     let mut paths = Paths::plan(policy, &system, home.as_deref(), support, &RealDisk)?;
+    let guarding = Instant::now();
     let guard = Guard::plan(&policy.guard_repos)?;
+    tracing::debug!(
+        ms = guarding.elapsed().as_millis(),
+        git_dirs = guard.git_dirs(),
+        incomplete = guard.incomplete,
+        "command sandbox: git folders found"
+    );
     if !guard.is_empty() && !support.guard {
         return Err(
             "this version of Windows can't keep a command from changing git's configuration \
@@ -521,8 +528,6 @@ fn start(
     tracing::debug!(
         ms = begun.elapsed().as_millis(),
         denied = paths.deny.len(),
-        git_dirs = guard.git_dirs(),
-        guard_incomplete = guard.incomplete,
         "command sandbox: planned"
     );
     // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
@@ -922,7 +927,13 @@ impl Started for Contained {
 
     /// The tree is gone: moves aside what it created in place of a protected git entry.
     fn finish(&mut self) -> Vec<String> {
-        self.guard.finish()
+        let checking = Instant::now();
+        let notes = self.guard.finish();
+        tracing::debug!(
+            ms = checking.elapsed().as_millis(),
+            "command sandbox: git folders checked"
+        );
+        notes
     }
 }
 
@@ -2269,7 +2280,7 @@ T 'missing worktrees in submodule' { New-Item -ItemType Directory .git\modules\m
             assert!(aside.exists(), "{created} wasn't moved aside\n{out}");
             after.remove(&git_dir.join(created).display().to_string());
         }
-        assert!(out.contains("The sandbox moved aside"), "{out}");
+        assert!(out.contains("so the sandbox moved them aside"), "{out}");
         assert!(
             out.contains(r"\.git\commondir` (now `commondir.blocked`)"),
             "{out}"

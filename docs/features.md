@@ -779,9 +779,10 @@ sandbox](#the-macos-sandbox)), a command can't change what git runs or reads its
 from in a repository in a folder you granted read-write. Windows' sandbox has rules only for
 paths, not for names, so before each command the app looks through each read-write folder
 for repositories: `.git` folders and `.git` files (a submodule's or linked worktree's), up
-to 8 folders deep and 5,000 folders per command, without entering `node_modules`, `target`,
-`.venv`, `venv`, `__pycache__`, `.tox`, `.gradle`, `.next`, `bower_components`, `AppData`,
-`.cache`, `.cargo`, `.rustup`, `.npm`, `.nuget` or `.m2`. In each repository's git folder,
+to 8 folders deep, 5,000 folders and 256 repositories (submodules and linked worktrees
+included) per command, without entering `node_modules`, `target`, `.venv`, `venv`,
+`__pycache__`, `.tox`, `.gradle`, `.next`, `bower_components`, `AppData`, `.cache`,
+`.cargo`, `.rustup`, `.npm`, `.nuget` or `.m2`. In each repository's git folder,
 and in those of its submodules and linked worktrees, the command can't change `config`,
 `config.worktree`, `commondir`, `hooks`, `info` (`info/exclude` included) or what's in
 `modules` and `worktrees` beyond the submodules' and worktrees' own working files, nor any
@@ -791,10 +792,17 @@ repository in it fails while a command runs. These hold however a path is spelle
 case, the short name `GIT~1`, trailing dots or spaces, an alternate data stream such as
 `config:x`) and through a junction, symbolic link or hard link. An entry that didn't exist
 when the command started (`commondir`, say, or a new submodule's folder) can't be stopped from
-being created; if one exists when the command ends, the app moves it aside to
-`<name>.blocked`, where git never reads it, and the command's result says so. Everything else
-git needs works: `git add`, `commit`, `switch`, `merge`, `rebase`, `stash` and branches named
-`config`, also in submodules and linked worktrees. Refused there, as on macOS: `git config`,
+being created. When the command ends, the app tries to move any that now exist aside to
+`<name>.blocked` (or `<name>.blocked-2` and so on; it never replaces a file), where git doesn't
+read them, and the command's result lists each one and where it went. If one can't be moved
+(another program has it open, say), the result says so instead and asks you to remove it
+before you run git in that folder. The app can't tell who made such an entry: if you (or your
+editor) add a submodule, linked worktree, hooks folder or the like to that repository while a
+command is running, it's moved aside too — move it back from `<name>.blocked` once the command
+has ended. If you stop the run while a command is running, its result isn't shown; what was
+moved aside is still recorded in the app's log. Common git operations still work there: `git
+add`, `commit`, `switch`, `merge`, `rebase`, `stash` and branches named `config`, also in
+submodules and linked worktrees. Refused there, as on macOS: `git config`,
 `git remote add`, `git submodule add`, `git worktree add` and `prune`, and `git push -u` or
 `git branch -u` — run those yourself. Unlike macOS, a command can create a repository in a
 granted folder (`git init`, `git clone`); it's protected from the next command on, but
@@ -859,7 +867,8 @@ after it ends), one deeper than 8 folders, in a skipped folder (such as `node_mo
 past the 5,000-folder limit; and an entry that didn't exist when a command started (such as
 `.git/commondir`), from the moment the command creates it until it ends and the app moves it
 aside — git run in that folder meanwhile, by you, your shell prompt or your editor, would use
-it. The file tools refuse writes inside `.git` on every platform. Grant a repository
+it — and one the app couldn't move aside, until you remove it (the result says which). The
+file tools refuse writes inside `.git` on every platform. Grant a repository
 read-only unless a command needs to change it, and keep **Run command** on *Ask* in a
 read-write one so you see each command first.
 
