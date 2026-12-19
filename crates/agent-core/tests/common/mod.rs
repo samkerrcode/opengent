@@ -20,7 +20,7 @@ pub struct MockServer {
 }
 
 /// Serves exactly one request with `status` and `body`, written `chunk` bytes at a time with
-/// `delay` between writes.
+/// `delay` between writes (a zero `delay` yields instead of arming a timer).
 pub async fn serve_once(
     status: &'static str,
     body: &'static [u8],
@@ -50,7 +50,14 @@ pub async fn serve_once(
         for part in body.chunks(chunk.max(1)) {
             sock.write_all(part).await.unwrap();
             sock.flush().await.unwrap();
-            tokio::time::sleep(delay).await;
+            // A zero sleep still waits for the next timer tick (about 1 ms, and much coarser on
+            // Windows), thousands of times at small chunk sizes. Yielding lets the client read
+            // between writes without a timer.
+            if delay.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(delay).await;
+            }
         }
         sock.shutdown().await.ok();
     });
