@@ -28,6 +28,13 @@ under *Unreleased*.
 - **Commands**: A `run_command` timeout written as a whole number with a decimal point or
   exponent (`45000.0`, `4.5e4`) is now accepted instead of failing the call.
 
+### Security
+
+- **Platform**: The Vite build tool is updated to 8.3.8 for GHSA-p4f5-76q4-ffq7 (code
+  injection through a crafted request to a network-exposed dev server). Released apps were not
+  affected: Vite only builds the bundle and its dev server isn't shipped. In development, the
+  dev server listens on the network only when `TAURI_DEV_HOST` is set.
+
 - **Tools**: On Windows, a command that may use the network starts about two seconds faster:
   once a command has used a network relay, the next command's relay is started in the
   background. Each relay still serves only one command.
