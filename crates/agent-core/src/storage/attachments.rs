@@ -59,6 +59,10 @@ pub struct AttachmentMeta {
     pub page_count: Option<u32>,
     /// PDFs only: leading pages stored as images (at most `page_count`).
     pub pages_rendered: u32,
+    /// PDFs only: numbers (from 1, ascending) of the stored pages that came out (almost) all
+    /// white. Either the page is empty or the renderer could not draw what is on it (#69).
+    #[serde(default)]
+    pub blank_pages: Vec<u32>,
 }
 
 /// How an attachment reaches the model.
@@ -135,6 +139,8 @@ pub struct PreparedAttachment {
 pub struct PageRef {
     pub sha256: String,
     pub mime: String,
+    /// The image is (almost) all white (`pdf::looks_blank`). Always false for thumbnails.
+    pub looks_blank: bool,
 }
 
 /// What to read from disk to send one attachment, resolved on the database thread
@@ -221,7 +227,9 @@ pub struct AttachmentStore {
 
 /// `AttachmentMeta` columns for a query over `attachments a`.
 const META_COLUMNS: &str = "a.id, a.sha256, a.name, a.mime, a.size_bytes, a.char_count, \
-    a.page_count, (SELECT COUNT(*) FROM attachment_pages p WHERE p.attachment_id = a.id)";
+    a.page_count, (SELECT COUNT(*) FROM attachment_pages p WHERE p.attachment_id = a.id), \
+    (SELECT group_concat(p.page_index + 1) FROM attachment_pages p \
+        WHERE p.attachment_id = a.id AND p.looks_blank)";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -422,7 +430,7 @@ impl AttachmentStore {
         for page in pdf.iter().flat_map(|p| &p.pages) {
             let sha256 = hex(&Sha256::digest(&page.bytes));
             blobs.write(&sha256, &page.bytes)?;
-            pages.push((sha256, page.mime));
+            pages.push((sha256, page.mime, page.looks_blank));
         }
         let thumbnail = match &pdf {
             Some(p) => {
@@ -445,9 +453,15 @@ impl AttachmentStore {
             char_count: file.char_count,
             page_count: None,
             pages_rendered: 0,
+            blank_pages: Vec::new(),
         });
         record.page_count = pdf.as_ref().map(|p| p.page_count);
         record.pages_rendered = pages.len() as u32;
+        record.blank_pages = (1..)
+            .zip(&pages)
+            .filter(|(_, (_, _, blank))| *blank)
+            .map(|(number, _)| number)
+            .collect();
 
         let tx = conn.unchecked_transaction().map_err(sql_err)?;
         if replacing {
@@ -490,11 +504,11 @@ impl AttachmentStore {
             )
             .map_err(sql_err)?;
         }
-        for (index, (sha256, mime)) in pages.iter().enumerate() {
+        for (index, (sha256, mime, blank)) in pages.iter().enumerate() {
             tx.execute(
-                "INSERT INTO attachment_pages (attachment_id, page_index, sha256, mime)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![record.id, index as i64, sha256, mime],
+                "INSERT INTO attachment_pages (attachment_id, page_index, sha256, mime, looks_blank)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![record.id, index as i64, sha256, mime, blank],
             )
             .map_err(sql_err)?;
         }
@@ -632,7 +646,7 @@ impl AttachmentStore {
     pub fn pages(&self, conn: &Connection, meta: &AttachmentMeta) -> Result<Vec<PageRef>> {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT sha256, mime FROM attachment_pages WHERE attachment_id = ?1
+                "SELECT sha256, mime, looks_blank FROM attachment_pages WHERE attachment_id = ?1
                  ORDER BY page_index",
             )
             .map_err(sql_err)?;
@@ -641,6 +655,7 @@ impl AttachmentStore {
                 Ok(PageRef {
                     sha256: r.get(0)?,
                     mime: r.get(1)?,
+                    looks_blank: r.get(2)?,
                 })
             })
             .map_err(sql_err)?;
@@ -658,7 +673,11 @@ impl AttachmentStore {
             .optional()
             .map_err(sql_err)?;
         Ok(match row {
-            Some((Some(sha256), Some(mime))) => Some(PageRef { sha256, mime }),
+            Some((Some(sha256), Some(mime))) => Some(PageRef {
+                sha256,
+                mime,
+                looks_blank: false,
+            }),
             _ => None,
         })
     }
@@ -704,6 +723,7 @@ impl AttachmentStore {
                         Ok(PageData {
                             mime: p.mime.clone(),
                             data_base64: self.encoded(&p.sha256, || self.read_page(p))?,
+                            looks_blank: p.looks_blank,
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -787,7 +807,19 @@ fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentMeta> {
         char_count: r.get(5)?,
         page_count: r.get(6)?,
         pages_rendered: r.get(7)?,
+        blank_pages: blank_pages(r.get(8)?),
     })
+}
+
+/// Page numbers from `group_concat`, which promises no order.
+fn blank_pages(list: Option<String>) -> Vec<u32> {
+    let mut pages: Vec<u32> = list
+        .iter()
+        .flat_map(|l| l.split(','))
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    pages.sort_unstable();
+    pages
 }
 
 #[cfg(test)]
@@ -799,7 +831,8 @@ mod tests {
 
     /// Stands in for the OS renderer: one distinct fake image per page, capped like the
     /// real one, and a count of how often it ran. `slow` makes it stop after one page, as
-    /// if the time budget ran out.
+    /// if the time budget ran out. Pages of a document whose content streams are all empty
+    /// (`fixtures::empty_pdf`) look blank.
     #[derive(Default)]
     struct FakeRasterizer {
         renders: AtomicUsize,
@@ -817,6 +850,7 @@ mod tests {
             if page_count == 0 {
                 return Err(Error::InvalidInput("the PDF is damaged".into()));
             }
+            let blank = !text.contains("re f");
             let rendered = if self.slow.load(Ordering::SeqCst) {
                 1
             } else {
@@ -828,11 +862,13 @@ mod tests {
                     .map(|i| PageImage {
                         mime: "image/png",
                         bytes: format!("page {i} of {}", bytes.len()).into_bytes(),
+                        looks_blank: blank,
                     })
                     .collect(),
                 thumbnail: PageImage {
                     mime: "image/png",
                     bytes: format!("thumbnail of {}", bytes.len()).into_bytes(),
+                    looks_blank: false,
                 },
             })
         }
@@ -1166,6 +1202,39 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The renderer's blank flags are stored per page and come back on the attachment, on
+    /// its page references and on the pages loaded for a request.
+    #[test]
+    fn blank_pages_are_recorded_and_reported() {
+        let (c, store, dir) = setup();
+        let import = |name: &str, bytes: &[u8]| {
+            let file = dir.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            store.import_file(&c, &file).unwrap()
+        };
+        let drawn = import("drawn.pdf", &fixtures::pdf(&pages(2)));
+        assert!(drawn.blank_pages.is_empty());
+        let empty = import("empty.pdf", &fixtures::empty_pdf());
+        assert_eq!(empty.blank_pages, vec![1]);
+        assert_eq!(store.get(&c, &empty.id).unwrap().unwrap(), empty);
+
+        let refs = store.pages(&c, &empty).unwrap();
+        assert!(refs.iter().all(|p| p.looks_blank));
+        assert!(!store.thumbnail(&c, &empty).unwrap().unwrap().looks_blank);
+        let source = store.source(&c, empty, true).unwrap();
+        let AttachmentContent::Pages { pages, .. } = store.load_content(&source).unwrap() else {
+            panic!("expected pages")
+        };
+        assert!(pages.iter().all(|p| p.looks_blank));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blank_page_lists_are_sorted_whatever_order_sqlite_joins_them_in() {
+        assert_eq!(blank_pages(Some("3,1,20".into())), vec![1, 3, 20]);
+        assert_eq!(blank_pages(None), Vec::<u32>::new());
+    }
+
     #[test]
     fn blob_names_that_are_not_hashes_are_never_read() {
         let (_c, store, dir) = setup();
@@ -1174,6 +1243,7 @@ mod tests {
             let page = PageRef {
                 sha256: sha256.into(),
                 mime: "image/png".into(),
+                looks_blank: false,
             };
             assert!(store.read_page(&page).is_err());
         }

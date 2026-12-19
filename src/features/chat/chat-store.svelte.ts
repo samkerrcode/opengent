@@ -449,6 +449,8 @@ class ChatStore {
       size_bytes: 0,
       page_count: a.page_count,
       pages_rendered: a.pages_rendered ?? 0,
+      // Already sent once; the chip's warning was shown then.
+      blank_pages: [],
     }));
     await this.send(chat, prev.text, replaceFrom);
   }

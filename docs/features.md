@@ -166,7 +166,15 @@ Each page reaches the model labeled with its document and page number, so pages 
 several PDFs in one message stay apart. The chip shows what will be sent: *PDF · 12 pages*,
 or *PDF · pages 1–20 of 57* when the document is longer than the page limit; the model is
 told about the cut too. Attaching the same PDF again reuses the stored pages, unless the
-earlier import was cut short (see below) — then it is rendered again.
+earlier import was cut short (see below) or an app update changed how pages are drawn —
+then it is rendered again, and earlier messages with that PDF use the new pages too.
+
+A page that comes out almost entirely white is flagged: the chip says so (*⚠ page 3 looks
+blank*), and the model is told that the page image may be missing content rather than
+being an empty page. Either the page really is empty, or the operating system's renderer
+could not draw it. Windows' renderer is known to draw some PDFs saved from a web browser
+("Save as PDF") as white pages. If the PDF shows content in another viewer, attach a
+screenshot of the page instead.
 
 One request carries at most 100 images and about 16 MiB of image data, counting attached
 images and PDF pages together, so a chat full of PDFs stays within what providers accept.
@@ -187,6 +195,8 @@ yet and very small print may be misread. Each PDF keeps its original plus its pa
 on disk (typically 2–8 MiB for 20 pages); attachments are not deleted from disk yet, even
 when their chat is. A dropped PDF is rendered before the app checks whether the chat's model
 can use it. On Linux and other platforms without a built-in renderer, PDFs are skipped.
+On Windows, some PDFs come out partly drawn or blank; blank pages are flagged, but a page
+that is only missing part of its content is not.
 
 ### History & search
 

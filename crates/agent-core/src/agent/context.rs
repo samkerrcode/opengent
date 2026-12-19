@@ -503,6 +503,8 @@ pub fn encode_base64(bytes: &[u8]) -> Arc<str> {
 pub struct PageData {
     pub mime: String,
     pub data_base64: Arc<str>,
+    /// The image came out (almost) all white (`pdf::looks_blank`); its label says so.
+    pub looks_blank: bool,
 }
 
 impl PageData {
@@ -510,6 +512,7 @@ impl PageData {
         Self {
             mime,
             data_base64: encode_base64(bytes),
+            looks_blank: false,
         }
     }
 }
@@ -535,7 +538,9 @@ pub enum AttachmentContent {
 
 impl AttachmentContent {
     pub fn image(mime: String, bytes: &[u8]) -> Self {
-        let PageData { mime, data_base64 } = PageData::new(mime, bytes);
+        let PageData {
+            mime, data_base64, ..
+        } = PageData::new(mime, bytes);
         Self::Image { mime, data_base64 }
     }
 }
@@ -649,13 +654,19 @@ fn pdf_manifest(
     out
 }
 
-/// Precedes each PDF page image, so pages from several documents stay attributable.
-fn page_label(name: &str, number: usize, total: u32) -> String {
+/// Precedes each PDF page image, so pages from several documents stay attributable. A page
+/// that rendered (almost) all white is marked, so the model doesn't report a page the
+/// renderer failed to draw (#69) as an empty one.
+fn page_label(name: &str, number: usize, total: u32, looks_blank: bool) -> String {
+    let note = if looks_blank { BLANK_PAGE_NOTE } else { "" };
     format!(
-        "<page attachment=\"{}\" number=\"{number}\" of=\"{total}\" />",
+        "<page attachment=\"{}\" number=\"{number}\" of=\"{total}\"{note} />",
         escape(name)
     )
 }
+
+const BLANK_PAGE_NOTE: &str = " note=\"this image of the page is almost entirely white: the page \
+    may be empty, or the PDF renderer may have failed to draw its content\"";
 
 fn omitted(name: &str, mime: &str, reason: &str, path: &str) -> String {
     format!(
@@ -767,7 +778,7 @@ pub fn render_message_within(
                         ));
                         for (i, p) in pages[..fit].iter().enumerate() {
                             images.push(ContentBlock::Text {
-                                text: page_label(name, i + 1, *total),
+                                text: page_label(name, i + 1, *total, p.looks_blank),
                             });
                             images.push(ContentBlock::Image {
                                 mime: p.mime.clone(),
@@ -1927,6 +1938,7 @@ mod tests {
         let page = PageData {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
+            looks_blank: false,
         };
         let contents = AttachmentContents::from([
             ("t".to_string(), AttachmentContent::Text("hi".into())),
@@ -2113,6 +2125,30 @@ mod tests {
         }
         // Each page is budgeted like an image.
         assert!(message_tokens(&r) >= 3 * 1_500);
+    }
+
+    #[test]
+    fn a_page_that_looks_blank_is_labeled_as_such() {
+        let (msg, mut contents) = pdf_message(2, 2);
+        if let Some(AttachmentContent::Pages { pages, .. }) = contents.get_mut("p1") {
+            pages[1].looks_blank = true;
+        }
+        let r = render_message(&msg, &contents, true);
+        let labels: Vec<&str> = r
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } if text.starts_with("<page ") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "<page attachment=\"re&quot;port.pdf\" number=\"1\" of=\"2\" />".to_owned(),
+                format!("<page attachment=\"re&quot;port.pdf\" number=\"2\" of=\"2\"{BLANK_PAGE_NOTE} />"),
+            ]
+        );
     }
 
     #[test]

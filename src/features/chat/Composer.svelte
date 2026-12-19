@@ -3,7 +3,14 @@
   import ModelPicker from "$features/providers/ModelPicker.svelte";
   import ToolsMenu from "$features/mcp/ToolsMenu.svelte";
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
-  import { attachmentDataUrl, attachmentKind, blockedReason, pdfLabel } from "$lib/attachments";
+  import {
+    BLANK_PAGES_HINT,
+    attachmentDataUrl,
+    attachmentKind,
+    blankPagesLabel,
+    blockedReason,
+    pdfLabel,
+  } from "$lib/attachments";
   import type { Agent, AttachmentMeta, PermissionScope } from "$lib/ipc/commands";
 
   let {
@@ -114,7 +121,8 @@
     {#if pending.length}
       <ul class="pending" aria-label="Attachments for this message">
         {#each pending as a (a.id)}
-          <li class="file" class:unsupported={unsupported.has(a.id)}>
+          {@const blank = attachmentKind(a) === "pdf" ? blankPagesLabel(a.blank_pages) : null}
+          <li class="file" class:unsupported={unsupported.has(a.id)} class:warn={blank !== null && !unsupported.has(a.id)}>
             {#if attachmentKind(a) !== "text"}
               <!-- Images show themselves; PDFs a small image of page 1. -->
               {#await attachmentDataUrl(a.id) then url}
@@ -128,6 +136,12 @@
               title={unsupported.has(a.id) ? `${a.name}: ${unsupported.get(a.id)}` : a.name}
             >{a.name}</span>
             <span class="file-meta">{fmtMeta(a)}</span>
+            {#if blank}
+              <span class="file-warning" title={`${a.name}: ${blank}. ${BLANK_PAGES_HINT}`}>
+                <span aria-hidden="true">⚠</span>
+                {blank}
+              </span>
+            {/if}
             <button type="button" class="file-remove" aria-label="Remove {a.name}" onclick={() => onremoveattachment(a.id)}>✕</button>
           </li>
         {/each}
@@ -269,6 +283,15 @@
   }
   .file.unsupported {
     border-color: var(--danger);
+  }
+  .file.warn {
+    max-width: 380px;
+    border-color: var(--warning-border);
+    background: var(--warning-soft);
+  }
+  .file-warning {
+    color: var(--warning);
+    white-space: nowrap;
   }
   .file.unsupported .file-name {
     color: var(--danger);

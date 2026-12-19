@@ -4,13 +4,16 @@
 
 use windows::core::{Error as WinError, Result as WinResult, HRESULT};
 use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
-use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder, BitmapInterpolationMode};
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapEncoder, BitmapInterpolationMode, BitmapPixelFormat,
+    BitmapTransform, ColorManagementMode, ExifOrientationMode,
+};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::UI::Color;
 
 use super::support::{corrupt, encrypted, failed, Budget, Target};
-use super::{PageImage, PdfRasterizer, RenderOptions, RenderedPdf};
+use super::{looks_blank, PageImage, PdfRasterizer, RenderOptions, RenderedPdf};
 use crate::Result;
 
 /// `HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD)`: the document needs a password to open.
@@ -71,12 +74,12 @@ fn render(bytes: &[u8], opts: &RenderOptions) -> Result<RenderedPdf> {
         if index > 0 && budget.spent() {
             break;
         }
-        pages.push(render_page(&doc, index, Target::page(opts), opts)?);
+        pages.push(render_page(&doc, index, Target::page(opts), opts, true)?);
     }
     Ok(RenderedPdf {
         page_count: total,
         pages,
-        thumbnail: render_page(&doc, 0, Target::thumbnail(opts), opts)?,
+        thumbnail: render_page(&doc, 0, Target::thumbnail(opts), opts, false)?,
     })
 }
 
@@ -96,6 +99,7 @@ fn render_page(
     index: u32,
     target: Target,
     opts: &RenderOptions,
+    check_blank: bool,
 ) -> Result<PageImage> {
     let page = doc.GetPage(index).map_err(|_| corrupt())?;
     let result = (|| {
@@ -109,17 +113,20 @@ fn render_page(
         let win = |e: WinError| failed(e.code());
         let png = render_png(&page, width, height).map_err(win)?;
         let png = constrain_png(png, width, height).map_err(win)?;
+        let looks_blank = check_blank && is_blank(&png).map_err(win)?;
         let bytes = read_all(&png).map_err(win)?;
         if bytes.len() <= opts.jpeg_over_bytes {
             return Ok(PageImage {
                 mime: "image/png",
                 bytes,
+                looks_blank,
             });
         }
         // Re-encode the rendered bitmap rather than rasterizing the page a second time.
         Ok(PageImage {
             mime: "image/jpeg",
             bytes: to_jpeg(&png).map_err(win)?,
+            looks_blank,
         })
     })();
     let _ = page.Close();
@@ -156,6 +163,27 @@ fn constrain_png(
     drop(decoder);
     out.Seek(0)?;
     Ok(out)
+}
+
+/// Decodes the final page image to 8-bit BGRA and checks it with `looks_blank`.
+fn is_blank(png: &InMemoryRandomAccessStream) -> WinResult<bool> {
+    png.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(png)?.join()?;
+    let (width, height) = (
+        decoder.PixelWidth()? as usize,
+        decoder.PixelHeight()? as usize,
+    );
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Ignore,
+            &BitmapTransform::new()?,
+            ExifOrientationMode::IgnoreExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .join()?
+        .DetachPixelData()?;
+    Ok(looks_blank(&pixels, width, height, width * 4, 4))
 }
 
 fn render_png(page: &PdfPage, width: u32, height: u32) -> WinResult<InMemoryRandomAccessStream> {

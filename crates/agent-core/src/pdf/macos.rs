@@ -8,14 +8,14 @@ use objc2_core_foundation::{
     CFData, CFDictionary, CFMutableData, CFNumber, CFString, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
-    CGDataProvider, CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPDFBox, CGPDFDocument,
-    CGPDFPage,
+    kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage,
+    CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace, CGContext, CGDataProvider,
+    CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPDFBox, CGPDFDocument, CGPDFPage,
 };
 use objc2_image_io::{kCGImageDestinationLossyCompressionQuality, CGImageDestination};
 
 use super::support::{corrupt, encrypted, failed, Budget, Target};
-use super::{PageImage, PdfRasterizer, RenderOptions, RenderedPdf};
+use super::{looks_blank, PageImage, PdfRasterizer, RenderOptions, RenderedPdf};
 use crate::Result;
 
 pub(super) struct CoreGraphicsRasterizer;
@@ -61,9 +61,15 @@ fn render(bytes: &[u8], opts: &RenderOptions) -> Result<RenderedPdf> {
         pages.push(autoreleasepool(|_| {
             let page = CGPDFDocument::page(doc, number).ok_or_else(corrupt)?;
             if number == 1 {
-                thumbnail = Some(render_page(&page, &space, Target::thumbnail(opts), opts)?);
+                thumbnail = Some(render_page(
+                    &page,
+                    &space,
+                    Target::thumbnail(opts),
+                    opts,
+                    false,
+                )?);
             }
-            render_page(&page, &space, Target::page(opts), opts)
+            render_page(&page, &space, Target::page(opts), opts, true)
         })?);
     }
     Ok(RenderedPdf {
@@ -78,6 +84,7 @@ fn render_page(
     space: &CGColorSpace,
     target: Target,
     opts: &RenderOptions,
+    check_blank: bool,
 ) -> Result<PageImage> {
     let page = Some(page);
     // The crop box is what a viewer shows (CoreGraphics clamps it to the media box).
@@ -123,17 +130,31 @@ fn render_page(
     CGContext::clip_to_rect(ctx, crop);
     CGContext::draw_pdf_page(ctx, page);
 
+    let looks_blank = check_blank && {
+        let data = CGBitmapContextGetData(ctx);
+        let stride = CGBitmapContextGetBytesPerRow(ctx);
+        let (width, height) = (width as usize, height as usize);
+        !data.is_null() && {
+            // SAFETY: the context owns a buffer of `height` rows of `stride` bytes (8-bit
+            // RGBX, as created above) that lives as long as `ctx`, and nothing draws into it
+            // while this slice is read.
+            let pixels = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), stride * height) };
+            looks_blank(pixels, width, height, stride, 4)
+        }
+    };
     let image = CGBitmapContextCreateImage(ctx).ok_or_else(|| failed("no image"))?;
     let png = encode(&image, "public.png", None)?;
     if png.len() <= opts.jpeg_over_bytes {
         return Ok(PageImage {
             mime: "image/png",
             bytes: png,
+            looks_blank,
         });
     }
     Ok(PageImage {
         mime: "image/jpeg",
         bytes: encode(&image, "public.jpeg", Some(opts.jpeg_quality))?,
+        looks_blank,
     })
 }
 

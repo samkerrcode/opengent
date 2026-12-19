@@ -133,6 +133,10 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_id, attachment_id)
     );
     CREATE INDEX workspace_inputs_by_attachment ON workspace_inputs(attachment_id);",
+    // v10: a rendered PDF page that came out (almost) all white (`pdf::looks_blank`, #69).
+    // Pages stored before are unknown (0); `pdf::RENDER_VERSION` 3 re-renders them when the
+    // file is attached again.
+    "ALTER TABLE attachment_pages ADD COLUMN looks_blank INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build creates and understands.
@@ -350,5 +354,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reason, None);
+    }
+
+    /// A v9 database gains the pages' blank flag; existing pages read as not blank.
+    #[test]
+    fn v10_upgrades_a_database_stopped_at_v9() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(9).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO attachments (id, sha256, name, mime, size_bytes, char_count, created_at)
+             VALUES ('a', 'h', 'f.pdf', 'application/pdf', 1, 0, 0);
+             INSERT INTO attachment_pages (attachment_id, page_index, sha256, mime)
+             VALUES ('a', 0, 'p', 'image/png');",
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), latest());
+        let blank: bool = conn
+            .query_row("SELECT looks_blank FROM attachment_pages", [], |r| r.get(0))
+            .unwrap();
+        assert!(!blank);
     }
 }

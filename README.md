@@ -248,8 +248,9 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
 - **Attachments** are never deleted from disk, even when their chat is.
 - **PDFs** are rendered inside the app's process by the OS renderer, not in a sandboxed
   helper, and the time budget is only checked between pages (see [SECURITY.md](SECURITY.md)).
-  On Windows, some PDFs render blank or incomplete page images
-  ([#69](https://github.com/samkerrcode/opengent/issues/69)).
+  On Windows, some PDFs render blank or incomplete page images; blank pages are flagged
+  on the chip and to the model
+  ([#228](https://github.com/samkerrcode/opengent/issues/228)).
 - **Installers** are unsigned, so macOS and Windows warn on first launch (see
   [Install](#install), [#95](https://github.com/samkerrcode/opengent/issues/95),
   [#96](https://github.com/samkerrcode/opengent/issues/96)).

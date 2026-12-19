@@ -35,6 +35,21 @@ export function pdfLabel(pageCount: number | null | undefined, shown: number | n
   return `PDF · ${pageCount} ${pageCount === 1 ? "page" : "pages"}`;
 }
 
+/** Short chip text for a PDF whose rendered pages came out (almost) all white, or null if
+ * none did: such a page is empty, or the PDF renderer could not draw it (#69). */
+export function blankPagesLabel(blankPages: readonly number[] | undefined): string | null {
+  const pages = blankPages ?? [];
+  if (pages.length === 0) return null;
+  if (pages.length === 1) return `page ${pages[0]} looks blank`;
+  const shown = pages.length > 4 ? `${pages.slice(0, 3).join(", ")} and ${pages.length - 3} more` : pages.join(", ");
+  return `pages ${shown} look blank`;
+}
+
+/** The full warning behind `blankPagesLabel`, for its tooltip. */
+export const BLANK_PAGES_HINT =
+  "The page may be empty, or the PDF renderer may have failed to draw what is on it. Check the PDF before " +
+  "sending; if content is missing, attach a screenshot of the page instead.";
+
 const cache = new Map<string, Promise<string | null>>();
 
 /** Thumbnail source for an image attachment, or a small image of a PDF's page 1. */
