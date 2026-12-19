@@ -136,13 +136,15 @@
               title={unsupported.has(a.id) ? `${a.name}: ${unsupported.get(a.id)}` : a.name}
             >{a.name}</span>
             <span class="file-meta">{fmtMeta(a)}</span>
+            <button type="button" class="file-remove" aria-label="Remove {a.name}" onclick={() => onremoveattachment(a.id)}>✕</button>
             {#if blank}
-              <span class="file-warning" title={`${a.name}: ${blank}. ${BLANK_PAGES_HINT}`}>
+              <!-- Its own line, so the file name and Remove keep their room; the hint is
+                   read out too, not only shown on hover. -->
+              <span class="file-warning" title={BLANK_PAGES_HINT}>
                 <span aria-hidden="true">⚠</span>
-                {blank}
+                {blank}<span class="visually-hidden">. {BLANK_PAGES_HINT}</span>
               </span>
             {/if}
-            <button type="button" class="file-remove" aria-label="Remove {a.name}" onclick={() => onremoveattachment(a.id)}>✕</button>
           </li>
         {/each}
       </ul>
@@ -285,13 +287,17 @@
     border-color: var(--danger);
   }
   .file.warn {
-    max-width: 380px;
+    flex-wrap: wrap;
+    max-width: min(100%, 360px);
     border-color: var(--warning-border);
     background: var(--warning-soft);
   }
   .file-warning {
+    flex-basis: 100%;
+    min-width: 0;
     color: var(--warning);
-    white-space: nowrap;
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
   }
   .file.unsupported .file-name {
     color: var(--danger);

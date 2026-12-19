@@ -832,7 +832,8 @@ mod tests {
     /// Stands in for the OS renderer: one distinct fake image per page, capped like the
     /// real one, and a count of how often it ran. `slow` makes it stop after one page, as
     /// if the time budget ran out. Pages of a document whose content streams are all empty
-    /// (`fixtures::empty_pdf`) look blank.
+    /// (`fixtures::empty_pdf`) look blank, and so does page N of one containing the comment
+    /// `% blank page N` (`with_blank_pages`).
     #[derive(Default)]
     struct FakeRasterizer {
         renders: AtomicUsize,
@@ -850,7 +851,7 @@ mod tests {
             if page_count == 0 {
                 return Err(Error::InvalidInput("the PDF is damaged".into()));
             }
-            let blank = !text.contains("re f");
+            let empty = !text.contains("re f");
             let rendered = if self.slow.load(Ordering::SeqCst) {
                 1
             } else {
@@ -862,7 +863,7 @@ mod tests {
                     .map(|i| PageImage {
                         mime: "image/png",
                         bytes: format!("page {i} of {}", bytes.len()).into_bytes(),
-                        looks_blank: blank,
+                        looks_blank: empty || text.contains(&format!("% blank page {}\n", i + 1)),
                     })
                     .collect(),
                 thumbnail: PageImage {
@@ -1047,6 +1048,64 @@ mod tests {
         assert_eq!(pinned["image"], IMAGE_NEEDS_VISION);
         assert_eq!(pinned["pdf"], PDF_NEEDS_VISION);
         assert_eq!(pinned.len(), 2);
+    }
+
+    /// `pdf` with pages that `FakeRasterizer` reports blank. A trailing comment is still a
+    /// valid PDF.
+    fn with_blank_pages(mut pdf: Vec<u8>, numbers: &[u32]) -> Vec<u8> {
+        for n in numbers {
+            pdf.extend(format!("% blank page {n}\n").bytes());
+        }
+        pdf
+    }
+
+    /// Only the blank pages of a mixed document are flagged, on the attachment and on the
+    /// pages a request loads.
+    #[test]
+    fn only_the_blank_pages_of_a_mixed_document_are_flagged() {
+        let (c, store, dir) = setup();
+        let file = dir.join("mixed.pdf");
+        std::fs::write(&file, with_blank_pages(fixtures::pdf(&pages(3)), &[2])).unwrap();
+        let meta = store.import_file(&c, &file).unwrap();
+        assert_eq!(meta.blank_pages, vec![2]);
+        let flags: Vec<bool> = store
+            .pages(&c, &meta)
+            .unwrap()
+            .iter()
+            .map(|p| p.looks_blank)
+            .collect();
+        assert_eq!(flags, [false, true, false]);
+        let source = store.source(&c, meta, true).unwrap();
+        let AttachmentContent::Pages { pages, .. } = store.load_content(&source).unwrap() else {
+            panic!("expected pages")
+        };
+        let flags: Vec<bool> = pages.iter().map(|p| p.looks_blank).collect();
+        assert_eq!(flags, [false, true, false]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Rendering a stale PDF again replaces its blank flags along with its pages, under the
+    /// same id.
+    #[test]
+    fn a_redone_render_replaces_the_blank_flags() {
+        let fake = Arc::new(FakeRasterizer::default());
+        let (c, store, dir) = setup_with(fake.clone());
+        let file = dir.join("a.pdf");
+        std::fs::write(&file, with_blank_pages(fixtures::pdf(&pages(3)), &[2, 3])).unwrap();
+        fake.slow.store(true, Ordering::SeqCst);
+        let partial = store.import_file(&c, &file).unwrap();
+        assert_eq!(
+            partial.blank_pages,
+            Vec::<u32>::new(),
+            "only page 1 was drawn"
+        );
+
+        fake.slow.store(false, Ordering::SeqCst);
+        let full = store.import_file(&c, &file).unwrap();
+        assert_eq!(full.id, partial.id);
+        assert_eq!(full.blank_pages, vec![2, 3]);
+        assert_eq!(store.get(&c, &full.id).unwrap().unwrap(), full);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

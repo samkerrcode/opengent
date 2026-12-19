@@ -19,7 +19,7 @@ import { providerStore } from "$features/providers/provider-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
 import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 import { nav } from "$lib/state/nav.svelte";
-import { blockedReason } from "$lib/attachments";
+import { blockedReason, mergePending } from "$lib/attachments";
 
 export interface UserTurn {
   kind: "user";
@@ -293,7 +293,8 @@ class ChatStore {
     }
   }
 
-  /** Adds imported files to the chat's pending list (deduped by id) and reports rejections.
+  /** Adds imported files to the chat's pending list (deduped by id; a file attached again
+   * replaces its entry, since Rust may have rendered a PDF again) and reports rejections.
    * Picks are already gated by Rust; drops are not (Rust can't see the visible chat's
    * model), so files the chat's model can't be sent (images and PDFs on a text-only model)
    * join the rejection notice here instead of pending. */
@@ -304,8 +305,8 @@ class ChatStore {
       const reason = blockedReason(a, caps);
       if (reason) {
         rejected.push(`${a.name}: ${reason}`);
-      } else if (!chat.pending.some((p) => p.id === a.id)) {
-        chat.pending.push(a);
+      } else {
+        chat.pending = mergePending(chat.pending, a);
       }
     }
     if (rejected.length) this.error = rejected.join("\n");

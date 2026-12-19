@@ -45,12 +45,24 @@ export function blankPagesLabel(blankPages: readonly number[] | undefined): stri
   return `pages ${shown} look blank`;
 }
 
-/** The full warning behind `blankPagesLabel`, for its tooltip. */
+/** The full warning behind `blankPagesLabel`: its tooltip, and read out with it. */
 export const BLANK_PAGES_HINT =
   "The page may be empty, or the PDF renderer may have failed to draw what is on it. Check the PDF before " +
   "sending; if content is missing, attach a screenshot of the page instead.";
 
+/** Thumbnail URLs by attachment id (`attachmentDataUrl`). */
 const cache = new Map<string, Promise<string | null>>();
+
+/** `pending` with `a` added at the end, or in place of the entry with the same id. Rust
+ * keeps a PDF's id when it renders the file again (an earlier import cut short, or an app
+ * update), so the entry's page count and warnings may have changed, and so may its
+ * thumbnail. */
+export function mergePending<T extends { id: string }>(pending: readonly T[], a: T): T[] {
+  const at = pending.findIndex((p) => p.id === a.id);
+  if (at < 0) return [...pending, a];
+  cache.delete(a.id);
+  return pending.map((p, i) => (i === at ? a : p));
+}
 
 /** Thumbnail source for an image attachment, or a small image of a PDF's page 1. */
 export function attachmentDataUrl(id: string): Promise<string | null> {

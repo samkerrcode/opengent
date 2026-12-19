@@ -54,6 +54,9 @@ pub(crate) fn looks_blank(
     if channels < 3 || stride < row_len || width == 0 || height == 0 {
         return false;
     }
+    // Blank means fewer ink pixels than one in `BLANK_UNDER_ONE_IN`, so the scan stops as soon
+    // as it has found that many (115 on a full-size page) instead of reading every pixel.
+    let enough = (width as u64 * height as u64).div_ceil(BLANK_UNDER_ONE_IN);
     let ink = pixels
         .chunks(stride)
         .take(height)
@@ -63,8 +66,9 @@ pub(crate) fn looks_blank(
                 .chunks_exact(channels)
         })
         .filter(|px| px[..3].iter().any(|&c| c < INK_BELOW))
+        .take(usize::try_from(enough).unwrap_or(usize::MAX))
         .count() as u64;
-    ink * BLANK_UNDER_ONE_IN < width as u64 * height as u64
+    ink < enough
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +603,23 @@ mod tests {
         ));
     }
 
+    /// The threshold on a full-size page (`RenderOptions::default().max_pixels`): one ink
+    /// pixel in 10,000 is 115 of 1,150,000.
+    #[test]
+    fn the_blank_threshold_is_one_ink_pixel_in_ten_thousand() {
+        let (w, h) = (1000, 1150);
+        let mut page = vec![255; w * h * 3];
+        let ink = |page: &mut Vec<u8>, n: usize| {
+            for i in 0..n {
+                page[i * 997 * 3] = 0;
+            }
+        };
+        ink(&mut page, 114);
+        assert!(looks_blank(&page, w, h, w * 3, 3), "114 ink pixels");
+        ink(&mut page, 115);
+        assert!(!looks_blank(&page, w, h, w * 3, 3), "115 ink pixels");
+    }
+
     #[test]
     fn unusable_pixel_layouts_never_look_blank() {
         let page = page_of([255; 3], 10, 10, 40);
@@ -866,12 +887,6 @@ mod native_tests {
         } else {
             assert!(is_white(center), "{center:?}");
             assert!(page.looks_blank, "drawn white but not flagged");
-        }
-        if cfg!(target_os = "windows") {
-            assert!(
-                page.looks_blank,
-                "Windows.Data.Pdf drops the inversion (#69)"
-            );
         }
     }
 
