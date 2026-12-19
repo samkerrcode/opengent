@@ -574,6 +574,46 @@ impl AttachmentStore {
         rows.map(|r| r.map_err(sql_err)).collect()
     }
 
+    /// The file name in the chat workspace's `inputs/` each attachment of the chat was
+    /// given, by attachment id. DB only.
+    pub fn input_names(
+        &self,
+        conn: &Connection,
+        chat_id: ChatId,
+    ) -> Result<HashMap<String, String>> {
+        let mut stmt = conn
+            .prepare_cached("SELECT attachment_id, name FROM workspace_inputs WHERE chat_id = ?1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![chat_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql_err)?;
+        rows.map(|r| r.map_err(sql_err)).collect()
+    }
+
+    /// Records newly placed `(attachment id, file name)` pairs; a pair already recorded is
+    /// kept as it is. DB only.
+    pub fn record_input_names(
+        &self,
+        conn: &mut Connection,
+        chat_id: ChatId,
+        names: &[(String, String)],
+    ) -> Result<()> {
+        let tx = conn.transaction().map_err(sql_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO workspace_inputs (chat_id, attachment_id, name)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(sql_err)?;
+            for (id, name) in names {
+                stmt.execute(params![chat_id.to_string(), id, name])
+                    .map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)
+    }
+
     /// Writes the original file's bytes (integrity-checked) to `dest`, which must not
     /// exist yet. File access only.
     pub fn copy_original(&self, meta: &AttachmentMeta, dest: &Path) -> Result<()> {

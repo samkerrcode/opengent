@@ -11,7 +11,9 @@ use super::command::{self, RUN_COMMAND};
 use super::files::{self, ToolDef};
 use super::network::RunNetwork;
 use super::paths::{Root, Roots};
+use super::workspace::{input_path, Workspace};
 use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
+use crate::agent::context::InputPaths;
 use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
 use crate::artifacts::{
     self, canvas, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME, SHOW_CANVAS,
@@ -142,22 +144,31 @@ struct Inner {
     folders: Vec<Root>,
     inputs: Vec<AttachmentMeta>,
     result_cap: usize,
-    /// Set by the run's first call: the workspace exists and inputs were copied.
-    roots: Mutex<Option<Arc<Roots>>>,
+    /// Set at run start (`place_inputs`) or by the run's first call: the workspace exists
+    /// and inputs were copied.
+    prepared: Mutex<Option<Prepared>>,
     /// What the run's commands may reach on the network.
     network: Arc<RunNetwork>,
 }
 
+/// A run's workspace, once made: its roots and where each attachment was placed.
+struct Prepared {
+    roots: Arc<Roots>,
+    /// Workspace-relative `inputs/…` path of each placed attachment, by attachment id.
+    inputs: Arc<InputPaths>,
+}
+
 impl Inner {
-    /// The run's roots. The caller holds this chat's workspace lifecycle read lock, so
-    /// deletion cannot remove the directory while a blocking filesystem operation uses it.
-    fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
-        let mut guard = self.roots.lock().expect("roots lock");
-        if let Some(r) = guard.as_ref() {
-            return Ok(r.clone());
+    /// The run's roots and input paths. The caller holds this chat's workspace lifecycle
+    /// read lock, so deletion cannot remove the directory while a blocking filesystem
+    /// operation uses it.
+    fn prepare(&self, cancel: &CancellationToken) -> crate::Result<(Arc<Roots>, Arc<InputPaths>)> {
+        let mut guard = self.prepared.lock().expect("roots lock");
+        if let Some(p) = guard.as_ref() {
+            return Ok((p.roots.clone(), p.inputs.clone()));
         }
         let workspace = self.native.open_workspace(self.chat_id)?;
-        workspace.copy_inputs(&self.inputs, &self.attachments, cancel);
+        let inputs = self.place(&workspace, cancel);
         if cancel.is_cancelled() {
             return Err(crate::Error::InvalidInput("cancelled".into()));
         }
@@ -169,8 +180,57 @@ impl Inner {
             },
             folders: self.folders.clone(),
         });
-        *guard = Some(roots.clone());
-        Ok(roots)
+        let inputs = Arc::new(inputs);
+        *guard = Some(Prepared {
+            roots: roots.clone(),
+            inputs: inputs.clone(),
+        });
+        Ok((roots, inputs))
+    }
+
+    fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
+        self.prepare(cancel).map(|(roots, _)| roots)
+    }
+
+    /// Copies the chat's attachments into `inputs/` under the names recorded for this chat
+    /// (new ones get a name, recorded for later turns). Without the recorded names nothing
+    /// is copied: a guessed name could differ from the one an earlier turn was shown.
+    fn place(&self, workspace: &Workspace, cancel: &CancellationToken) -> InputPaths {
+        if self.inputs.is_empty() {
+            return InputPaths::new();
+        }
+        let (store, chat_id) = (self.attachments.clone(), self.chat_id);
+        let known = match self
+            .db
+            .call_blocking(move |c| store.input_names(c, chat_id))
+        {
+            Ok(known) => known,
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't read the workspace's input names");
+                return InputPaths::new();
+            }
+        };
+        let placed = workspace.copy_inputs(&self.inputs, &known, &self.attachments, cancel);
+        let added: Vec<(String, String)> = placed
+            .iter()
+            .filter(|(id, _)| !known.contains_key(*id))
+            .map(|(id, name)| (id.clone(), name.clone()))
+            .collect();
+        if !added.is_empty() {
+            let store = self.attachments.clone();
+            // A failure here heals itself: the next run finds the same bytes under the
+            // same name and records it then.
+            if let Err(e) = self
+                .db
+                .call_blocking(move |c| store.record_input_names(c, chat_id, &added))
+            {
+                tracing::warn!(error = %e, "couldn't record the workspace's input names");
+            }
+        }
+        placed
+            .into_iter()
+            .map(|(id, name)| (id, input_path(&name)))
+            .collect()
     }
 }
 
@@ -220,12 +280,37 @@ impl BuiltinHost {
                 folders,
                 inputs,
                 result_cap,
-                roots: Mutex::new(None),
+                prepared: Mutex::new(None),
                 network,
             }),
             settings,
             mcp,
             scope,
+        }
+    }
+
+    /// Makes the workspace and copies the chat's attachments into it before the run's
+    /// first request, so their paths can be shown to the model. Call it only when the
+    /// native tools are offered to the run. Best effort: on failure no paths are given,
+    /// and the first tool call tries again.
+    pub async fn place_inputs(&self) -> Arc<InputPaths> {
+        let inner = self.inner.clone();
+        let native = inner.native.clone();
+        let chat_id = inner.chat_id;
+        let lock = native.workspace_lock(chat_id);
+        let placed = tokio::task::spawn_blocking(move || {
+            let _read = lock.read().expect("workspace lock poisoned");
+            inner.prepare(&CancellationToken::new())
+        })
+        .await;
+        native.release_workspace_lock(chat_id);
+        match placed {
+            Ok(Ok((_, inputs))) => inputs,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "couldn't prepare the chat workspace");
+                Arc::default()
+            }
+            Err(_) => Arc::default(),
         }
     }
 

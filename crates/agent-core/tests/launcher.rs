@@ -611,6 +611,125 @@ async fn native_tools_are_offered_only_where_allowed() {
     assert!(!h.services.native.workspace_path(chat.id).exists());
 }
 
+/// Every user message's text in a captured request, joined.
+fn user_text(raw: &str) -> String {
+    let request = common::request_json(raw);
+    let mut out = String::new();
+    for m in request["messages"].as_array().unwrap() {
+        if m["role"] != "user" {
+            continue;
+        }
+        match &m["content"] {
+            serde_json::Value::String(s) => out.push_str(s),
+            serde_json::Value::Array(parts) => {
+                for p in parts {
+                    out.push_str(p["text"].as_str().unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_are_in_the_workspace_with_their_path_before_the_first_request() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let inputs = h.services.native.workspace_path(chat.id).join("inputs");
+    let attach = |dir: &str, body: &str| {
+        let src = h.root.join(dir).join("notes.txt");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, body).unwrap();
+        let store = h.services.attachments.clone();
+        let db = db.clone();
+        async move {
+            db.call(move |c| store.import_file(c, &src))
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let turn = |ids: Vec<String>| {
+        let services = h.services.clone();
+        async move {
+            let (model, requests) = scripted_on(&services, vec![DONE_TEXT]).await;
+            let sink = Collector::default();
+            launch(
+                &services,
+                RunParams {
+                    attachment_ids: ids,
+                    ..params(chat.id, Some(model), "use it")
+                },
+                sink.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            sink.wait().await;
+            requests.await.unwrap().remove(0)
+        }
+    };
+
+    // No tool call is made: the copy is there because the run started.
+    let first = attach("a", "one").await;
+    let raw = turn(vec![first]).await;
+    assert_eq!(
+        std::fs::read_to_string(inputs.join("notes.txt")).unwrap(),
+        "one"
+    );
+    let text = user_text(&raw);
+    assert!(
+        text.contains(r#"chars="3" path="inputs/notes.txt">"#),
+        "{text}"
+    );
+    let system = common::request_json(&raw)["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("never recreate it with write_file"),
+        "{system}"
+    );
+
+    // The model edited its copy; a different file with the same name arrives. The first
+    // keeps its path (and the edit), the new one gets a suffixed name.
+    std::fs::write(inputs.join("notes.txt"), "edited").unwrap();
+    let second = attach("b", "two").await;
+    let text = user_text(&turn(vec![second]).await);
+    assert!(text.contains("path=\"inputs/notes.txt\">\none"), "{text}");
+    assert!(
+        text.contains("path=\"inputs/notes (2).txt\">\ntwo"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inputs.join("notes.txt")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inputs.join("notes (2).txt")).unwrap(),
+        "two"
+    );
+
+    // A deleted copy is put back under the same name.
+    std::fs::remove_file(inputs.join("notes (2).txt")).unwrap();
+    let text = user_text(&turn(Vec::new()).await);
+    assert!(
+        text.contains("path=\"inputs/notes (2).txt\">\ntwo"),
+        "{text}"
+    );
+    assert!(inputs.join("notes (2).txt").is_file());
+
+    // With the native tools off, no tag has a path.
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": { "enabled": false } }))
+        .unwrap();
+    let text = user_text(&turn(Vec::new()).await);
+    assert!(text.contains("<attachment name=\"notes.txt\""), "{text}");
+    assert!(!text.contains("path="), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
     let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));

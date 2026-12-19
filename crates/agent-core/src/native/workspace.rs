@@ -1,5 +1,5 @@
 //! Per-chat workspaces: `<data root>/workspaces/<chat id>/`, owner-only, with the chat's
-//! attachments copied into `inputs/`. Created on the first native tool call of a run and
+//! attachments copied into `inputs/`. Created when a run that offers the native tools starts and
 //! deleted with the chat.
 //!
 //! A workspace is represented by `Workspace`, not just a path: creation validates each
@@ -8,7 +8,7 @@
 //! unlinks the same direct child. Directory links (including Windows reparse points) are
 //! never chmodded, copied through, or recursively removed as if they were workspaces.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -42,34 +42,79 @@ impl Workspace {
         &self.path
     }
 
-    /// Copies each attachment into `inputs/` once: a file with the same name and content is
-    /// kept, a different file with that name gets a ` (2)` suffix. Failures are logged and
-    /// skipped; the tools still work without the copy.
+    /// Places each attachment in `inputs/` and returns its file name there, by attachment
+    /// id. A name in `known` (given in an earlier run) is kept for good, so the path the
+    /// model is shown never changes: its file is copied again only if it is gone, and an
+    /// edited one is left as it is. A new attachment gets the first name that no other
+    /// attachment holds (compared case-insensitively, for macOS and Windows): a free one
+    /// (copied there), or one already holding the same bytes (a copy made before names were
+    /// recorded); a different file with that name gets a ` (2)` suffix. Failures are logged
+    /// and skipped: that attachment gets no name, and the tools still work without it.
     pub(crate) fn copy_inputs(
         &self,
         inputs: &[AttachmentMeta],
+        known: &HashMap<String, String>,
         store: &AttachmentStore,
         cancel: &CancellationToken,
-    ) {
-        for meta in inputs {
+    ) -> HashMap<String, String> {
+        let mut placed = HashMap::new();
+        let mut taken: HashSet<String> = known.values().map(|n| n.to_lowercase()).collect();
+        let (earlier, new): (Vec<_>, Vec<_>) =
+            inputs.iter().partition(|m| known.contains_key(&m.id));
+        for meta in earlier {
             if cancel.is_cancelled() {
-                return;
+                return placed;
             }
-            let name = safe_name(&meta.name);
-            for n in 1..=MAX_SUFFIX {
-                let dest = self.inputs.join(numbered(&name, n));
-                if std::fs::symlink_metadata(&dest).is_err() {
-                    if let Err(e) = store.copy_original(meta, &dest) {
-                        tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
-                    }
-                    break;
+            let name = &known[&meta.id];
+            // Read back from the database: only a plain name this module could have made.
+            if safe_name(name) != *name {
+                tracing::warn!("ignoring an invalid recorded workspace input name");
+                continue;
+            }
+            let dest = self.inputs.join(name);
+            if std::fs::symlink_metadata(&dest).is_err() {
+                if let Err(e) = store.copy_original(meta, &dest) {
+                    tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
                 }
-                if same_content(&dest, meta) {
+            }
+            placed.insert(meta.id.clone(), name.clone());
+        }
+        for meta in new {
+            if cancel.is_cancelled() {
+                return placed;
+            }
+            let base = safe_name(&meta.name);
+            for n in 1..=MAX_SUFFIX {
+                let name = numbered(&base, n);
+                if taken.contains(&name.to_lowercase()) {
+                    continue;
+                }
+                let dest = self.inputs.join(&name);
+                let found = if std::fs::symlink_metadata(&dest).is_err() {
+                    match store.copy_original(meta, &dest) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "couldn't copy an attachment into the workspace");
+                            break;
+                        }
+                    }
+                } else {
+                    same_content(&dest, meta)
+                };
+                if found {
+                    taken.insert(name.to_lowercase());
+                    placed.insert(meta.id.clone(), name);
                     break;
                 }
             }
         }
+        placed
     }
+}
+
+/// The workspace-relative path the model is given for an input's file name.
+pub(crate) fn input_path(name: &str) -> String {
+    format!("{INPUTS_DIR}/{name}")
 }
 
 fn link_error() -> Error {
@@ -325,19 +370,43 @@ mod tests {
         let _read = lock.read().unwrap();
         let ws = f.native.open_workspace(chat).unwrap();
         let cancel = CancellationToken::new();
-        ws.copy_inputs(std::slice::from_ref(&meta), &store, &cancel);
-        ws.copy_inputs(std::slice::from_ref(&meta), &store, &cancel);
+        let one = std::slice::from_ref(&meta);
+        let none = HashMap::new();
+        let placed = ws.copy_inputs(one, &none, &store, &cancel);
+        assert_eq!(placed[&meta.id], "data.csv");
+        // Unrecorded (a copy made before names were recorded): the same bytes are claimed.
+        assert_eq!(ws.copy_inputs(one, &none, &store, &cancel), placed);
         assert_eq!(
             std::fs::read_to_string(ws_path.join("inputs/data.csv")).unwrap(),
             "a,b\n1,2\n"
         );
         assert!(!ws_path.join("inputs/data (2).csv").exists(), "copied once");
         std::fs::write(ws_path.join("inputs/data.csv"), "edited").unwrap();
-        ws.copy_inputs(std::slice::from_ref(&meta), &store, &cancel);
-        assert!(
-            ws_path.join("inputs/data (2).csv").exists(),
-            "an edited copy is kept"
+        // Recorded: an edited copy keeps its name and its edit.
+        assert_eq!(ws.copy_inputs(one, &placed, &store, &cancel), placed);
+        assert_eq!(
+            std::fs::read_to_string(ws_path.join("inputs/data.csv")).unwrap(),
+            "edited"
         );
+        // Unrecorded, an edited file is not this attachment.
+        assert_eq!(
+            ws.copy_inputs(one, &none, &store, &cancel)[&meta.id],
+            "data (2).csv"
+        );
+
+        // A name another attachment holds is taken whatever its case, even once its file
+        // is gone; a name that isn't a plain file name is never used.
+        let src = f.tmp.join("DATA.CSV");
+        std::fs::write(&src, "other").unwrap();
+        let (s, p) = (store.clone(), src.clone());
+        let other = db.call_blocking(move |c| s.import_file(c, &p)).unwrap();
+        std::fs::remove_file(ws_path.join("inputs/data.csv")).unwrap();
+        std::fs::remove_file(ws_path.join("inputs/data (2).csv")).unwrap();
+        let placed = ws.copy_inputs(std::slice::from_ref(&other), &placed, &store, &cancel);
+        assert_eq!(placed[&other.id], "DATA (2).CSV");
+        let bad = HashMap::from([(meta.id.clone(), "../escape.csv".to_owned())]);
+        assert!(ws.copy_inputs(one, &bad, &store, &cancel).is_empty());
+        assert!(!ws_path.join("escape.csv").exists());
         drop(_read);
 
         let other = ChatId::new();

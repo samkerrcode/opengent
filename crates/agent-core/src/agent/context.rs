@@ -287,7 +287,9 @@ fn builtin_section(b: &NativeBrief) -> String {
     let mut s = String::from(
         "\n\nNative tools: the file tools (read_file, list_files, preview_data, write_file, \
          edit_file) work in this chat's private workspace folder. Files the user attached to \
-         this chat are copied into `inputs/`. Paths are always relative: `notes.txt` is in the \
+         this chat are already copied into `inputs/`: each <attachment> tag's `path` is where \
+         its file is. To work with an attached file, read or edit it at that path; never \
+         recreate it with write_file. Paths are always relative: `notes.txt` is in the \
          workspace and `@name/path` is in a folder the user granted. Absolute paths, `..` and \
          `~` are rejected. Files you write stay in the workspace for the rest of the chat.",
     );
@@ -475,6 +477,9 @@ pub struct ToolContext {
     pub prompt: String,
     /// Estimated cost of the tool definitions sent with the request.
     pub definition_tokens: u32,
+    /// Where the chat's attachments are in the native tools' workspace; empty when the
+    /// native tools aren't offered to the run.
+    pub input_paths: Arc<InputPaths>,
 }
 
 /// Cheap, conservative token estimate (~3 chars/token so code/CJK are not underestimated).
@@ -535,6 +540,11 @@ impl AttachmentContent {
 
 pub type AttachmentContents = HashMap<String, AttachmentContent>;
 
+/// The workspace-relative path (`inputs/…`) of each attachment the native tools can reach,
+/// by attachment id. It never changes for an attachment of a chat, so history renders the
+/// same on every turn.
+pub type InputPaths = HashMap<String, String>;
+
 /// What is left of one request's image allowance (`MAX_REQUEST_IMAGES`,
 /// `MAX_REQUEST_IMAGE_BYTES`). `compile` renders history newest first, so the current
 /// turn is served first and older turns' images degrade to placeholders once it runs out.
@@ -575,10 +585,16 @@ const NO_VISION: &str = "the selected model cannot process images";
 const OVER_IMAGE_LIMIT: &str =
     "this request already carries as many images as it can; attach the file again to include it";
 
-fn expand_attachment(id: &str, name: &str, mime: &str, contents: &AttachmentContents) -> String {
+fn expand_attachment(
+    id: &str,
+    name: &str,
+    mime: &str,
+    contents: &AttachmentContents,
+    path: &str,
+) -> String {
     let Some(AttachmentContent::Text(text)) = contents.get(id) else {
         return format!(
-            "<attachment name=\"{}\" status=\"unavailable\" />",
+            "<attachment name=\"{}\"{path} status=\"unavailable\" />",
             escape(name)
         );
     };
@@ -592,7 +608,7 @@ fn expand_attachment(id: &str, name: &str, mime: &str, contents: &AttachmentCont
         (text.clone(), false)
     };
     let mut out = format!(
-        "<attachment name=\"{}\" type=\"{}\" chars=\"{total}\">\n{body}",
+        "<attachment name=\"{}\" type=\"{}\" chars=\"{total}\"{path}>\n{body}",
         escape(name),
         escape(mime)
     );
@@ -607,9 +623,16 @@ fn expand_attachment(id: &str, name: &str, mime: &str, contents: &AttachmentCont
 
 /// Announces a PDF whose pages follow as images, and says so when only the leading pages
 /// are included: `limited` when the request's image allowance cut it short.
-fn pdf_manifest(name: &str, mime: &str, total: u32, shown: usize, limited: bool) -> String {
+fn pdf_manifest(
+    name: &str,
+    mime: &str,
+    total: u32,
+    shown: usize,
+    limited: bool,
+    path: &str,
+) -> String {
     let mut out = format!(
-        "<attachment name=\"{}\" type=\"{}\" pages=\"{total}\" shown=\"{shown}\"",
+        "<attachment name=\"{}\" type=\"{}\" pages=\"{total}\" shown=\"{shown}\"{path}",
         escape(name),
         escape(mime)
     );
@@ -632,12 +655,20 @@ fn page_label(name: &str, number: usize, total: u32) -> String {
     )
 }
 
-fn omitted(name: &str, mime: &str, reason: &str) -> String {
+fn omitted(name: &str, mime: &str, reason: &str, path: &str) -> String {
     format!(
-        "<attachment name=\"{}\" type=\"{}\" status=\"omitted\" reason=\"{reason}\" />",
+        "<attachment name=\"{}\" type=\"{}\"{path} status=\"omitted\" reason=\"{reason}\" />",
         escape(name),
         escape(mime)
     )
+}
+
+/// ` path="…"` for an attachment the native tools can reach, else nothing.
+fn path_attr(paths: &InputPaths, id: &str) -> String {
+    paths
+        .get(id)
+        .map(|p| format!(" path=\"{}\"", escape(p)))
+        .unwrap_or_default()
 }
 
 fn escape(s: &str) -> String {
@@ -657,15 +688,23 @@ pub fn render_message(
     contents: &AttachmentContents,
     images_supported: bool,
 ) -> Message {
-    render_message_within(m, contents, images_supported, &mut ImageBudget::unlimited())
+    render_message_within(
+        m,
+        contents,
+        images_supported,
+        &InputPaths::new(),
+        &mut ImageBudget::unlimited(),
+    )
 }
 
 /// `render_message`, spending `budget` on images: an image that does not fit becomes a
-/// placeholder, and a PDF keeps the leading pages that fit.
+/// placeholder, and a PDF keeps the leading pages that fit. An attachment in `paths` gets
+/// its workspace path on its tag; an image sent as an image gets a tag for it too.
 pub fn render_message_within(
     m: &Message,
     contents: &AttachmentContents,
     images_supported: bool,
+    paths: &InputPaths,
     budget: &mut ImageBudget,
 ) -> Message {
     if m.role == Role::Assistant {
@@ -678,53 +717,70 @@ pub fn render_message_within(
     for b in &m.blocks {
         match b {
             ContentBlock::Text { text } => text_parts.push(text.clone()),
-            ContentBlock::Attachment { id, name, mime, .. } => match contents.get(id) {
-                Some(AttachmentContent::Image { mime, data_base64 }) if images_supported => {
-                    if budget.take(data_base64.len()) {
-                        images.push(ContentBlock::Image {
-                            mime: mime.clone(),
-                            data: data_base64.clone(),
-                        });
-                    } else {
-                        attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT));
+            ContentBlock::Attachment { id, name, mime, .. } => {
+                let path = path_attr(paths, id);
+                match contents.get(id) {
+                    Some(AttachmentContent::Image { mime, data_base64 }) if images_supported => {
+                        if budget.take(data_base64.len()) {
+                            if !path.is_empty() {
+                                attachments.push(format!(
+                                    "<attachment name=\"{}\" type=\"{}\"{path} />",
+                                    escape(name),
+                                    escape(mime)
+                                ));
+                            }
+                            images.push(ContentBlock::Image {
+                                mime: mime.clone(),
+                                data: data_base64.clone(),
+                            });
+                        } else {
+                            attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT, &path));
+                        }
                     }
-                }
-                Some(AttachmentContent::Pages { pages, .. })
-                    if images_supported && pages.is_empty() =>
-                {
-                    attachments.push(format!(
-                        "<attachment name=\"{}\" type=\"{}\" status=\"unavailable\" />",
-                        escape(name),
-                        escape(mime)
-                    ));
-                }
-                Some(AttachmentContent::Pages { total, pages }) if images_supported => {
-                    let fit = pages
-                        .iter()
-                        .take_while(|p| budget.take(p.data_base64.len()))
-                        .count();
-                    if fit == 0 {
-                        attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT));
-                        continue;
+                    Some(AttachmentContent::Pages { pages, .. })
+                        if images_supported && pages.is_empty() =>
+                    {
+                        attachments.push(format!(
+                            "<attachment name=\"{}\" type=\"{}\"{path} status=\"unavailable\" />",
+                            escape(name),
+                            escape(mime)
+                        ));
                     }
-                    attachments.push(pdf_manifest(name, mime, *total, fit, fit < pages.len()));
-                    for (i, p) in pages[..fit].iter().enumerate() {
-                        images.push(ContentBlock::Text {
-                            text: page_label(name, i + 1, *total),
-                        });
-                        images.push(ContentBlock::Image {
-                            mime: p.mime.clone(),
-                            data: p.data_base64.clone(),
-                        });
+                    Some(AttachmentContent::Pages { total, pages }) if images_supported => {
+                        let fit = pages
+                            .iter()
+                            .take_while(|p| budget.take(p.data_base64.len()))
+                            .count();
+                        if fit == 0 {
+                            attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT, &path));
+                            continue;
+                        }
+                        attachments.push(pdf_manifest(
+                            name,
+                            mime,
+                            *total,
+                            fit,
+                            fit < pages.len(),
+                            &path,
+                        ));
+                        for (i, p) in pages[..fit].iter().enumerate() {
+                            images.push(ContentBlock::Text {
+                                text: page_label(name, i + 1, *total),
+                            });
+                            images.push(ContentBlock::Image {
+                                mime: p.mime.clone(),
+                                data: p.data_base64.clone(),
+                            });
+                        }
                     }
+                    Some(
+                        AttachmentContent::Image { .. }
+                        | AttachmentContent::Pages { .. }
+                        | AttachmentContent::Omitted,
+                    ) => attachments.push(omitted(name, mime, NO_VISION, &path)),
+                    _ => attachments.push(expand_attachment(id, name, mime, contents, &path)),
                 }
-                Some(
-                    AttachmentContent::Image { .. }
-                    | AttachmentContent::Pages { .. }
-                    | AttachmentContent::Omitted,
-                ) => attachments.push(omitted(name, mime, NO_VISION)),
-                _ => attachments.push(expand_attachment(id, name, mime, contents)),
-            },
+            }
             // Reasoning is displayed in the UI but must never be replayed to the model:
             // OpenAI-compatible APIs reject or waste context on reasoning_content in history.
             ContentBlock::Thinking { .. } => {}
@@ -785,7 +841,13 @@ pub fn render_turn(
     contents: &AttachmentContents,
     images_supported: bool,
 ) -> Vec<Message> {
-    render_turn_within(m, contents, images_supported, &mut ImageBudget::unlimited())
+    render_turn_within(
+        m,
+        contents,
+        images_supported,
+        &InputPaths::new(),
+        &mut ImageBudget::unlimited(),
+    )
 }
 
 /// `render_turn`, spending `budget` on the images it includes (`render_message_within`).
@@ -793,6 +855,7 @@ pub fn render_turn_within(
     m: &Message,
     contents: &AttachmentContents,
     images_supported: bool,
+    paths: &InputPaths,
     budget: &mut ImageBudget,
 ) -> Vec<Message> {
     let has_tools = m.blocks.iter().any(|b| {
@@ -802,7 +865,7 @@ pub fn render_turn_within(
         )
     });
     if m.role != Role::Assistant || !has_tools {
-        let r = render_message_within(m, contents, images_supported, budget);
+        let r = render_message_within(m, contents, images_supported, paths, budget);
         return if r.blocks.is_empty() {
             Vec::new()
         } else {
@@ -972,7 +1035,13 @@ pub fn compile(
     let mut processed = 0usize;
     let mut images = ImageBudget::default();
     for (i, m) in history.iter().enumerate().rev() {
-        let mut rendered = render_turn_within(m, contents, images_supported, &mut images);
+        let mut rendered = render_turn_within(
+            m,
+            contents,
+            images_supported,
+            &tools.input_paths,
+            &mut images,
+        );
         // Drop messages that render to nothing (e.g. an assistant turn that contains only
         // reasoning after Thinking blocks are excluded) — empty content confuses providers.
         if rendered.is_empty() {
@@ -1164,6 +1233,7 @@ mod tests {
             let tools = ToolContext {
                 prompt: "\n\n## Tools\nT".into(),
                 definition_tokens: 0,
+                ..Default::default()
             };
             compile(
                 "m",
@@ -1246,6 +1316,7 @@ mod tests {
                 &ToolContext {
                     prompt: "\n\n## Tools\nT".into(),
                     definition_tokens: 0,
+                    ..Default::default()
                 },
                 &PromptProfile::Default,
                 &EnvContext::default(),
@@ -1840,6 +1911,83 @@ mod tests {
     }
 
     #[test]
+    fn workspace_paths_go_on_every_kind_of_attachment_tag() {
+        let att = |id: &str, name: &str, mime: &str| ContentBlock::Attachment {
+            id: id.into(),
+            name: name.into(),
+            mime: mime.into(),
+            char_count: 0,
+            page_count: None,
+            pages_rendered: None,
+        };
+        let page = PageData {
+            mime: "image/png".into(),
+            data_base64: "aGk=".into(),
+        };
+        let contents = AttachmentContents::from([
+            ("t".to_string(), AttachmentContent::Text("hi".into())),
+            (
+                "i".to_string(),
+                AttachmentContent::image("image/png".into(), b"hi"),
+            ),
+            (
+                "p".to_string(),
+                AttachmentContent::Pages {
+                    total: 1,
+                    pages: vec![page],
+                },
+            ),
+        ]);
+        let msg = Message {
+            role: Role::User,
+            blocks: vec![
+                att("t", "a.txt", "text/plain"),
+                att("i", "b.png", "image/png"),
+                att("p", "c.pdf", "application/pdf"),
+                att("gone", "d.txt", "text/plain"),
+            ],
+        };
+        let paths = InputPaths::from(
+            [
+                ("t", "a.txt"),
+                ("i", "b.png"),
+                ("p", "c.pdf"),
+                ("gone", "d \"1\".txt"),
+            ]
+            .map(|(id, name)| (id.to_string(), format!("inputs/{name}"))),
+        );
+        let text = |images: bool, paths: &InputPaths| {
+            let r =
+                render_message_within(&msg, &contents, images, paths, &mut ImageBudget::default());
+            let ContentBlock::Text { text } = &r.blocks[0] else {
+                panic!()
+            };
+            text.clone()
+        };
+        let seen = text(true, &paths);
+        for tag in [
+            "<attachment name=\"a.txt\" type=\"text/plain\" chars=\"2\" path=\"inputs/a.txt\">",
+            "<attachment name=\"b.png\" type=\"image/png\" path=\"inputs/b.png\" />",
+            "pages=\"1\" shown=\"1\" path=\"inputs/c.pdf\" />",
+            "<attachment name=\"d.txt\" path=\"inputs/d &quot;1&quot;.txt\" status=\"unavailable\" />",
+        ] {
+            assert!(seen.contains(tag), "{tag} in {seen}");
+        }
+        let blind = text(false, &paths);
+        assert!(
+            blind.contains("type=\"image/png\" path=\"inputs/b.png\" status=\"omitted\""),
+            "{blind}"
+        );
+        // Without paths (native tools off), the tags are exactly what they were, and an
+        // image sent as an image gets no tag.
+        let plain = text(true, &InputPaths::new());
+        assert!(
+            !plain.contains("path=") && !plain.contains("b.png"),
+            "{plain}"
+        );
+    }
+
+    #[test]
     fn image_attachment_becomes_image_block_or_placeholder() {
         let mut contents = HashMap::new();
         contents.insert(
@@ -2011,7 +2159,7 @@ mod tests {
             blocks: vec![pdf_block("a", "a.pdf", 3, 3), pdf_block("b", "b.pdf", 3, 3)],
         };
         let mut budget = ImageBudget::new(2, usize::MAX);
-        let r = render_message_within(&msg, &contents, true, &mut budget);
+        let r = render_message_within(&msg, &contents, true, &InputPaths::new(), &mut budget);
         assert_eq!(image_count(&r), 2);
         let ContentBlock::Text { text } = &r.blocks[0] else {
             panic!()
@@ -2026,7 +2174,7 @@ mod tests {
         // Bytes count too: an image larger than what is left does not fit.
         let one_page = PageData::new(String::new(), b"page 0").data_base64.len();
         let mut budget = ImageBudget::new(100, one_page * 2 - 1);
-        let r = render_message_within(&msg, &contents, true, &mut budget);
+        let r = render_message_within(&msg, &contents, true, &InputPaths::new(), &mut budget);
         assert_eq!(image_count(&r), 1);
     }
 

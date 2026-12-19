@@ -12,6 +12,17 @@ use crate::domain::{Message, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope};
 use crate::native::{is_reserved_server, BuiltinHost};
 
+/// A run's tools, ready to send.
+pub(crate) struct Prepared {
+    pub tools: RunTools,
+    /// The system-prompt section.
+    pub prompt: String,
+    /// The estimated cost of the definitions.
+    pub definition_tokens: u32,
+    /// At least one native file tool is offered.
+    pub native: bool,
+}
+
 /// The run's catalog, its prompt section and the estimated definition cost — or `None`
 /// when neither the built-ins nor any server offers anything. Built-ins are pinned: always
 /// offered, even when MCP tools load on demand (which is decided from MCP tools only).
@@ -21,7 +32,7 @@ pub(crate) fn prepare(
     history: &[Message],
     context_window: u32,
     scope: PermissionScope,
-) -> Option<(RunTools, String, u32)> {
+) -> Option<Prepared> {
     let builtin = builtin.and_then(|host| {
         let (entries, disabled, brief) = host.catalog()?;
         Some((host, entries, disabled, brief))
@@ -60,9 +71,18 @@ pub(crate) fn prepare(
     )
     .with_disabled(disabled)
     .with_pinned(pinned);
-    let def_tokens = tools.definition_tokens();
+    let definition_tokens = tools.definition_tokens();
     let prompt = tools_prompt(&collected.briefs, brief.as_ref(), on_demand);
-    Some((tools, prompt, def_tokens))
+    let native = brief
+        .as_ref()
+        .and_then(|b| b.native.as_ref())
+        .is_some_and(|n| n.tool_count > 0);
+    Some(Prepared {
+        tools,
+        prompt,
+        definition_tokens,
+        native,
+    })
 }
 
 /// Routes reserved `builtin:` ids to the built-in host and everything else to MCP.
