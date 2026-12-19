@@ -99,8 +99,9 @@ pub struct SandboxPolicy {
     /// `hooks/` and `info/attributes`, and the folders holding them (so a prepared copy can't
     /// be moved into place). What a command plants there would run unsandboxed at the user's
     /// next `git` command (or the next `git status` their shell prompt or editor runs).
-    /// Commits still work. Enforced by Seatbelt (`seatbelt::REPO_METADATA`); not yet by mxc
-    /// (#182).
+    /// Commits still work. Enforced by Seatbelt (`seatbelt::REPO_METADATA`) by name; by mxc
+    /// (`mxc::repos`) for the repositories found there when each command starts, with what a
+    /// command creates in place of a missing entry moved aside after it.
     pub guard_repos: Vec<PathBuf>,
     pub network: Network,
     /// Ports on this computer the command may connect to directly, besides its proxy (the
@@ -213,6 +214,11 @@ pub trait Started: Send {
     fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
     /// Kills every process in the tree. May block until they're gone.
     fn kill(&mut self);
+    /// Called once the tree is gone (after `kill`), cancelled or not: whatever the backend
+    /// checks after a command, and notes on what it found for the model. May block.
+    fn finish(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The backend of a build with no enforcement for this platform: always `Unavailable`.

@@ -39,6 +39,11 @@ under *Unreleased*.
 
 ### Security
 
+- **Tools**: On Windows, commands can no longer change git's hooks or configuration in the
+  repositories of a read-write granted folder, which your own `git` would run outside the
+  sandbox. A repository a command creates there isn't covered; see the feature guide for what
+  stays open.
+
 - **Platform**: The Vite build tool is updated to 8.3.8 for GHSA-p4f5-76q4-ffq7 (code
   injection through a crafted request to a network-exposed dev server). Released apps were not
   affected: Vite only builds the bundle and its dev server isn't shipped. In development, the

@@ -120,6 +120,9 @@ pub struct CommandOutcome {
     /// when the command ended, so later output is missing.
     pub incomplete: bool,
     pub elapsed: Duration,
+    /// What the sandbox found or undid once the command's processes were gone
+    /// ([`Started::finish`]), worded for the model.
+    pub notes: Vec<String>,
 }
 
 /// The directories a shell launch points at: where it runs, and the `HOME` and temporary
@@ -325,8 +328,9 @@ impl Tree {
     }
 
     /// Kills every process left in the tree and lets it go. After a timeout, gives the
-    /// command's own process a moment to be reaped.
-    async fn end(self, timed_out: bool) {
+    /// command's own process a moment to be reaped. A backend's notes on what it found once
+    /// the tree was gone ([`Started::finish`]).
+    async fn end(self, timed_out: bool) -> Vec<String> {
         match self {
             Tree::Own(mut child) => {
                 // Fails harmlessly when nothing is left to kill.
@@ -335,16 +339,18 @@ impl Tree {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.inner_mut().wait())
                         .await;
                 }
+                Vec::new()
             }
             // A backend's kill waits for the tree to be gone and its drop tears the
-            // container down: both block.
-            Tree::Backend(mut process) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    process.kill();
-                    drop(process);
-                })
-                .await;
-            }
+            // container down: both block, as may `finish`.
+            Tree::Backend(mut process) => tokio::task::spawn_blocking(move || {
+                process.kill();
+                let notes = process.finish();
+                drop(process);
+                notes
+            })
+            .await
+            .unwrap_or_default(),
         }
     }
 }
@@ -455,7 +461,7 @@ pub(super) async fn run(
     tracing::debug!(ms = started.elapsed().as_millis(), "command: exited");
     // Stop whatever is left: everything on a timeout or cancellation, background processes
     // otherwise.
-    tree.end(matches!(ended, Ended::Exit(Exit::TimedOut))).await;
+    let notes = tree.end(matches!(ended, Ended::Exit(Exit::TimedOut))).await;
     tracing::debug!(ms = started.elapsed().as_millis(), "command: ended");
     let exit = match ended {
         Ended::Exit(exit) => exit,
@@ -479,6 +485,7 @@ pub(super) async fn run(
         omitted,
         incomplete,
         elapsed: started.elapsed(),
+        notes,
     })
 }
 
