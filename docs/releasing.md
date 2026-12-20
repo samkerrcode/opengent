@@ -298,7 +298,8 @@ which tier a request runs in, and what a proxied command can reach. For a proxie
 MXC's proxy mode adds Windows' `privateNetworkClientServer` capability and emits no egress
 rules. A new SDK can change how that maps to firewall rules without failing any test that
 runs by default. So the PR that bumps `mxc-sdk` runs these checks on Windows 11 24H2 or
-later and records the results in its description.
+later and records the results in its description. All three are required before it
+merges, the one with a second device included.
 
 1. **The live sandbox tests.** Run them with nothing else using the sandbox:
 
@@ -314,11 +315,16 @@ later and records the results in its description.
    of a proxied command is equivalent to the final one. Before its relay has started, a
    proxied command is checked with a stand-in relay port and profile, and the SDK must give
    that request the same verdict as the request it is started with. If that test fails,
-   change the stand-in in `crates/agent-core/src/sandbox/mxc.rs` before merging. The final
-   check still keeps the command out of a weaker tier, but the early refusal would be wrong.
-2. **Local network, outgoing.** Pick a device on this computer's local network that
-   accepts TCP connections, such as a router's admin page or `nc -l 8000` on another
-   computer. Then run:
+   compare the SDK's verdicts for the two requests in its output before merging: it can
+   also fail because the relay didn't start or the verdict changed for both. If the
+   stand-in no longer represents the real request, change it in
+   `crates/agent-core/src/sandbox/mxc.rs`. Never weaken or remove the check of the request
+   that is started.
+2. **Local network, outgoing.** Pick a device on this computer's local network with a
+   TCP service that stays up for more than one connection, such as a router's admin page,
+   `python3 -m http.server 8000` or `nc -lk 8000` on another computer. The test connects
+   twice, and a listener that exits after the first connection (a plain `nc -l` does) makes
+   the second fail whether the sandbox holds or not. Then run:
 
    ```powershell
    $env:OPENGENT_TEST_LAN_ADDR = "192.168.1.20:8000"   # the device's IP address and port
@@ -326,7 +332,8 @@ later and records the results in its description.
    ```
 
    It must pass. The test first connects from this computer, and fails if it can't, which
-   would prove nothing. It then checks that a proxied command can't connect.
+   would prove nothing. It then checks that a proxied command can't connect: if it can,
+   that's a regression, so don't merge.
 3. **Incoming connections.** You need a second device on the same network, and Windows
    must treat the network as *Private*: a *Public* profile blocks the connection anyway.
    Run:
@@ -344,16 +351,26 @@ later and records the results in its description.
      prints the addresses it accepted.
    - The test itself checks that the sandboxed listener refuses this computer, on loopback
      and on its own network address.
-   - The connection from the other device is the known limit
-     ([#167](https://github.com/samkerrcode/opengent/issues/167)). With `mxc-sdk` 1.0.1 on
-     Windows 11 26H2, the sandboxed listener accepts it, so the test fails on `ACCEPTED 0`
-     and its output lists the device.
-   - If the sandboxed listener now refuses the other device while the control still
-     connects, the limit is gone: update the module doc in `mxc.rs`, the Windows sandbox
-     limits in [features.md](features.md#the-windows-sandbox) and
-     [SECURITY.md](../SECURITY.md).
-   - If the sandboxed listener now accepts connections from this computer, the limit is
-     wider: don't merge.
+
+   What the results mean:
+
+   | Result | Decision |
+   |---|---|
+   | The control can't be reached from the other device | Inconclusive: fix the network or firewall and run it again |
+   | The sandboxed listener accepts the other device only | The known limit ([#167](https://github.com/samkerrcode/opengent/issues/167)); the test fails on `ACCEPTED 0` and its output lists the device. Seen with `mxc-sdk` 1.0.1 on Windows 11 26H2 |
+   | The sandboxed listener refuses the other device | A change: record it and find out why. Windows Firewall treats the sandboxed listener (an AppContainer) apart from the control, so its rules or the network can explain a refusal. Keep the limit in the docs until the change is shown to come from the SDK or Windows, and keep it for the versions it still applies to |
+   | The sandboxed listener accepts this computer (the test fails on loopback or the network address) | A regression: don't merge |
+
+   When the limit is shown to be gone, update the module doc in `mxc.rs`, the Windows
+   sandbox limits in [features.md](features.md#the-windows-sandbox) and
+   [SECURITY.md](../SECURITY.md).
+
+   Then clear the variables, or later runs in this shell keep the address, the ports and
+   the wait:
+
+   ```powershell
+   Remove-Item Env:OPENGENT_TEST_LAN_ADDR, Env:OPENGENT_TEST_INBOUND_WAIT, Env:OPENGENT_TEST_INBOUND_PORT -ErrorAction SilentlyContinue
+   ```
 
 Record the results in the PR description, for example:
 

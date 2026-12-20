@@ -2447,12 +2447,14 @@ mod tests {
         relay::discard_spare();
     }
 
-    /// The early check's stand-in relay gets the verdict the real relay's request gets, and
-    /// that verdict is a BaseContainer without ACL changes. With `mxc-sdk` 1.0.1 neither the
-    /// relay's port nor its profile changes the tier. If a later SDK makes them matter, this
+    /// The early check's stand-in relay gets the verdict the real relay's request gets (what
+    /// [`check`] reads: tier, ACL changes, error), and that verdict is one `check` accepts: a
+    /// BaseContainer without ACL changes or an error. With `mxc-sdk` 1.0.1 neither the
+    /// relay's port nor its profile changes it. If a later SDK makes them matter, this
     /// fails: proxied commands are then refused early when the real request would run, or
     /// refused only after waiting for their relay. The second check keeps them from
-    /// running in a weaker tier either way.
+    /// running in a weaker tier either way. Warnings aren't compared (`check` ignores them);
+    /// they're shown if it fails.
     #[test]
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_the_stand_in_relay_is_checked_like_a_real_one() {
@@ -2478,14 +2480,12 @@ mod tests {
         let verdict = |launch: &Launch, peer: &Peer| {
             let out = v1::probe(Some(&request(launch, &paths, Some(peer)).unwrap())).unwrap();
             (
-                out.tier,
-                out.needs_dacl_augmentation,
+                (out.tier, out.needs_dacl_augmentation, out.error),
                 out.warnings,
-                out.error,
             )
         };
 
-        let early = verdict(&launch, &Peer::stand_in());
+        let (early, early_warnings) = verdict(&launch, &Peer::stand_in());
         let relay = Relay::start().unwrap();
         let peer = Peer {
             port: relay.port(),
@@ -2493,16 +2493,17 @@ mod tests {
         };
         // As `start` changes the request once the relay is there.
         point_proxy_at(&mut launch.env, proxy_port, peer.port);
-        let real = verdict(&launch, &peer);
+        let (real, real_warnings) = verdict(&launch, &peer);
         drop(relay);
         assert_eq!(
             early, real,
-            "the stand-in's verdict differs from the relay's"
+            "the stand-in's verdict differs from the relay's (warnings: stand-in \
+             {early_warnings:?}, relay {real_warnings:?})"
         );
         assert_eq!(
-            (real.0, real.1),
-            (Some(BASE_CONTAINER), Some(false)),
-            "{real:?}"
+            real,
+            (Some(BASE_CONTAINER), Some(false), None),
+            "not a verdict `check` accepts (warnings: {real_warnings:?})"
         );
     }
 
