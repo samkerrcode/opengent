@@ -169,7 +169,8 @@ const PASS_THROUGH: &[&str] = &[
 /// The modules are imported by name because auto-loading them makes Windows PowerShell
 /// analyse every module on `PSModulePath` ahead of them, `Program Files` first. With large
 /// ones installed there (the Az modules, on GitHub's Windows runners) that took ~17 s on
-/// every launch, with a fresh home or a reused one; imported, they take ~0.1 s (#164).
+/// every launch, with a fresh home or a reused one. Imported, a command's first cmdlet ran
+/// in under 0.5 s there, start-up included (#164).
 /// `-ErrorAction Ignore`: if an import fails, auto-loading still applies.
 #[cfg(windows)]
 const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
@@ -945,13 +946,17 @@ mod tests {
     /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on
     /// every launch, eating most of the default 30 s timeout; with it, the first cmdlet still
     /// took ~17 s where big modules are installed (the Az modules on GitHub's runners) until
-    /// the prelude imported its modules (#164), so the command uses one from each. Only a
-    /// second launch is timed, as the first on a fresh machine may be slow regardless.
+    /// the prelude imported its modules (#164), so the command uses one from each, and any
+    /// error in either stops it. Only a second launch is timed, as the first on a fresh
+    /// machine may be slow regardless.
     #[tokio::test]
     async fn the_shell_starts_quickly() {
         let (d, base) = dirs();
         let launch = shell_launch(
-            pick("true", "Write-Output ok | Out-Null; $null = Get-Location"),
+            pick(
+                "echo ready",
+                "$ErrorActionPreference = 'Stop'; $null = Get-Location; Write-Output 'ready'",
+            ),
             &d,
             |n| std::env::var_os(n),
         );
@@ -971,6 +976,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert_eq!(out.output.trim(), "ready", "{}", report(&out));
         assert!(out.elapsed < Duration::from_secs(15), "{}", report(&out));
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1039,6 +1045,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// What Windows PowerShell sets from `-ExecutionPolicy`, for its own process and children.
+    const PS_POLICY_VAR: &str = "PSExecutionPolicyPreference";
+
     #[tokio::test]
     async fn app_environment_is_not_inherited() {
         let (d, base) = dirs();
@@ -1057,6 +1066,16 @@ mod tests {
         assert!(!launch
             .env
             .contains_key(std::ffi::OsStr::new("OPENGENT_TEST_SECRET")));
+        // The launch never passes the execution policy variable on (whatever this process
+        // has); PowerShell sets it itself from `-ExecutionPolicy`, checked below.
+        assert!(
+            !launch
+                .env
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(PS_POLICY_VAR)),
+            "{:?}",
+            launch.env.keys()
+        );
         let out = run(
             Confined::Launch(launch),
             finishes(),
@@ -1069,17 +1088,19 @@ mod tests {
         assert!(out.output.contains("PATH="), "{}", report(&out));
         assert!(!out.output.contains("hunter2"));
         // Nothing from this (test) process's real environment leaks either, except the
-        // allowlist and what the shell sets itself (`-ExecutionPolicy` sets
-        // `PSExecutionPolicyPreference`, which this process has too when started from such a
-        // PowerShell).
-        let shell_own: &[&str] = &[
-            "PWD",
-            "OLDPWD",
-            "SHLVL",
-            "_",
-            "PSModulePath",
-            "PSExecutionPolicyPreference",
-        ];
+        // allowlist and what the shell sets itself. On Windows that includes the execution
+        // policy variable, which this process also has when started from a PowerShell given
+        // `-ExecutionPolicy`: it must be the launch's own `Bypass`.
+        let mut shell_own = vec!["PWD", "OLDPWD", "SHLVL", "_", "PSModulePath"];
+        if cfg!(windows) {
+            let policy = out.output.lines().find_map(|l| {
+                l.split_once('=')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(PS_POLICY_VAR))
+                    .map(|(_, v)| v.trim())
+            });
+            assert_eq!(policy, Some("Bypass"), "{}", report(&out));
+            shell_own.push(PS_POLICY_VAR);
+        }
         let child: Vec<String> = out
             .output
             .lines()
