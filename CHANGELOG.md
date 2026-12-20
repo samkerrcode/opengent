@@ -30,6 +30,9 @@ under *Unreleased*.
 
 ### Changed
 
+- **Providers**: A model marked offline in the model picker turns green as soon as it starts
+  answering again, not only when the reply finishes (#210). After an agent's fallback takes
+  over, the fallback is marked as answering and the failed default model stays red.
 - **Tools**: When the model addresses a workspace folder or file as if it were a granted
   folder (`@inputs/data.csv`), the error now points it to the workspace path
   (`inputs/data.csv`), so it can retry right away instead of taking a detour.
