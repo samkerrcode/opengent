@@ -203,7 +203,15 @@ impl OpenAiCompatProvider {
             .unwrap_or_default();
         models.sort();
         let mut details = listing::details_from_models(&doc);
-        if let Some(found) = self.probe(&doc, &models).await {
+        if let Some(id) = listing::llamacpp_single(&doc) {
+            // The listing says which server this is, so the other servers' probes would
+            // only miss: `/props` has what the listing lacks.
+            let mut d = details.remove(id).unwrap_or_default();
+            self.probe_llamacpp(&doc, id, &mut d).await;
+            if d != DiscoveredModel::default() {
+                details.insert(id.to_owned(), d);
+            }
+        } else if let Some(found) = self.probe(&doc, &models).await {
             for m in &models {
                 let d = details.entry(m.clone()).or_default();
                 let reported = found.get(m);
@@ -211,13 +219,6 @@ impl OpenAiCompatProvider {
                     *d = d.or(f);
                 }
                 d.vision = Some(reported.and_then(|f| f.vision) == Some(true));
-            }
-        }
-        if let Some(id) = listing::llamacpp_single(&doc) {
-            if details.get(id).is_none_or(|d| d.context_window.is_none()) {
-                if let Some(window) = self.probe_llamacpp().await {
-                    details.entry(id.to_owned()).or_default().context_window = Some(window);
-                }
             }
         }
         Ok(ModelDiscovery { models, details })
@@ -249,10 +250,21 @@ impl OpenAiCompatProvider {
         self.probe_lm_studio(&origin).await
     }
 
-    /// The context a single-model llama.cpp server serves (`listing::llamacpp_context`).
-    async fn probe_llamacpp(&self) -> Option<u32> {
-        let origin = server_origin(&self.config.base_url)?;
-        let resp = self
+    /// Fills in the model of a single-model llama.cpp server (`listing::llamacpp_single`):
+    /// vision from the listing's modalities, else from `/props`, which also has the context
+    /// window each request gets (`listing::llamacpp_context`). `/props` is asked only for
+    /// what is still unknown.
+    async fn probe_llamacpp(&self, doc: &Value, id: &str, d: &mut DiscoveredModel) {
+        if let Some(vision) = vision_flags_from_models(doc) {
+            d.vision = Some(vision.iter().any(|m| m == id));
+        }
+        if d.context_window.is_some() && d.vision.is_some() {
+            return;
+        }
+        let Some(origin) = server_origin(&self.config.base_url) else {
+            return;
+        };
+        let Ok(resp) = self
             .probe_request(
                 reqwest::Method::GET,
                 format!("{origin}/props"),
@@ -260,18 +272,24 @@ impl OpenAiCompatProvider {
             )
             .send()
             .await
-            .ok()?;
+        else {
+            return;
+        };
         if !resp.status().is_success() {
-            return None;
+            return;
         }
-        listing::llamacpp_context(&read_json(resp, "/props").await.ok()?)
+        let Ok(props) = read_json(resp, "/props").await else {
+            return;
+        };
+        d.context_window = d.context_window.or(listing::llamacpp_context(&props));
+        d.vision = d.vision.or(listing::llamacpp_vision(&props));
     }
 
     /// Ollama exposes `GET /api/version`; per-model `POST /api/show` reports a
     /// `capabilities` array that includes `"vision"`, and `"tools"` for models whose
     /// template takes tools (Ollama refuses tools for the others). Returns `None` if the
-    /// server is not Ollama; per-model failures are ignored (that model simply isn't
-    /// flagged).
+    /// server is not Ollama; per-model failures and capability lists that aren't a non-empty
+    /// list of names are ignored (that model simply isn't flagged).
     async fn probe_ollama(
         &self,
         origin: &str,
@@ -313,16 +331,18 @@ impl OpenAiCompatProvider {
             else {
                 continue;
             };
+            if !resp.status().is_success() {
+                continue;
+            }
             let Ok(doc) = read_json(resp, "/api/show").await else {
                 continue;
             };
-            let Some(caps) = doc.get("capabilities").and_then(Value::as_array) else {
+            let Some(caps) = doc.get("capabilities").and_then(listing::names) else {
                 continue;
             };
-            let has = |name: &str| caps.iter().any(|c| c.as_str() == Some(name));
             let d = DiscoveredModel {
-                vision: Some(has("vision")),
-                tools: Some(has("tools")),
+                vision: Some(caps.contains(&"vision")),
+                tools: Some(caps.contains(&"tools")),
                 ..Default::default()
             };
             found.insert(model.clone(), d);

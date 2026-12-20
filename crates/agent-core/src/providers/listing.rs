@@ -52,16 +52,22 @@ fn context(entry: &Value) -> Option<u32> {
         .find_map(|k| entry.get(*k).and_then(context_tokens))
 }
 
+/// The names in a capability list (OpenRouter's `supported_parameters`, Ollama's
+/// `capabilities`). Only a non-empty list of strings counts: anything else says nothing
+/// about what the model lacks, so it is treated as missing rather than as a list without
+/// `tools`.
+pub fn names(list: &Value) -> Option<Vec<&str>> {
+    let items = list.as_array().filter(|items| !items.is_empty())?;
+    items.iter().map(Value::as_str).collect()
+}
+
 fn tools(entry: &Value) -> Option<bool> {
     entry
         .get("supports_tools")
         .and_then(Value::as_bool)
         .or_else(|| {
-            entry
-                .get("supported_parameters")
-                .and_then(Value::as_array)
-                .filter(|params| !params.is_empty())
-                .map(|params| params.iter().any(|p| p.as_str() == Some("tools")))
+            let params = names(entry.get("supported_parameters")?)?;
+            Some(params.contains(&"tools"))
         })
 }
 
@@ -167,6 +173,11 @@ pub fn llamacpp_context(props: &Value) -> Option<u32> {
     props
         .pointer("/default_generation_settings/n_ctx")
         .and_then(context_tokens)
+}
+
+/// Whether a llama.cpp server's model takes images, from `GET /props` (`modalities`).
+pub fn llamacpp_vision(props: &Value) -> Option<bool> {
+    props.pointer("/modalities/vision").and_then(Value::as_bool)
 }
 
 #[cfg(test)]
@@ -397,7 +408,9 @@ mod tests {
             "build_info": "b6000-0000000"
         });
         assert_eq!(llamacpp_context(&props), Some(8192));
+        assert_eq!(llamacpp_vision(&props), Some(false));
         assert_eq!(llamacpp_context(&json!({ "total_slots": 1 })), None);
+        assert_eq!(llamacpp_vision(&json!({ "modalities": {} })), None);
 
         // Other servers aren't llama.cpp.
         let other = json!({ "data": [{ "id": "m", "owned_by": "vllm" }] });
@@ -443,9 +456,22 @@ mod tests {
         );
         assert_eq!(entry(json!({ "supports_tools": "yes" })).tools, None);
         assert_eq!(entry(json!({ "supported_parameters": [] })).tools, None);
+        for unusable in [
+            json!("tools"),
+            json!([null]),
+            json!([123]),
+            json!([{}]),
+            json!(["temperature", 1]),
+        ] {
+            assert_eq!(
+                entry(json!({ "supported_parameters": unusable })).tools,
+                None,
+                "{unusable}"
+            );
+        }
         assert_eq!(
-            entry(json!({ "supported_parameters": "tools" })).tools,
-            None
+            entry(json!({ "supported_parameters": ["temperature"] })).tools,
+            Some(false)
         );
         assert_eq!(
             details_from_models(&json!({ "data": [{ "context_length": 8192 }] })),

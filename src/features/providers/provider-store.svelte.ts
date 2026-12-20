@@ -111,13 +111,45 @@ class ProviderStore {
     return result;
   }
 
+  /** Probes in flight, by provider: a second request joins the first (reopening the picker
+      while a slow server, such as Ollama with many models, is still answering). */
+  private probing = new Map<string, Promise<void>>();
+
   /** Probes one provider's model listing; updates the picker's status dot. */
-  async checkHealth(id: string) {
+  checkHealth(id: string): Promise<void> {
+    const running = this.probing.get(id);
+    if (running) return running;
+    const probe = this.probe(id).finally(() => this.probing.delete(id));
+    this.probing.set(id, probe);
+    return probe;
+  }
+
+  private async probe(id: string) {
+    let ok = false;
     try {
-      const r = await commands.testProvider(id);
-      this.health = { ...this.health, [id]: r.ok };
+      ok = (await commands.testProvider(id)).ok;
     } catch {
-      this.health = { ...this.health, [id]: false };
+      // Unreachable.
+    }
+    this.health = { ...this.health, [id]: ok };
+    if (ok) await this.syncDiscovered(id);
+  }
+
+  /** A successful probe re-ran discovery in Rust, which stores the provider's models and their
+      metadata (context windows, tool support, vision) that the picker and runs read: re-read
+      that provider and refetch its capability snapshots. Not `load()`, which would probe
+      again. */
+  private async syncDiscovered(id: string) {
+    try {
+      const fresh = (await commands.listProviders()).find((p) => p.id === id);
+      if (!fresh) return;
+      this.providers = this.providers.map((p) => (p.id === id ? fresh : p));
+      const prefix = `${id}\u0000`;
+      const keys = Object.keys(this.caps).filter((k) => k.startsWith(prefix));
+      const snapshots = await Promise.all(keys.map(async (k) => [k, await commands.getModelCapabilities(id, k.slice(prefix.length))] as const));
+      this.caps = { ...this.caps, ...Object.fromEntries(snapshots) };
+    } catch {
+      // The previous values stay until the next load.
     }
   }
 

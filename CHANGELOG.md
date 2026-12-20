@@ -27,7 +27,8 @@ under *Unreleased*.
   app) and LM Studio — instead of assuming 8K, and learn which models can't call tools from
   OpenRouter, the Hugging Face router and Ollama, so those models are no longer sent tools
   the server rejects. The model picker shows each model's context window and marks models
-  without tools. Your own context window settings still win (#87).
+  without tools, and an agent's fallback model that can't call tools takes over without them.
+  Your own context window settings still win (#87).
 
 ### Changed
 

@@ -137,7 +137,7 @@ images. Decided per provider and model, in this order:
 1. **Your setting** — Provider settings → Advanced → *Image input*: *Auto-detect* (default),
    *Supported*, or *Not supported*. Anything other than Auto-detect wins outright.
 2. **What the server reports** — detected when you Save & test a provider or refresh its
-   models (native providers, OpenRouter, LM Studio and Ollama report it). Capable models are
+   models (native providers, OpenRouter, LM Studio, Ollama and llama.cpp report it). Capable models are
    marked "· vision" in the picker.
 3. **The model's name** — well-known vision families (GPT-4o and later, Claude 3 and later,
    Gemini, LLaVA, Qwen-VL, Pixtral, Gemma 3 and similar) count as capable even when the
@@ -360,10 +360,13 @@ reports them:
 | Ollama | — | Whether the model's template takes tools |
 
 A model reported as unable to call tools gets none in its chats, instead of a request the
-server would reject; the model picker marks it *no tools*. Values a server reports wrongly
-or implausibly (a window above 10M tokens, a number sent as text) are ignored. Discovery runs
-again each time the model picker opens, so the next reply uses a restarted server's new
-window.
+server would reject; the model picker marks it *no tools*. A model name the server doesn't
+list but whose model it does, such as a Hugging Face routing policy (`model:fastest`) or an
+OpenRouter variant (`model:online`), uses that model's values; a listed variant
+(`model:free`, an Ollama `name:tag`) uses only its own. Values a server reports wrongly or
+implausibly (a window above 10M tokens, a number sent as text, a malformed capability list)
+are ignored. Discovery runs again each time the model picker opens, so the picker and the
+next reply use a restarted server's new window.
 
 **Limits.** Capabilities vary by server: tool calling and image input depend on the model and
 on what the server implements. Servers that report no context window use your setting, or 8K.
@@ -1470,10 +1473,11 @@ error, or a refusal — the agent's fallback model answers instead.
 
 **How it works.** The switch happens at most once per reply, and the reply is labeled with
 the model that produced it. History is sized for the smaller of the two models' context
-windows.
+windows. Tools follow the default model: a fallback its provider reports as unable to call
+tools continues the reply without them.
 
 **Limits.** No switch after the first model has produced output, since that would duplicate
-text.
+text. When the default model can't call tools, the fallback gets none either.
 
 ### Schedules
 

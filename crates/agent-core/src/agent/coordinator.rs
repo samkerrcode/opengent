@@ -70,6 +70,10 @@ pub struct FallbackModel {
     pub provider: Arc<dyn ModelProvider>,
     pub provider_id: String,
     pub model: String,
+    /// Set when the run offers tools but this model takes none (its server would reject
+    /// them): switching then drops the run's tools for good and sends this system prompt,
+    /// the run's own without its tools section.
+    pub system_without_tools: Option<String>,
 }
 
 struct PendingApproval {
@@ -585,6 +589,10 @@ async fn run_loop<S: RunSink>(
                     });
                     provider = fb.provider;
                     completion.model = fb.model;
+                    if let Some(system) = fb.system_without_tools {
+                        tools = None;
+                        completion.system = Some(system);
+                    }
                     continue;
                 }
                 emitter.emit(RunEventPayload::Phase {
@@ -1024,6 +1032,7 @@ mod tests {
             }),
             provider_id: "sim".into(),
             model: "backup".into(),
+            system_without_tools: None,
         })
     }
 
@@ -1345,6 +1354,52 @@ mod tests {
         ));
         req.max_tool_steps = max_tool_steps;
         (req, requests)
+    }
+
+    #[tokio::test]
+    async fn a_fallback_that_takes_no_tools_is_offered_none() {
+        let done = || {
+            vec![
+                ProviderEvent::TextDelta("answer".into()),
+                ProviderEvent::Done(StopReason::EndTurn),
+            ]
+        };
+        for takes_tools in [true, false] {
+            let (mut req, _) = scripted_tool_run(Vec::new(), 5);
+            req.provider = Arc::new(FailingProvider { after: "" });
+            req.completion.system = Some("base + tools section".into());
+            let backup = Arc::new(Mutex::new(Vec::new()));
+            req.fallback = Some(FallbackModel {
+                provider: Arc::new(ScriptedProvider {
+                    steps: Mutex::new(vec![done()]),
+                    requests: backup.clone(),
+                }),
+                provider_id: "local".into(),
+                model: "backup".into(),
+                system_without_tools: (!takes_tools).then(|| "base".to_owned()),
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            RunCoordinator::new(1, Handle::current())
+                .start(req, tx)
+                .unwrap();
+            let events = collect(rx).await;
+            assert!(matches!(
+                events.last().unwrap().payload,
+                RunEventPayload::Completed { .. }
+            ));
+            let sent = backup.lock().unwrap();
+            let [request] = sent.as_slice() else {
+                panic!("one fallback request: {sent:?}");
+            };
+            assert_eq!(request.model, "backup");
+            if takes_tools {
+                assert_eq!(request.tools.len(), 1);
+                assert_eq!(request.system.as_deref(), Some("base + tools section"));
+            } else {
+                assert!(request.tools.is_empty(), "{:?}", request.tools);
+                assert_eq!(request.system.as_deref(), Some("base"));
+            }
+        }
     }
 
     #[tokio::test]
