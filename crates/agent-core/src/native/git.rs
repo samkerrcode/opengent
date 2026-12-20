@@ -2,26 +2,30 @@
 //! workspace, so git sees none of the user's settings and has no identity of its own; the
 //! host gives it one:
 //!
-//! - The committer is always the app (`GIT_COMMITTER_NAME`/`_EMAIL`, which outrank any
-//!   configuration), so commits made by commands can be told apart in `git log`.
+//! - The committer is the app (`GIT_COMMITTER_NAME`/`_EMAIL`, which outrank any
+//!   configuration), so commits made by commands can be told apart in `git log`. That is
+//!   attribution, not proof: a command can set its own variables.
 //! - The author is the identity the user chose in Settings, or the app's, in a global
 //!   configuration file (`GIT_CONFIG_GLOBAL`). A repository's own `user.name` /
 //!   `user.email` outrank a global one, so a repository that sets its own identity keeps
 //!   it. (Author variables would override it.)
 //!
-//! The host writes that file outside any sandbox, so it goes in the workspace root and
-//! nowhere deeper. A command can replace anything in the workspace (`.home` included) with
-//! a link while the host works, but not the root itself. The file is created new (which
-//! never follows a link) and renamed over the old entry (which replaces a link rather than
-//! writing through it).
+//! That file is the app's, in its own folder of the data root (`CONFIG_DIR`), which a
+//! sandbox lets commands read but not write; one file serves every chat (its include of
+//! `~/.gitconfig` follows each command's `HOME`). So nothing is added to a workspace (a
+//! repository there can't commit it, and no file of the user's is replaced), a command
+//! can't put a link or a huge file where the host writes, and turning the setting off
+//! (`refresh`, when Settings saves it) takes the user's name out of the one copy there is.
+//! The file is written to a new temporary file and renamed over the old one, so a git
+//! reading it never sees half of it.
 //!
 //! The user's own identity reaches the sandbox only as these two values. Settings fills it
 //! in from their git settings on request (`read_user_identity`), read by the host and never
 //! from inside a sandbox.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io::Write;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -29,12 +33,15 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::workspace::HOME_DIR;
 use crate::config::{is_link_or_reparse, product};
 use crate::settings::GitIdentity;
 
-/// The global git configuration file of a workspace's commands, in its root.
-pub(crate) const CONFIG_FILE: &str = ".gitconfig";
+/// The folder of the data root that holds commands' global git configuration; granted to
+/// every command read-only.
+pub(crate) const CONFIG_DIR: &str = "command-git";
+
+/// The configuration file in [`CONFIG_DIR`].
+pub(crate) const CONFIG_FILE: &str = "gitconfig";
 
 /// How long reading the user's git settings may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,36 +55,55 @@ pub fn app_identity() -> GitIdentity {
     }
 }
 
+/// The folder holding commands' git configuration.
+pub(crate) fn config_dir(data_root: &Path) -> PathBuf {
+    data_root.join(CONFIG_DIR)
+}
+
 /// Gives a command's environment its git identity: the app as committer, and `author`
-/// (or the app) through the workspace's global configuration file. If the file can't be
-/// written, git reads `~/.gitconfig` (in `.home`) as before, and a commit without an
-/// identity fails as it would have.
+/// (or the app) through the global configuration file. Returns the folder the command
+/// must be able to read. If the file can't be written, git reads `~/.gitconfig` (in
+/// `.home`) as before, and a commit without an identity fails as it would have.
 pub(crate) fn apply(
     env: &mut BTreeMap<OsString, OsString>,
-    workspace: &Path,
+    data_root: &Path,
     author: Option<&GitIdentity>,
-) {
+) -> Option<PathBuf> {
     let app = app_identity();
     env.insert("GIT_COMMITTER_NAME".into(), app.name.clone().into());
     env.insert("GIT_COMMITTER_EMAIL".into(), app.email.clone().into());
-    match write_config(workspace, &config_text(author.unwrap_or(&app))) {
+    match refresh(data_root, author) {
         Ok(path) => {
             #[cfg(windows)]
             let path = crate::sandbox::plain(&path);
             env.insert("GIT_CONFIG_GLOBAL".into(), path.into_os_string());
+            Some(config_dir(data_root))
         }
-        Err(e) => tracing::warn!(error = %e, "couldn't write the commands' git settings"),
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't write the commands' git settings");
+            None
+        }
     }
 }
 
-/// The configuration file: whatever the command's own `~/.gitconfig` says (a relative
-/// include is read from this file's folder), then the author, which outranks it.
+/// Writes `author` (or the app) into the configuration file, unless it already says so,
+/// and returns the file's path. Settings calls it when the author is saved, so a cleared
+/// identity doesn't wait for the next command to leave the file.
+pub(crate) fn refresh(data_root: &Path, author: Option<&GitIdentity>) -> std::io::Result<PathBuf> {
+    write_config(
+        &config_dir(data_root),
+        &config_text(author.unwrap_or(&app_identity())),
+    )
+}
+
+/// The configuration file: whatever the command's own `~/.gitconfig` says (`~` is the
+/// command's `HOME`, its `.home`), then the author, which outranks it.
 fn config_text(author: &GitIdentity) -> String {
     format!(
-        "# Written by {app} before each command, so changes here don't last. Put settings\n\
-         # that should last in ~/.gitconfig (git config --file ~/.gitconfig ...).\n\
+        "# Written by {app} for its commands, which can't change it. Put settings that\n\
+         # should last in ~/.gitconfig (git config --file ~/.gitconfig ...).\n\
          [include]\n\
-         \tpath = {HOME_DIR}/.gitconfig\n\
+         \tpath = ~/.gitconfig\n\
          [user]\n\
          \tname = {name}\n\
          \temail = {email}\n",
@@ -106,17 +132,16 @@ fn quote(value: &str) -> String {
     out
 }
 
-/// Puts `text` in the workspace's configuration file, unless the file already holds it
-/// (then it's left alone, so a git reading it in another command can't stand in the way of
-/// the rename on Windows), and returns its path.
-fn write_config(workspace: &Path, text: &str) -> std::io::Result<PathBuf> {
-    let path = workspace.join(CONFIG_FILE);
-    let regular =
-        std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !is_link_or_reparse(&m));
-    if regular && std::fs::read(&path).is_ok_and(|b| b == text.as_bytes()) {
+/// Puts `text` in `dir`'s configuration file, unless the file already holds it (then it's
+/// left alone, so a git reading it in another command can't stand in the way of the rename
+/// on Windows), and returns its path.
+fn write_config(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(CONFIG_FILE);
+    if holds(&path, text) {
         return Ok(path);
     }
-    let tmp = workspace.join(format!(
+    let tmp = dir.join(format!(
         "{CONFIG_FILE}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
@@ -132,6 +157,21 @@ fn write_config(workspace: &Path, text: &str) -> std::io::Result<PathBuf> {
     written.map(|()| path)
 }
 
+/// Whether `path` is a plain file holding exactly `text`. Reads at most one byte more than
+/// `text`, whatever the file's size: it's checked before every command, and a command run
+/// without a sandbox could have replaced it.
+fn holds(path: &Path, text: &str) -> bool {
+    let len = text.len() as u64;
+    let plain = std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && !is_link_or_reparse(&m) && m.len() == len);
+    let mut found = Vec::with_capacity(text.len() + 1);
+    plain
+        && std::fs::File::open(path)
+            .and_then(|f| f.take(len + 1).read_to_end(&mut found))
+            .is_ok()
+        && found == text.as_bytes()
+}
+
 /// The name and email in the user's own git settings, for Settings to fill in. Either may
 /// be missing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
@@ -145,15 +185,22 @@ pub struct FoundGitIdentity {
 /// their git with the app's own environment (never in a sandbox). Only the two values are
 /// read. An error says why git couldn't tell.
 pub async fn read_user_identity() -> Result<FoundGitIdentity, String> {
+    read_identity(&[]).await
+}
+
+/// [`read_user_identity`], with `env` added to git's environment (tests point it at their
+/// own settings).
+async fn read_identity(env: &[(&str, &OsStr)]) -> Result<FoundGitIdentity, String> {
     Ok(FoundGitIdentity {
-        name: read_global("user.name").await?,
-        email: read_global("user.email").await?,
+        name: read_global("user.name", env).await?,
+        email: read_global("user.email", env).await?,
     })
 }
 
-async fn read_global(key: &str) -> Result<Option<String>, String> {
+async fn read_global(key: &str, env: &[(&str, &OsStr)]) -> Result<Option<String>, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(["config", "--global", "--includes", "--get", key])
+        .envs(env.iter().copied())
         // Outside any repository, so none of its settings are read.
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -187,12 +234,26 @@ async fn read_global(key: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::workspace::HOME_DIR;
     use std::process::Command;
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("opengent-git-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(HOME_DIR)).unwrap();
-        std::fs::canonicalize(dir).unwrap()
+    /// A data root with one workspace (and its `.home`): `(data root, workspace)`.
+    fn scratch() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("opengent-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("workspaces/ws").join(HOME_DIR)).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let ws = root.join("workspaces/ws");
+        (root, ws)
+    }
+
+    /// What `dir` holds, by name.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     fn ada() -> GitIdentity {
@@ -202,20 +263,22 @@ mod tests {
         }
     }
 
+    fn get(env: &BTreeMap<OsString, OsString>, k: &str) -> Option<OsString> {
+        env.get(OsStr::new(k)).cloned()
+    }
+
     #[test]
-    fn the_app_commits_and_the_chosen_author_authors() {
-        let ws = scratch();
+    fn the_app_commits_and_the_chosen_author_authors_from_the_apps_own_file() {
+        let (root, ws) = scratch();
         let mut env = BTreeMap::new();
-        apply(&mut env, &ws, Some(&ada()));
+        let grant = apply(&mut env, &root, Some(&ada()));
+        assert_eq!(grant, Some(root.join(CONFIG_DIR)));
         let app = app_identity();
-        let get = |k: &str| env.get(std::ffi::OsStr::new(k)).cloned();
-        assert_eq!(get("GIT_COMMITTER_NAME"), Some(app.name.into()));
-        assert_eq!(get("GIT_COMMITTER_EMAIL"), Some(app.email.into()));
-        let config = get("GIT_CONFIG_GLOBAL").expect("set");
-        assert_eq!(
-            std::fs::canonicalize(&config).unwrap(),
-            ws.join(CONFIG_FILE)
-        );
+        assert_eq!(get(&env, "GIT_COMMITTER_NAME"), Some(app.name.into()));
+        assert_eq!(get(&env, "GIT_COMMITTER_EMAIL"), Some(app.email.into()));
+        let config = get(&env, "GIT_CONFIG_GLOBAL").expect("set");
+        let file = root.join(CONFIG_DIR).join(CONFIG_FILE);
+        assert_eq!(std::fs::canonicalize(&config).unwrap(), file);
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(
             text.contains("name = \"Ada \\\"the\\\" Lovelace; #1 \\\\o/\""),
@@ -223,55 +286,83 @@ mod tests {
         );
         // The include comes first, so the author outranks the command's own settings.
         assert!(text.find("[include]") < text.find("[user]"), "{text}");
+        assert!(text.contains("path = ~/.gitconfig"), "{text}");
+        // Nothing is added to the workspace, so a repository there can't pick it up.
+        assert_eq!(names(&ws), [HOME_DIR]);
+        assert!(names(&ws.join(HOME_DIR)).is_empty());
         // Without a choice, the app is the author too.
         let mut env = BTreeMap::new();
-        apply(&mut env, &ws, None);
-        let text = std::fs::read_to_string(ws.join(CONFIG_FILE)).unwrap();
+        apply(&mut env, &root, None);
+        let text = std::fs::read_to_string(&file).unwrap();
         assert!(
             text.contains(&format!("email = \"{}\"", product().git_email)),
             "{text}"
         );
-        std::fs::remove_dir_all(ws).unwrap();
+        assert!(!text.contains("ada@example.com"), "{text}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn the_file_is_replaced_never_written_through() {
-        let ws = scratch();
+    fn a_cleared_author_leaves_the_file_when_settings_saves_it() {
+        let (root, _) = scratch();
+        let file = refresh(&root, Some(&ada())).unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("ada@example.com"));
+        // Settings refreshes the file when the author is cleared, before any command runs.
+        refresh(&root, None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("ada@example.com") && !text.contains("Lovelace"),
+            "{text}"
+        );
+        assert_eq!(names(&root.join(CONFIG_DIR)), [CONFIG_FILE]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_file_is_replaced_never_written_through_nor_read_whole() {
+        let (root, _) = scratch();
+        let dir = root.join(CONFIG_DIR);
+        let file = dir.join(CONFIG_FILE);
         let text = config_text(&ada());
-        // Something else the command left there is replaced.
-        std::fs::write(ws.join(CONFIG_FILE), "[user]\n\tname = Someone\n").unwrap();
-        write_config(&ws, &text).unwrap();
-        assert_eq!(std::fs::read_to_string(ws.join(CONFIG_FILE)).unwrap(), text);
+        write_config(&dir, &text).unwrap();
+        assert!(holds(&file, &text));
+        // Something else there (a command run without a sandbox can write it) is replaced.
+        std::fs::write(&file, "[user]\n\tname = Someone\n").unwrap();
+        assert!(!holds(&file, &text));
+        write_config(&dir, &text).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // So is a huge file that starts with the right text: its size says it's wrong, and
+        // the check reads no more than one byte past the text anyway.
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_len(1 << 30).unwrap();
+        drop(f);
+        assert!(!holds(&file, &text));
+        write_config(&dir, &text).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), text.len() as u64);
         // A link is replaced, not followed.
         #[cfg(unix)]
         {
-            let outside = ws.join("outside");
-            std::fs::write(&outside, "keep").unwrap();
-            std::fs::remove_file(ws.join(CONFIG_FILE)).unwrap();
-            std::os::unix::fs::symlink(&outside, ws.join(CONFIG_FILE)).unwrap();
-            write_config(&ws, &text).unwrap();
-            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
-            assert!(!std::fs::symlink_metadata(ws.join(CONFIG_FILE))
-                .unwrap()
-                .is_symlink());
+            let outside = root.join("outside");
+            std::fs::write(&outside, &text).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&outside, &file).unwrap();
+            assert!(!holds(&file, &text));
+            write_config(&dir, &config_text(&app_identity())).unwrap();
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), text);
+            assert!(!std::fs::symlink_metadata(&file).unwrap().is_symlink());
         }
-        // A folder in its place: not written, and nothing left behind.
-        std::fs::remove_file(ws.join(CONFIG_FILE)).unwrap();
-        std::fs::create_dir(ws.join(CONFIG_FILE)).unwrap();
-        assert!(write_config(&ws, &text).is_err());
+        // A folder in its place: not written, no identity file given, nothing left behind.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(write_config(&dir, &text).is_err());
         let mut env = BTreeMap::new();
-        apply(&mut env, &ws, None);
-        assert!(!env.contains_key(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL")));
-        assert!(env.contains_key(std::ffi::OsStr::new("GIT_COMMITTER_NAME")));
-        let names: Vec<_> = std::fs::read_dir(&ws)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(
-            names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")),
-            "{names:?}"
-        );
-        std::fs::remove_dir_all(ws).unwrap();
+        assert_eq!(apply(&mut env, &root, None), None);
+        assert!(get(&env, "GIT_CONFIG_GLOBAL").is_none());
+        assert!(get(&env, "GIT_COMMITTER_NAME").is_some());
+        assert_eq!(names(&dir), [CONFIG_FILE]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Runs git in `repo` with `env` and nothing from the machine's git settings.
@@ -309,42 +400,63 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
+    /// A command's environment as `prepare` makes it: `HOME` is the workspace's `.home`.
+    fn command_env(
+        root: &Path,
+        ws: &Path,
+        author: Option<&GitIdentity>,
+    ) -> BTreeMap<OsString, OsString> {
+        let home = ws.join(HOME_DIR);
+        #[cfg(windows)]
+        let home = crate::sandbox::plain(&home);
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("HOME"), home.into_os_string());
+        apply(&mut env, root, author);
+        env
+    }
+
     #[test]
     fn git_commits_with_the_identity_and_a_repositorys_own_wins() {
         if !has_git() {
             eprintln!("skipped: no git");
             return;
         }
-        let ws = scratch();
-        let mut env = BTreeMap::new();
-        env.insert(OsString::from("HOME"), ws.join(HOME_DIR).into_os_string());
-        apply(&mut env, &ws, Some(&ada()));
-        let repo = ws.join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        let (root, ws) = scratch();
+        // A repository in the workspace root itself.
+        let repo = &ws;
+        let env = command_env(&root, &ws, Some(&ada()));
         let log = |env: &BTreeMap<OsString, OsString>| {
-            git(&repo, env, &["log", "-1", "--format=%an <%ae>|%cn <%ce>"])
+            git(repo, env, &["log", "-1", "--format=%an <%ae>|%cn <%ce>"])
         };
-        git(&repo, &env, &["init", "-q"]);
-        git(&repo, &env, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(repo, &env, &["init", "-q"]);
+        git(repo, &env, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let app = app_identity();
         let committer = format!("{} <{}>", app.name, app.email);
         assert_eq!(
             log(&env),
             format!("{} <{}>|{committer}", ada().name, ada().email)
         );
+        // Nothing of the app's is there to stage.
+        git(repo, &env, &["add", "-A"]);
+        assert_eq!(git(repo, &env, &["status", "--porcelain"]), "");
+        // The user turns their identity off: the next commit in the same chat is the app's.
+        let off = command_env(&root, &ws, None);
+        git(repo, &off, &["commit", "-q", "--allow-empty", "-m", "off"]);
+        assert_eq!(log(&off), format!("{committer}|{committer}"));
         // The command's own ~/.gitconfig is still read, but doesn't set the author.
         std::fs::write(
             ws.join(HOME_DIR).join(".gitconfig"),
             "[user]\n\tname = Model\n[alias]\n\tci = commit\n",
         )
         .unwrap();
-        git(&repo, &env, &["ci", "-q", "--allow-empty", "-m", "two"]);
+        let env = command_env(&root, &ws, Some(&ada()));
+        git(repo, &env, &["ci", "-q", "--allow-empty", "-m", "two"]);
         assert!(log(&env).starts_with("Ada "), "{}", log(&env));
         // A repository's own identity outranks it; the committer is still the app.
-        git(&repo, &env, &["config", "user.name", "Work Name"]);
-        git(&repo, &env, &["config", "user.email", "work@example.com"]);
+        git(repo, &env, &["config", "user.name", "Work Name"]);
+        git(repo, &env, &["config", "user.email", "work@example.com"]);
         git(
-            &repo,
+            repo,
             &env,
             &["commit", "-q", "--allow-empty", "-m", "three"],
         );
@@ -354,7 +466,7 @@ mod tests {
         );
         // And so does an identity given for one commit.
         git(
-            &repo,
+            repo,
             &env,
             &[
                 "-c",
@@ -371,7 +483,28 @@ mod tests {
             "{}",
             log(&env)
         );
-        std::fs::remove_dir_all(ws).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What `read_identity` finds in a global settings file holding `config` (none if
+    /// `None`), beside an `other` file holding `other`.
+    async fn found_in(config: Option<&str>, other: &str) -> Result<FoundGitIdentity, String> {
+        // Not canonical: Windows' `\\?\` paths aren't git's.
+        let dir = std::env::temp_dir().join(format!("opengent-gitid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("global");
+        if let Some(config) = config {
+            std::fs::write(&file, config).unwrap();
+        }
+        std::fs::write(dir.join("other"), other).unwrap();
+        let found = read_identity(&[
+            ("GIT_CONFIG_GLOBAL", file.as_os_str()),
+            ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+            ("HOME", dir.as_os_str()),
+        ])
+        .await;
+        std::fs::remove_dir_all(dir).unwrap();
+        found
     }
 
     #[tokio::test]
@@ -380,7 +513,41 @@ mod tests {
             eprintln!("skipped: no git");
             return;
         }
-        // Whatever this machine has: values are trimmed and never empty.
+        let both = |name: &str, email: &str| FoundGitIdentity {
+            name: (!name.is_empty()).then(|| name.into()),
+            email: (!email.is_empty()).then(|| email.into()),
+        };
+        let cases = [
+            (
+                Some("[user]\n\tname = \"  Ada Lovelace \"\n\temail = ada@example.com\n"),
+                both("Ada Lovelace", "ada@example.com"),
+            ),
+            (Some("[user]\n\tname = Ada\n"), both("Ada", "")),
+            (
+                Some("[user]\n\temail = ada@example.com\n"),
+                both("", "ada@example.com"),
+            ),
+            (Some("[core]\n\tautocrlf = false\n"), both("", "")),
+            (None, both("", "")),
+            // Included files count, as they do for the user's own git.
+            (
+                Some("[include]\n\tpath = other\n[user]\n\tname = Ada\n"),
+                both("Ada", "work@example.com"),
+            ),
+        ];
+        for (config, want) in cases {
+            let found = found_in(config, "[user]\n\temail = work@example.com\n").await;
+            assert_eq!(found, Ok(want), "{config:?}");
+        }
+        // Settings git can't read are an error, not "not set".
+        let broken = found_in(Some("[user\n\tname = Ada\n"), "").await;
+        assert_eq!(broken, Err("git couldn't read your settings".into()));
+    }
+
+    /// The real thing, with whatever this machine has: values are trimmed and never empty.
+    #[tokio::test]
+    #[ignore = "reads this machine's own git settings"]
+    async fn this_machines_identity_is_read() {
         let found = read_user_identity().await.unwrap();
         for v in [&found.name, &found.email].into_iter().flatten() {
             assert!(!v.is_empty() && v.trim() == v, "{v:?}");

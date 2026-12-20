@@ -643,10 +643,12 @@ switch are checked at every call, in Rust. The [command line](#command-line-open
 commands under the same stored switch and permissions, and can't turn the switch on.
 
 **Git commits.** Commands see none of your git settings, so the app gives git an identity,
-and commits work without the model setting one. Every commit a command makes (and every
-rebase, merge or tag) is *committed* by OpenGent (`opengent@noreply.invalid`, an address
-that can never reach anyone), so you can tell it apart: `git log --format='%an / %cn'`
-shows both names, and GitHub shows *authored by … committed by …*. Its *author* is the
+and commits work without the model setting one. By default, commits a command makes (and
+its rebases, merges and tags) list OpenGent as their *committer* (`opengent@noreply.invalid`,
+an address that can never reach anyone), so you can tell them apart: `git log --format='%an
+/ %cn'` shows both names, and GitHub shows *authored by … committed by …*. This is
+attribution, not proof of where a commit came from: like any git identity, a command can
+set another. Its *author* is the
 `user.name` and `user.email` the repository's own configuration sets, if it sets them;
 otherwise OpenGent, or you, if you choose:
 
@@ -655,19 +657,21 @@ otherwise OpenGent, or you, if you choose:
    git settings (`user.name` and `user.email`; the app runs `git config --global` itself,
    outside any sandbox, and reads only those two values).
 3. Click **Save**. It applies from the next command, in every chat and agent, schedules and
-   the command line included. Turn the switch off to go back to OpenGent.
+   the command line included. Turn the switch off to go back to OpenGent: your name and
+   email are removed from the app's git settings for commands at once.
 
-The app writes the author into a `.gitconfig` file in the root of the chat's workspace
-before each command and points git at it as the command's global settings (with
-`GIT_CONFIG_GLOBAL`; the committer is set with `GIT_COMMITTER_NAME` and
-`GIT_COMMITTER_EMAIL`). Settings the command keeps in `~/.gitconfig` (its `.home`) are still
-read, but `git config --global` writes to the workspace's file, which is written again before
-the next command, so its changes don't last; models can use `git config --file
-~/.gitconfig` instead. Models are told not to set another identity unless you ask: an
-identity given for one commit (`git -c user.name=…`, `--author`) still becomes its author,
-but never its committer. Because the file is in the workspace, **a command can read the name
-and email you save** and pass them to the model, and so to its provider; nothing is shared
-until you save them.
+The app keeps the author in one git settings file of its own, in its data folder
+(`command-git/gitconfig`), and points every command's git at it as its global settings
+(with `GIT_CONFIG_GLOBAL`; the committer is set with `GIT_COMMITTER_NAME` and
+`GIT_COMMITTER_EMAIL`). Nothing is added to the workspace, so a repository there can't
+commit the file and no file of yours is replaced. The sandbox lets commands read that file
+but not change it: `git config --global` fails with *Permission denied*, and models are told
+to use `git config --file ~/.gitconfig` instead (settings the command keeps in
+`~/.gitconfig`, its `.home`, are still read). Models are told not to set another identity
+unless you ask: an identity given for one commit (`git -c user.name=…`, `--author`) still
+becomes its author, but never its committer. Because commands can read the file, **a command
+can read the name and email you save** and pass them to the model, and so to its provider;
+nothing is shared until you save them.
 
 #### The macOS sandbox
 
@@ -679,9 +683,9 @@ and allow only:
 
 | | Allowed |
 |---|---|
-| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
+| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted; the app's [git settings for commands](#commands) |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except git's configuration and hooks (see below) |
-| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
 | Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers, no DNS. With network access *Off*, nothing |
 | Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes; with network access, the system's certificate trust services and Homebrew's certificate bundles, for HTTPS |
 
@@ -754,9 +758,9 @@ everything" and allow only:
 
 | | Allowed |
 |---|---|
-| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
+| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted; the app's [git settings for commands](#commands) |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except the configuration and hooks of the git repositories found there (see below) |
-| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
 | Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
 | Other | No clipboard, no typing or clicking into other windows |
 
@@ -894,9 +898,7 @@ Commits can't be signed: your GPG and SSH keys and their agents are out of a com
 reach. In a repository that requires signing (`commit.gpgsign`), a command's commit fails,
 and models are told to tell you rather than turn signing off. Identities your own git
 settings choose per repository (with `includeIf`) aren't seen: commands get the one name and
-email you saved, unless the repository's own configuration sets them. If a command puts
-something the app can't replace where the workspace's `.gitconfig` goes (a folder), git has
-no identity in that chat until it's removed.
+email you saved, unless the repository's own configuration sets them.
 
 On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
 script before it runs. On a computer where application control (WDAC or AppLocker) puts

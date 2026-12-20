@@ -161,7 +161,7 @@
     {/if}
     <SettingRow
       label="Git commits"
-      description={`Commands see none of your git settings. Their commits are committed by ${product.displayName} (${product.gitEmail}), so you can tell them apart in git log, and authored by ${product.displayName} too, unless the repository sets its own name and email or you choose yours here. Commands can read the name and email you enter, so they can reach the model provider. Commits can't be signed.`}
+      description={`Commands see none of your git settings. By default their commits list ${product.displayName} (${product.gitEmail}) as committer, so you can tell them apart in git log, and as author unless the repository sets its own or you choose yours here. Commands can read what you enter, so it can reach the model provider. Commits can't be signed.`}
       stacked
     >
       <GitAuthor author={native.git_author} onsave={setGitAuthor} />

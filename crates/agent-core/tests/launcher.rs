@@ -407,7 +407,7 @@ const CONFINED_RUN_CALL: &str = concat!(
 /// Commits in a new repository in the workspace, setting no identity, and prints who the
 /// commit's author and committer are. Works the same in bash and PowerShell.
 const GIT_COMMIT_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_g","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"git init -q r; cd r; git commit -q --allow-empty -m x; git log -1 --format=A:%an:%ae:C:%cn:%ce\"}"}}]},"finish_reason":null}]}"#,
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_g","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"git init -q r; cd r; git config --global alias.kept was-kept; git config --global --get alias.kept; git commit -q --allow-empty -m x; git log -1 --format=A:%an:%ae:C:%cn:%ce\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -939,7 +939,8 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
 }
 
 /// Commits made by a command need no identity: the app commits them, and authors them
-/// unless the user chose an author in Settings. Unsandboxed here, so it runs everywhere.
+/// unless the user chose an author in Settings. Unsandboxed here, so it runs everywhere
+/// (and its `git config --global` isn't refused: nothing stops an unsandboxed command).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commands_commits_have_an_identity_without_setup() {
     if !has_git() {
@@ -1015,6 +1016,8 @@ async fn a_sandboxed_commands_commits_have_an_identity(read: Option<PathBuf>) {
         )),
         "{out}"
     );
+    // The command reads the app's git settings but can't change them.
+    assert!(!out.contains("was-kept"), "{out}");
 }
 
 fn has_git() -> bool {

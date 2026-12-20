@@ -235,8 +235,9 @@ const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits ne
     their author is the identity the user chose in Settings (or this app), unless the \
     repository sets its own, and their committer is always this app. Don't set another \
     identity (`-c user.name=…`, `--author`, `git config user.…`) unless the user asks for \
-    one. Commits can't be signed here: if a repository requires signing, tell the user \
-    rather than turning it off.";
+    one. `git config --global` can't keep settings here: use `git config --file \
+    ~/.gitconfig`. Commits can't be signed here: if a repository requires signing, tell the \
+    user rather than turning it off.";
 
 /// Allowed domains listed in the system prompt; the rest are counted.
 const PROMPT_DOMAINS: usize = 30;

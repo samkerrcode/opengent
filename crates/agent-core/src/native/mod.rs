@@ -32,7 +32,7 @@ use crate::config::DataRoot;
 use crate::domain::ChatId;
 use crate::mcp::{PermissionScope, ToolInfo};
 use crate::sandbox::{Probe, Sandbox, SandboxStatus};
-use crate::settings::NativeToolsSettings;
+use crate::settings::{GitIdentity, NativeToolsSettings};
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
 use crate::Result;
@@ -245,6 +245,13 @@ impl NativeTools {
 
     pub(crate) fn data_root(&self) -> &Path {
         &self.data_root
+    }
+
+    /// Rewrites commands' git settings for a newly saved `author` (`None`: the app), so an
+    /// identity the user cleared doesn't stay in the file until the next command. Commands
+    /// write it again before they start either way.
+    pub fn refresh_git_identity(&self, author: Option<&GitIdentity>) -> std::io::Result<()> {
+        git::refresh(&self.data_root, author).map(drop)
     }
 
     pub fn workspaces_dir(&self) -> &Path {

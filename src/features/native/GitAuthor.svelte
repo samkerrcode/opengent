@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { commands, describeError, type GitIdentity } from "$lib/ipc/commands";
   import Switch from "$lib/components/Switch.svelte";
 
@@ -22,12 +23,32 @@
   let error = $state<string | null>(null);
   let note = $state<string | null>(null);
   const open = $derived(author !== null || choosing);
-  // The fields follow what's saved (on open, and after each save).
+  // What's saved, as values: a settings update that keeps them is no change.
+  const savedName = $derived(author?.name ?? "");
+  const savedEmail = $derived(author?.email ?? "");
+  // What the fields last took from what's saved (not state: only the effect reads it).
+  let shown = { name: "", email: "" };
+  // The fields follow what's saved while the user hasn't edited them. A save in flight is
+  // left alone: its optimistic value and a failed save's rollback would replace the edit
+  // the user is about to correct.
   $effect(() => {
-    name = author?.name ?? "";
-    email = author?.email ?? "";
+    const saved = { name: savedName, email: savedEmail };
+    untrack(() => {
+      if (!busy && name === shown.name && email === shown.email) {
+        name = saved.name;
+        email = saved.email;
+      }
+      shown = saved;
+    });
   });
-  const changed = $derived(name.trim() !== (author?.name ?? "") || email.trim() !== (author?.email ?? ""));
+  const changed = $derived(name.trim() !== savedName || email.trim() !== savedEmail);
+
+  /** Shows what's saved, dropping any edit. */
+  function reset() {
+    name = savedName;
+    email = savedEmail;
+    shown = { name, email };
+  }
 
   async function run(p: () => Promise<unknown>) {
     busy = true;
@@ -47,11 +68,17 @@
     note = null;
     if (on) {
       choosing = true;
+      reset();
     } else {
       choosing = false;
-      name = author?.name ?? "";
-      email = author?.email ?? "";
-      if (author) void run(() => onsave(null));
+      if (author) {
+        void run(async () => {
+          await onsave(null);
+          reset();
+        });
+      } else {
+        reset();
+      }
     }
   }
 
@@ -60,14 +87,18 @@
     void run(async () => {
       await onsave({ name: name.trim(), email: email.trim() });
       choosing = false;
+      // What Rust stored (trimmed).
+      reset();
     });
   }
 
   function useGitSettings() {
     void run(async () => {
       const found = await commands.readGitIdentity();
-      if (found.name) name = found.name;
-      if (found.email) email = found.email;
+      // Both fields come from git, so a missing one is empty rather than left as it was:
+      // half of one identity and half of another is never saved by accident.
+      name = found.name ?? "";
+      email = found.email ?? "";
       if (!found.name || !found.email) {
         note = found.name || found.email
           ? `Your git settings have no ${found.name ? "email" : "name"}; enter it here.`
