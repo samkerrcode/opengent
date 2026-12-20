@@ -12,6 +12,7 @@
 
   let enableError = $state<string | null>(null);
   let policyError = $state<string | null>(null);
+  let exportError = $state<string | null>(null);
   const artifacts = $derived(settingsStore.settings?.artifacts);
   const overrides = $derived(artifacts ? Object.keys(artifacts.tool_policies).length : 0);
 
@@ -19,14 +20,16 @@
     if (!artifactStore.status) void artifactStore.loadStatus();
   });
 
-  async function update(patch: SettingsPatch, setError: (e: string | null) => void) {
+  /** `affectsTools`: the change can alter which artifact tools are offered or how (not the
+   *  export notice), so the tool status and scope views are reloaded. */
+  async function update(patch: SettingsPatch, setError: (e: string | null) => void, affectsTools = true) {
     setError(null);
     try {
       await settingsStore.update(patch);
     } catch (e) {
       setError(describeError(e));
     }
-    await artifactStore.settingsChanged();
+    if (affectsTools) await artifactStore.settingsChanged();
   }
 
   const setPolicies = (tool_policies: Record<string, ToolPolicy>) =>
@@ -48,6 +51,19 @@
         checked={artifacts.enabled}
         onchange={(on) => update({ artifacts: { enabled: on } }, (e) => (enableError = e))}
         label="Let models show charts and canvases"
+      />
+    {/if}
+  </SettingRow>
+  <SettingRow
+    label="Warn before exporting a canvas"
+    description="Export… on a canvas saves its page as an HTML file. Opened in a browser, that file runs outside the app's sandbox, with a website's usual access to the internet. When this is on, the app says so before each export."
+    error={exportError}
+  >
+    {#if artifacts}
+      <Switch
+        checked={artifacts.warn_before_canvas_export}
+        onchange={(on) => update({ artifacts: { warn_before_canvas_export: on } }, (e) => (exportError = e), false)}
+        label="Warn before exporting a canvas"
       />
     {/if}
   </SettingRow>

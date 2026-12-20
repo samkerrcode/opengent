@@ -64,8 +64,10 @@ pub(crate) const TOOLS: [ToolDef; 2] = [
         description: "Show the user an interactive HTML page (a calculator, simulation, game \
             or small widget) below this call. Pass one self-contained HTML document of at most \
             512 KB as `html`: inline scripts and styles only, images and fonts as data: URIs, \
-            and any data it needs embedded. It runs sandboxed, without network, storage or \
-            files, and only when the user starts it.",
+            and any data it needs embedded. Put `<meta charset=\"utf-8\">` first in its head, \
+            so its text shows correctly if the user exports the page and opens it in a \
+            browser. It runs sandboxed, without network, storage or files, and only when the \
+            user starts it.",
         access: ToolAccess::ReadOnly,
         parameters: canvas_parameters,
     },

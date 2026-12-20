@@ -119,6 +119,7 @@ pub fn run() {
             commands::get_artifact,
             commands::mint_canvas_token,
             commands::revoke_canvas_token,
+            commands::export_canvas,
             commands::list_native_folders,
             commands::add_native_folder,
             commands::set_native_folder_writable,

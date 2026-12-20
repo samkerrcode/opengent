@@ -281,6 +281,9 @@ export const commands = {
     invoke<CanvasFrame>("mint_canvas_token", { chatId, artifactId }),
   /** Ends a frame's access (Stop, or its card unmounting); the token never works again. */
   revokeCanvasToken: (token: string) => invoke<void>("revoke_canvas_token", { token }),
+  /** Saves a canvas as an `.html` file through the native save dialog (Rust reads the page
+   *  and picks nothing from here). Resolves to false when the dialog was cancelled. */
+  exportCanvas: (chatId: ChatId, artifactId: string) => invoke<boolean>("export_canvas", { chatId, artifactId }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

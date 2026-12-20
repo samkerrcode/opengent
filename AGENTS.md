@@ -121,6 +121,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   are revoked by `revoke_canvas_token` (Stop/unmount), `delete_chat`, isolation reset, or `tokens::MAX_AGE`, and
   are never logged (`CanvasToken`'s `Debug` is redacted). The main CSP's `frame-src` is per platform in
   `tauri.macos.conf.json` / `tauri.windows.conf.json` (a test checks the compiled config).
+  `canvas::export` (`export_canvas`, the card's Export…) takes only chat + artifact ids, reads that chat's
+  `canvas.v1` from storage and writes it byte for byte (temp file + rename) to the path the native save dialog returns; it runs
+  nothing, so it needs no isolation check. The card's notice before it is UI only
+  (`settings.artifacts.warn_before_canvas_export`).
 - `src-tauri/src/harness` – the canvas isolation harness (#117), compiled only with the dev-only `isolation-harness`
   feature (the driver in `src/features/isolation-harness/` only with `VITE_ISOLATION_HARNESS=1`). Its pages
   (`scripts/dev/isolation-harness/pages/`) are stored as real canvases and started through `canvas::mint`, so a run

@@ -124,6 +124,13 @@ matter:
   model provider. Another local program swapping a granted folder's contents for a symlink
   at the moment a tool writes is a known race, not an in-scope escape (it needs code
   already running as you). Workspaces have no total size quota.
+- What an exported canvas does. A canvas saved with **Export…** is an ordinary HTML file:
+  opened in a browser it has that browser's normal permissions (network, scripts and other
+  resources from any site, popups, storage), and none of the in-app canvas protections (the
+  sandboxed frame, the artifact CSP, tokens, isolation) apply to it. The app says so before
+  an export unless the user turned the notice off. The export itself is in scope: a file
+  written anywhere but the path picked in the native save dialog, a page other than that
+  chat's stored canvas, or the webview supplying the page or the path.
 
 **Untrusted PDFs.** An attached PDF is parsed and rasterized by the operating system's
 renderer — CoreGraphics on macOS, Windows.Data.Pdf on Windows — and by nothing else:
@@ -246,6 +253,11 @@ In every case:
   escaped output is tokenized strictly and rebuilt from text nodes and spans. While the
   startup check is unconfirmed or failed, Run preview is unavailable and only Source is
   offered; the status and reason are shown in *Settings → General → About*.
+- **Export…** saves a canvas without running it: the webview sends only the chat and canvas
+  ids, Rust reads the page from storage (refusing anything that isn't that chat's canvas) and
+  writes it byte for byte to the path the native save dialog returns, which asks before
+  replacing a file. It goes through a temp file beside it, so a failed write leaves an
+  existing file unchanged. The webview never supplies the page or a path and never sees the path.
 - Provider traffic originates in Rust, never the webview. API keys live in the OS keychain.
   HTTPS is required for non-loopback endpoints unless the user explicitly opts out, and
   redirects are never followed.

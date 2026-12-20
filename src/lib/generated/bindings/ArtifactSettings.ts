@@ -17,4 +17,9 @@ default_policy: ToolPolicy,
 /**
  * Per-tool policies, the defaults for every chat and agent; `Block` is a ceiling.
  */
-tool_policies: Record<string, ToolPolicy>, };
+tool_policies: Record<string, ToolPolicy>, 
+/**
+ * Explain, before a canvas is exported, that the saved file runs outside the app's
+ * sandbox. On until the user ticks "Don't show this again".
+ */
+warn_before_canvas_export: boolean, };
