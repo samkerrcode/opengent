@@ -641,7 +641,10 @@ report I attached" works past that point too.
   get the same error as with `read_file`.
 - **Results** start with a summary line that says how much was found and whether the search
   was complete. When a limit stopped it, the summary names the limit and how to narrow the
-  search. Skipped and left-out entries are counted on the next line.
+  search. Skipped and left-out entries are counted on the next line. A folder search shows
+  at most 10 matching lines of each file and counts the rest, so one long document can't fill
+  the results and hide every other file; naming the file shows them all. A search of one
+  folder that finds nothing says that leaving the folder out searches everything.
 
 **Permissions.** `search_files` reads file contents as `read_file` does and shows file names
 and sizes as `list_files` does, from the same folders. So where it has no permission of its

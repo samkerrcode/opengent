@@ -36,6 +36,9 @@ pub(crate) const SEARCH_FILES: &str = "search_files";
 const DEFAULT_RESULTS: u64 = 50;
 const MAX_RESULTS: u64 = 200;
 const MAX_CONTEXT_LINES: u64 = 5;
+/// Matching lines shown per file when a folder is searched in `content` mode; the rest are
+/// counted. Without it, a long document or two fill `max_results` and hide every other file.
+const PER_FILE: usize = 10;
 /// Characters shown of one line; a longer one is clipped around its match.
 const LINE_CHARS: usize = 500;
 /// Longest `pattern` or `glob`, in characters.
@@ -140,6 +143,12 @@ pub(crate) fn run_with(
         _ => format!("`{}` can't be read", r.display),
     })?;
     let mut search = Search::new(&query, r.root, limits, result_cap, cancel);
+    // Where a search that finds nothing can look next, unless it already covered everything.
+    search.wider = match (roots.folders.is_empty(), r.display == ".") {
+        (true, true) => None,
+        (true, false) => Some("the whole workspace"),
+        (false, _) => Some("the workspace and every granted folder"),
+    };
     if meta.is_dir() {
         search.walk(&r)?;
     } else if meta.is_file() {
@@ -551,6 +560,10 @@ struct Search<'a> {
     /// Files with a match (or listed), and matching lines in them.
     hits: usize,
     lines: usize,
+    /// Matching lines counted but not shown: past `PER_FILE` in their file.
+    more: usize,
+    /// What leaving out `path` would search, when that is more than this search covered.
+    wider: Option<&'static str>,
     /// The search named one file rather than a folder.
     single: bool,
     stop: Option<Stop>,
@@ -595,6 +608,8 @@ impl<'a> Search<'a> {
             files: 0,
             hits: 0,
             lines: 0,
+            more: 0,
+            wider: None,
             single: false,
             stop: None,
             exhausted: false,
@@ -1027,6 +1042,9 @@ impl<'a> Search<'a> {
         let mut buf = Vec::new();
         // Lines read, matching lines found, the last line shown, context lines still due.
         let (mut n, mut found, mut shown, mut after) = (0u64, 0usize, 0u64, 0usize);
+        // Matching lines shown of this file, and those past that counted instead.
+        let per_file = if self.single { usize::MAX } else { PER_FILE };
+        let mut extra = 0usize;
         // Bytes read, and where the last time check was.
         let (mut read, mut checked) = (0u64, 0u64);
         // The time limit stopped the search inside this file.
@@ -1080,10 +1098,15 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
-            if self.lines + found >= max {
-                // All results are in: the last one's trailing context, then one more match
-                // means there are more.
+            let capped = found >= per_file;
+            if capped || self.lines + found >= max {
+                // All results (of this file) are in: the last one's trailing context, then one
+                // more match is counted in this file, or means there are more.
                 if hit.is_some() {
+                    if capped {
+                        extra += 1;
+                        continue;
+                    }
                     self.stop = Some(Stop::Results);
                     break Scan::Searched;
                 }
@@ -1153,6 +1176,15 @@ impl<'a> Search<'a> {
         if found > 0 {
             let added = match mode {
                 Mode::Content => {
+                    if extra > 0 {
+                        let note = format!(
+                            "…and {}{extra} more in this file: name it in `path` to see them.",
+                            if cut { "at least " } else { "" }
+                        );
+                        if !block.add(&note, self.room()) {
+                            self.stop = Some(Stop::Output);
+                        }
+                    }
                     self.commit(block);
                     true
                 }
@@ -1167,6 +1199,7 @@ impl<'a> Search<'a> {
             if added {
                 self.hits += 1;
                 self.lines += found;
+                self.more += extra;
             } else {
                 self.dropped = true;
             }
@@ -1243,7 +1276,6 @@ impl<'a> Search<'a> {
     fn summary(&self, shown: &str) -> String {
         let reason = self.reason();
         let files = count(self.files, "file", "files");
-        let showing = if reason.is_some() { "Showing " } else { "" };
         let mut out = if self.query.pattern.is_none() {
             match (self.hits, reason) {
                 (_, _) if self.single => format!("`{shown}` matches `glob`."),
@@ -1275,13 +1307,37 @@ impl<'a> Search<'a> {
             }
         } else {
             let lines = count(self.lines, "matching line", "matching lines");
-            match self.query.mode {
-                Mode::Files if self.single => format!("`{shown}` matches."),
-                Mode::Files => format!("{showing}Matches in {} of {files} searched.", self.hits),
-                _ if self.single => format!("{showing}{lines}."),
-                _ => format!("{showing}{lines} in {} of {files} searched.", self.hits),
+            // Stopped early: the files searched so far, not all there are.
+            let so_far = format!("{} searched so far", self.files);
+            let mut out = match (self.query.mode, reason) {
+                (Mode::Files, _) if self.single => format!("`{shown}` matches."),
+                (Mode::Files, None) => format!("Matches in {} of {files} searched.", self.hits),
+                (Mode::Files, Some(_)) => format!(
+                    "Showing {} ({so_far}).",
+                    count(self.hits, "matching file", "matching files")
+                ),
+                (_, None) if self.single => format!("{lines}."),
+                (_, Some(_)) if self.single => format!("Showing {lines}."),
+                (_, None) => format!(
+                    "{} in {} of {files} searched.",
+                    count(self.lines + self.more, "matching line", "matching lines"),
+                    self.hits
+                ),
+                (_, Some(_)) => format!(
+                    "Showing {lines} in {} ({so_far}).",
+                    count(self.hits, "file", "files")
+                ),
+            };
+            if self.more > 0 {
+                out.push_str(&format!(" At most {PER_FILE} are shown per file."));
             }
+            out
         };
+        if let (0, None, Some(wider)) = (self.hits, reason, self.wider) {
+            if !self.single && !self.dropped {
+                out.push_str(&format!(" Leave out `path` to search {wider}."));
+            }
+        }
         if self.hits == 0 && self.named > 0 && !self.dropped {
             out.push_str(" Some file names match, though: see below.");
         }
@@ -1575,6 +1631,9 @@ mod tests {
             "No text files matching `glob` were searched.",
             "{out}"
         );
+        // Everything was searched: no "leave out `path`".
+        let out = default(json!({ "pattern": "absent" })).unwrap();
+        assert!(!out.contains("Leave out"), "{out}");
         // One set of limits across all of them.
         let mut limits = Limits::DEFAULT;
         limits.time = Duration::ZERO;
@@ -1692,10 +1751,19 @@ mod tests {
     fn an_empty_folder_says_it_has_no_files() {
         let t = tree();
         std::fs::create_dir_all(t.base.join("ws/empty")).unwrap();
+        let wider = " Leave out `path` to search the workspace and every granted folder.";
         let out = search(&t, json!({ "pattern": "x", "path": "empty" })).unwrap();
-        assert_eq!(first_line(&out), "No files in `empty`.", "{out}");
+        assert_eq!(
+            first_line(&out),
+            format!("No files in `empty`.{wider}"),
+            "{out}"
+        );
         let out = search(&t, json!({ "glob": "*.rs", "path": "empty" })).unwrap();
-        assert_eq!(first_line(&out), "No files in `empty`.", "{out}");
+        assert_eq!(
+            first_line(&out),
+            format!("No files in `empty`.{wider}"),
+            "{out}"
+        );
         assert_eq!(place("."), "the workspace");
     }
 
@@ -2223,7 +2291,8 @@ mod tests {
         assert!(under.ends_with("\n\nsub/deeper/x.ts (0 B)"), "{under}");
         assert_eq!(
             first_line(&search(&t, json!({ "glob": "*.md" })).unwrap()),
-            "None of the 7 files match `glob`."
+            "None of the 7 files match `glob`. Leave out `path` to search the workspace and every \
+             granted folder."
         );
         // A glob narrows a text search.
         let both = search(&t, json!({ "glob": "*.rs", "pattern": "fn" })).unwrap();
@@ -2296,6 +2365,46 @@ mod tests {
         assert!(clip(&wide, Some((1_200, 1_201))).ends_with('x'));
     }
 
+    /// A long document can't fill `max_results` on its own and hide every other file: a
+    /// folder search shows `PER_FILE` lines a file and counts the rest; a named file shows all.
+    #[test]
+    fn a_folder_search_shows_a_few_lines_of_each_file() {
+        let t = tree();
+        let doc = format!(
+            "{}other\n{}",
+            "match\n".repeat(PER_FILE),
+            "match\n".repeat(7)
+        );
+        write(&t, "ws/a.md", &doc);
+        write(&t, "ws/b.rs", "match\n");
+        let out = search(&t, json!({ "pattern": "match", "context_lines": 1 })).unwrap();
+        assert_eq!(
+            first_line(&out),
+            format!(
+                "{} matching lines in 2 of 3 files searched. At most {PER_FILE} are shown per file.",
+                PER_FILE + 8
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{PER_FILE}: match\n{}- other\n…and 7 more in this file: name it in `path` to see them.",
+                PER_FILE + 1
+            )),
+            "trailing context, then the count: {out}"
+        );
+        assert!(out.contains("b.rs\n1: match"), "{out}");
+        // Results count the lines shown: two files still fit in 11.
+        let out = search(&t, json!({ "pattern": "match", "max_results": 11 })).unwrap();
+        assert!(!out.contains("Incomplete"), "{out}");
+        let one = search(&t, json!({ "pattern": "match", "path": "a.md" })).unwrap();
+        assert_eq!(
+            first_line(&one),
+            format!("{} matching lines.", PER_FILE + 7)
+        );
+        assert!(!one.contains("more in this file"), "{one}");
+    }
+
     #[test]
     fn complete_and_incomplete_searches_read_differently() {
         let t = tree();
@@ -2304,7 +2413,8 @@ mod tests {
         }
         assert_eq!(
             first_line(&search(&t, json!({ "pattern": "absent" })).unwrap()),
-            "No matches in 5 files searched."
+            "No matches in 5 files searched. Leave out `path` to search the workspace and every \
+             granted folder."
         );
         // Exactly max_results: complete, even though the last file had to be read to know.
         let four = search(&t, json!({ "pattern": "match", "max_results": 4 })).unwrap();
@@ -2316,7 +2426,7 @@ mod tests {
         let three = search(&t, json!({ "pattern": "match", "max_results": 3 })).unwrap();
         assert_eq!(
             first_line(&three),
-            "Showing 3 matching lines in 3 of 5 files searched. Incomplete: stopped at \
+            "Showing 3 matching lines in 3 files (5 searched so far). Incomplete: stopped at \
              max_results (3); narrow `path`, `glob` or `pattern`, or raise `max_results` to see more."
         );
         let listed = search(&t, json!({ "glob": "*.txt", "max_results": 2 })).unwrap();

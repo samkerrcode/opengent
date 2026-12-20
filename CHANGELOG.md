@@ -22,6 +22,7 @@ under *Unreleased*.
   the same on macOS and Windows, skips hidden and git-ignored files unless named, lists files
   it can't read as text (videos, images) whose names match the text searched for, and says
   when a search was cut short (by results, output, files read, folder entries or time). A
+  folder search shows up to 10 matching lines a file, so a long document can't hide the rest. A
   passage past the 60,000 characters of a long attachment the model is sent can now be found
   in its workspace copy. Until you give it a permission of its
   own, it takes the stricter of *Read file*'s and *List files*' in Settings and agents, and in a
