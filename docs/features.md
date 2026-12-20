@@ -681,7 +681,8 @@ the 64 MiB, and when too little is left to read one, the search stops there rath
 leave its rules out. Results come in the same order
 every time for a complete search; when the folder-entry limit stops one, which entries were
 read depends on the file system. PDF text isn't searched. A search of everything shares one
-set of limits, so a large granted folder can use them up: naming a folder narrows the search.
+set of limits, so a large granted folder can use them up; the result then names the folders
+it didn't reach, and naming one searches it alone.
 
 ### Commands
 

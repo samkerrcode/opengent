@@ -91,8 +91,8 @@ impl Limits {
 pub(crate) const TOOL: ToolDef = ToolDef {
     name: SEARCH_FILES,
     title: "Search files",
-    description: "Find text in files (`pattern`), or files of any type by name (`glob`), in the \
-        workspace or a granted folder. Skips hidden and git-ignored files unless named in \
+    description: "Find text in files (`pattern`), or files of any type by name (`glob`), across \
+        the workspace and granted folders. Skips hidden and git-ignored files unless named in \
         `path`.",
     access: ToolAccess::ReadOnly,
     parameters: || {
@@ -101,7 +101,7 @@ pub(crate) const TOOL: ToolDef = ToolDef {
             "properties": {
                 "pattern": { "type": "string", "description": "Text to find: literal unless `regex`, any case unless `case_sensitive`." },
                 "glob": { "type": "string", "description": "Only these files: a name (`*report*`, `*.{mp4,mov}`) or, with `/`, a path under `path` (`src/**/*.rs`). Alone, lists them." },
-                "path": { "type": "string", "description": "File or folder: relative, or `@folder/...`. Default: the workspace and every granted folder." },
+                "path": { "type": "string", "description": "Limit to a file or folder: `.` = workspace only, `@folder` = one granted folder. Omit for all." },
                 "regex": { "type": "boolean", "description": "Rust regex syntax." },
                 "case_sensitive": { "type": "boolean" },
                 "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "count: matching lines per file." },
@@ -163,21 +163,25 @@ fn everywhere(
 ) -> PathResult<String> {
     let mut search = Search::new(query, &roots.workspace, limits, result_cap, cancel);
     let folders = roots.folders.iter().filter_map(|f| f.alias.as_ref());
-    let starts = std::iter::once(String::new()).chain(folders.map(|a| format!("@{a}")));
-    for start in starts {
-        if search.stop.is_some() {
+    let starts: Vec<String> = std::iter::once(String::new())
+        .chain(folders.map(|a| format!("@{a}")))
+        .collect();
+    for (i, start) in starts.iter().enumerate() {
+        if search.stop.is_some() || search.exhausted {
+            // A limit stopped it: say where, and which folders it never reached.
+            search.unreached = Some((starts[i - 1].clone(), starts[i..].to_vec()));
             break;
         }
-        let Ok(r) = roots.resolve(&start, Access::Read) else {
+        let Ok(r) = roots.resolve(start, Access::Read) else {
             search.skipped.unreadable += 1;
             continue;
         };
         search.root = r.root;
+        // A folder that can't be listed is already counted by `open_dir`.
         if let Err(e) = search.walk(&r) {
             if cancel.is_cancelled() {
                 return Err(e);
             }
-            search.skipped.unreadable += 1;
         }
     }
     Ok(search.render(""))
@@ -441,6 +445,34 @@ impl Skipped {
     }
 }
 
+/// Granted folders named as not searched; the rest are counted.
+const UNREACHED_NAMED: usize = 3;
+
+/// Where a search of everything stopped and the folders it never reached, with how to
+/// search one of them: an incomplete result that doesn't say so reads as "not there".
+fn unreached(at: &str, left: &[String]) -> String {
+    let named: Vec<String> = left
+        .iter()
+        .take(UNREACHED_NAMED)
+        .map(|f| format!("`{f}`"))
+        .collect();
+    let more = left.len() - named.len();
+    format!(
+        "It stopped in {}; not searched: {}{}. Set `path` to one to search it.",
+        if at.is_empty() {
+            "the workspace".to_owned()
+        } else {
+            format!("`{at}`")
+        },
+        named.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// How a summary names the folder searched: the workspace's root as such, and everything
 /// (`""`, `path` left out with folders granted) as such.
 fn place(shown: &str) -> String {
@@ -526,6 +558,9 @@ struct Search<'a> {
     exhausted: bool,
     /// A match was found that didn't fit in the output.
     dropped: bool,
+    /// `path` left out and a limit stopped the search: the root it stopped in (`""` for the
+    /// workspace) and the granted folders it never reached.
+    unreached: Option<(String, Vec<String>)>,
     /// A line was long enough to be searched in windows.
     windowed: bool,
     /// Files whose contents couldn't be searched (binary, not UTF-8, too large, online
@@ -564,6 +599,7 @@ impl<'a> Search<'a> {
             stop: None,
             exhausted: false,
             dropped: false,
+            unreached: None,
             windowed: false,
             named: 0,
             names: Vec::new(),
@@ -699,7 +735,7 @@ impl<'a> Search<'a> {
             }
         }
         let Some(first) = self.open_dir(&start.path)? else {
-            if self.stop.is_some() {
+            if self.stop.is_some() || self.exhausted {
                 return Ok(());
             }
             return Err(format!("`{}` can't be read", start.display));
@@ -1253,6 +1289,10 @@ impl<'a> Search<'a> {
             out.push(' ');
             out.push_str(&self.incomplete(reason));
         }
+        if let Some((at, left)) = &self.unreached {
+            out.push(' ');
+            out.push_str(&unreached(at, left));
+        }
         out
     }
 
@@ -1278,8 +1318,10 @@ impl<'a> Search<'a> {
                     ""
                 }
             ),
+            // A glob doesn't lower the entries read: every folder is listed to find its files.
             Stop::Entries => format!(
-                "Incomplete: stopped after reading {} folder entries; {narrow}.",
+                "Incomplete: stopped after reading {} folder entries; narrow `path` to search \
+                 the rest.",
                 self.limits.entries
             ),
             Stop::Bytes => format!(
@@ -1546,6 +1588,103 @@ mod tests {
         .unwrap();
         assert!(first_line(&out).contains("stopped after 0 s"), "{out}");
         assert!(!out.contains("@ro/"), "{out}");
+    }
+
+    /// Every root is reached in order, a match in the last one alone is found, and one set
+    /// of limits runs across them: a limit that stops the search says which folders it never
+    /// reached, and those aren't counted as unreadable.
+    #[test]
+    fn a_search_of_everything_reaches_each_root_and_names_those_it_didnt() {
+        let default = |t: &Tree, args: Value, limits: Limits| {
+            run_with(&t.roots, &args, 40_000, &CancellationToken::new(), limits).unwrap()
+        };
+        let all = Limits::DEFAULT;
+
+        let t = tree();
+        write(&t, "rw/last.txt", "needle only here\n");
+        let out = default(&t, json!({ "pattern": "needle" }), all);
+        assert!(out.contains("@rw/last.txt\n1: needle only here"), "{out}");
+
+        write(&t, "ws/w.txt", "needle in ws\n");
+        write(&t, "ro/r2.txt", "needle in ro\n");
+        let out = default(&t, json!({ "pattern": "needle" }), all);
+        assert!(
+            first_line(&out).starts_with("3 matching lines in 3 of "),
+            "{out}"
+        );
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s}: {out}"));
+        assert!(
+            at("\nw.txt\n") < at("\n@ro/r2.txt\n") && at("\n@ro/r2.txt\n") < at("\n@rw/last.txt\n")
+        );
+
+        // Named, a folder is searched alone.
+        let out = default(&t, json!({ "pattern": "needle", "path": "@ro" }), all);
+        assert!(
+            out.contains("@ro/r2.txt") && !out.contains("w.txt") && !out.contains("@rw/"),
+            "{out}"
+        );
+
+        // One more result found in `@ro`: stopped there, `@rw` never reached.
+        let out = default(&t, json!({ "pattern": "needle", "max_results": 1 }), all);
+        assert!(
+            first_line(&out).contains("stopped at max_results (1)"),
+            "{out}"
+        );
+        assert!(
+            first_line(&out).ends_with(
+                "It stopped in `@ro`; not searched: `@rw`. Set `path` to one to search it."
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("needle in").count(), 1, "{out}");
+
+        // The byte budget runs across roots: the workspace's reads leave too little for
+        // `@ro`'s second file.
+        let t = tree();
+        write(&t, "ws/w.txt", format!("needle{}\n", "w".repeat(593)));
+        write(&t, "ro/r2.txt", format!("needle{}\n", "r".repeat(593)));
+        let mut limits = all;
+        limits.bytes = 1_000;
+        let out = default(&t, json!({ "pattern": "needle" }), limits);
+        assert!(first_line(&out).contains("stopped after reading"), "{out}");
+        assert!(
+            first_line(&out).contains("It stopped in `@ro`; not searched: `@rw`."),
+            "{out}"
+        );
+        assert!(!out.contains("r2.txt"), "{out}");
+
+        // The entry budget used up in the workspace: both folders named, none unreadable.
+        let t = tree();
+        for i in 0..5 {
+            write(&t, &format!("ws/f{i}.txt"), "x\n");
+        }
+        let mut limits = all;
+        limits.entries = 3;
+        let out = default(&t, json!({ "pattern": "needle" }), limits);
+        assert!(
+            first_line(&out).contains("stopped after reading 3 folder entries"),
+            "{out}"
+        );
+        assert!(
+            first_line(&out).contains("It stopped in the workspace; not searched: `@ro`, `@rw`."),
+            "{out}"
+        );
+        assert!(!out.contains("unreadable"), "{out}");
+
+        // Complete: nothing named as not searched.
+        let out = default(&t, json!({ "pattern": "needle" }), all);
+        assert!(!out.contains("not searched"), "{out}");
+    }
+
+    /// More than `UNREACHED_NAMED` folders left: the rest are counted.
+    #[test]
+    fn unreached_folders_are_named_then_counted() {
+        let left: Vec<String> = ["@a", "@b", "@c", "@d", "@e"].map(String::from).to_vec();
+        assert_eq!(
+            unreached("@x", &left),
+            "It stopped in `@x`; not searched: `@a`, `@b`, `@c` and 2 more. Set `path` to one \
+             to search it."
+        );
     }
 
     /// An empty workspace reads as such, not as files that weren't text.
@@ -2201,8 +2340,8 @@ mod tests {
         );
         assert!(
             first_line(&entries).ends_with(
-                "Incomplete: stopped after reading 3 folder entries; narrow `path` or `glob` \
-                 to search the rest."
+                "Incomplete: stopped after reading 3 folder entries; narrow `path` to search \
+                 the rest."
             ),
             "{entries}"
         );
