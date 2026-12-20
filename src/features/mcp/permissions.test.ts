@@ -50,3 +50,33 @@ describe("agent permission snapshot", () => {
     expect(allowedSummary(a, server)).toEqual({ allowed: 2, risky: 1 });
   });
 });
+
+describe("search_files permission", () => {
+  const native = (default_policy: ToolInfo["policy"] | null, policies: Record<string, ToolInfo["policy"]>) => ({
+    server_id: "builtin:native",
+    tools: null,
+    default_policy,
+    policies,
+  });
+
+  it("takes the stricter of the agent's read_file and list_files where it has none of its own", () => {
+    const both = { read_file: "always_allow", list_files: "always_allow" } as const;
+    expect(toolPolicy(native("ask", both), "search_files")).toBe("always_allow");
+    expect(toolPolicy(native("ask", { read_file: "always_allow" }), "search_files")).toBe("ask");
+    expect(toolPolicy(native("ask", { ...both, list_files: "ask" }), "search_files")).toBe("ask");
+    expect(toolPolicy(native("ask", { ...both, read_file: "block" }), "search_files")).toBe("block");
+    expect(toolPolicy(native("ask", {}), "search_files")).toBe("ask");
+    expect(toolPolicy(native("ask", { ...both, search_files: "ask" }), "search_files")).toBe("ask");
+    expect(allowedSummary(native("ask", both), {
+      id: "builtin:native",
+      tools: [tool("read_file", "always_allow", "read_only"), tool("list_files", "always_allow", "read_only"), tool("search_files", "always_allow", "read_only")],
+    })).toEqual({ allowed: 3, risky: 0 });
+  });
+
+  it("stays off when New tools is Off, and only for the built-in pair", () => {
+    expect(toolPolicy(native("block", { read_file: "always_allow", list_files: "always_allow" }), "search_files")).toBe("block");
+    expect(toolOn(native("block", { read_file: "always_allow", search_files: "always_allow" }), "search_files")).toBe(true);
+    expect(toolPolicy({ ...native("ask", { read_file: "always_allow", list_files: "always_allow" }), server_id: "fs" }, "search_files")).toBe("ask");
+    expect(toolPolicy(native("ask", { read_file: "always_allow" }), "list_files")).toBe("ask");
+  });
+});

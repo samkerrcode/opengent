@@ -28,6 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
+| | [Searching files](#searching-files) | `search_files` finds text in files, or files by name, in the workspace and granted folders — no commands needed, the same on macOS and Windows |
 | | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in. Their git commits need no setup and are marked as the app's |
 | | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
@@ -502,6 +503,7 @@ also grant folders from your disk, read-only or read-write.
 | `read_file` | Reads a UTF-8 text file, 2,000 lines at a time | Read-only |
 | `list_files` | Lists a folder (two levels by default); at the workspace root also the granted folders | Read-only |
 | `preview_data` | Summarizes a CSV, TSV, JSON array or JSON Lines file: columns with types, row count, first 5 rows | Read-only |
+| `search_files` | Finds lines of text in files, or files by name, in a file or folder (see [Searching files](#searching-files)) | Read-only |
 | `write_file` | Creates or replaces a text file, creating missing folders | Modifies |
 | `edit_file` | Replaces an exact piece of text in a file (once, or every occurrence) | Modifies |
 
@@ -512,9 +514,11 @@ also grant folders from your disk, read-only or read-write.
 1. Turn on **Enable native tools** in *Settings → Native tools*. Under *Tool permissions*,
    *Default permission* (*Allow* or *Ask*, default *Allow*) applies to each tool without its
    own setting, and each tool can be set to *Allow*, *Ask* or *Disable* (● marks a tool's own
-   setting; click it, or *Reset all*, to follow the default again). These are the defaults
-   for every chat and agent: a chat or agent can choose *Allow* or *Ask* for itself, but a
-   tool disabled here stays off everywhere.
+   setting; click it, or *Reset all*, to follow the default again). *Search files* takes the
+   stricter of *Read file* and *List files* until you give it a setting of its own (marked
+   *as read_file, list_files* once either has one). These are the
+   defaults for every chat and agent: a chat or agent can choose *Allow* or *Ask* for itself,
+   but a tool disabled here stays off everywhere.
 2. In a chat, open ⚒ **Tools**: *Native tools* is listed first. Turn it off for the chat,
    expand it to set each tool to *Allow* / *Ask* / *Disable*, and manage **Folders**:
    **Add folder…** opens a folder picker; new folders are read-only until you switch them to
@@ -582,6 +586,7 @@ command line uses native tools under the same settings and permissions.
 | `write_file` / `edit_file` | Files up to 2 MiB |
 | `preview_data` | Files up to 5 MB; cells cut at 200 characters |
 | `list_files` | 500 entries per call, up to 6 levels; symlinks are listed, not followed |
+| `search_files` | See [Searching files](#searching-files) |
 
 There is no total size limit on a workspace. If the app quits in the middle of a write, a
 hidden `.<name>.<id>.tmp` file can be left next to the target. The file tools don't reach
@@ -593,6 +598,94 @@ its hooks and configured commands outside any sandbox. Reading works; the worksp
 such limit. This holds for the file tools; commands are held to a similar rule by the
 sandbox, which on Windows protects only the repositories it finds (see
 [Commands](#commands), *Limits*).
+
+### Searching files
+
+**What.** `search_files` finds lines of text in files, or files by name, in the chat's
+workspace or a granted folder. It is a read-only native tool: it doesn't run commands, so it
+works the same on macOS and Windows, with or without a sandbox, and while *Run command* is
+off.
+
+**How to use.** Ask in your own words: "where is `RunCoordinator` defined in @project?",
+"which of the attached logs mention a timeout?", "list every `Cargo.toml` in @project", "find
+the riverfront videos in @GoPro". The
+model chooses what to search. A long attachment is only partly sent to the model (60,000
+characters), but its copy in `inputs/` is complete, so "find the section on pricing in the
+report I attached" works past that point too.
+
+**How it works.**
+
+- **Text** is matched line by line: as written by default, ignoring letter case unless the
+  model asks to match it, or as a regular expression. Results are grouped by file, with each
+  path as the model writes it (`inputs/…`, `@name/…`) and line numbers counted from 1, so the
+  model can read around a hit with `read_file`. A line longer than 500 characters is shortened
+  to the part around the match. The model can also ask for only the names of the matching
+  files, for the number of matching lines in each, or for up to 5 lines around each match.
+- **File names**: a pattern such as `*.md` or `*.{ts,tsx}` matches a file's name in any
+  folder; one with a `/`, such as `src/**/*.rs`, matches its path under the searched folder.
+  Letter case is ignored on both platforms. Without text to find, the matching files are
+  listed (with their sizes) and not opened, whatever their type: videos, images, archives.
+  A text search can't look inside those files, so it lists the ones whose names contain the
+  text instead (up to 20, with a count of the rest).
+- **What's searched**: the workspace and then every granted folder, unless the model names
+  one file or folder (`.` is the workspace alone). Folders are read in name order. Hidden entries (names starting with `.`, including `.git` folders and
+  `.env` files) and anything `.gitignore` files exclude are left out unless the model names
+  them as the path; the model can also include git-ignored files explicitly. Only
+  `.gitignore` files inside the workspace or the granted folder count: none above a granted
+  folder, and no global excludes file. A folder search never follows symlinks or Windows
+  junctions; a path the model names may lead through one only to somewhere inside the same
+  workspace or granted folder, as with `read_file`. OneDrive folders are searched, but files
+  kept only online are skipped rather than downloaded (named directly, they get an error
+  asking to make them available on this computer). Binary files, files that aren't UTF-8 (including UTF-16, which Windows
+  PowerShell 5.1 writes by default) and files over 16 MiB are skipped; named directly, they
+  get the same error as with `read_file`.
+- **Results** start with a summary line that says how much was found and whether the search
+  was complete. When a limit stopped it, the summary names the limit and how to narrow the
+  search. Skipped and left-out entries are counted on the next line. A folder search shows
+  at most 10 matching lines of each file and counts the rest, so one long document can't fill
+  the results and hide every other file; naming the file shows them all. A search of one
+  folder that finds nothing says that leaving the folder out searches everything.
+
+**Permissions.** `search_files` reads file contents as `read_file` does and shows file names
+and sizes as `list_files` does, from the same folders. So where it has no permission of its
+own, it takes the stricter of theirs:
+
+- **In Settings**, the stricter of *Read file* and *List files*: setting either to *Ask* or
+  *Disable* does the same for searching.
+- **In a chat's ⚒ Tools menu**, their choices for the chat can only make searching stricter
+  than in Settings: allowing reading in a chat doesn't allow searching there if Settings asks.
+- **In an agent**, the stricter of the agent's own *Read file* and *List files* permissions,
+  so an agent saved before this tool existed searches the way it reads and lists files, also
+  on a schedule, where nobody is there to approve a call. An agent whose *New tools* is *Off*
+  doesn't get it until you turn it on. An agent whose permissions are copied after this tool
+  exists (a new agent, or a connection turned off and on again in one) gets a *Search files*
+  permission of its own like every other tool, so this applies only to agents without one.
+
+Give *Search files* a permission of its own to set it apart. A tool disabled in Settings stays
+off everywhere, as always.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Results | 50 per call by default, up to 200 (matching lines, or files when listing) |
+| Output | About 8,000 characters per call, less for models with small context windows |
+| Line shown | 500 characters, around the match |
+| Context | Up to 5 lines before and after each match |
+| Per call | 25,000 folder entries read, 64 MiB of files read, 5 seconds |
+| File size | 16 MiB, as for `read_file` |
+
+Matching is one line at a time: a pattern can't span lines. A line longer than 1 MiB (minified
+code, for instance) is searched 1 MiB at a time, so the time limit holds inside it; there, a
+regular-expression match longer than 64 KiB can be missed, and the result says so. Only the first 8 KiB of a file are checked for binary
+content, so a mostly-text file with a NUL byte further on can show a few matches before the
+search reaches it. A `.gitignore` file over 64 KiB is ignored; the ones read count towards
+the 64 MiB, and when too little is left to read one, the search stops there rather than
+leave its rules out. Results come in the same order
+every time for a complete search; when the folder-entry limit stops one, which entries were
+read depends on the file system. PDF text isn't searched. A search of everything shares one
+set of limits, so a large granted folder can use them up; the result then names the folders
+it didn't reach, and naming one searches it alone.
 
 ### Commands
 
@@ -1507,9 +1600,12 @@ prompt that covers operating rules and the handling of untrusted tool output. An
 sees the connections you gave it, and tools disabled in Connections stay disabled.
 
 **Limits.** An agent can't auto-allow tools a server adds later; each *Allow* is an explicit
-choice. Turning a connection off and on again in an agent re-copies the defaults. Image
-attachments follow the default model's capabilities. Deleting an agent deletes its schedules
-and stops its running chats; the chats themselves remain as plain chats.
+choice. One exception: *Search files*, which reads and lists only what *Read file* and *List
+files* can, takes the stricter of the agent's permissions for those two until it has its own
+— unless the agent's *New tools* is *Off* (see [Searching files](#searching-files)). Turning a connection off and on again in an agent
+re-copies the defaults. Image attachments follow the default model's capabilities. Deleting
+an agent deletes its schedules and stops its running chats; the chats themselves remain as
+plain chats.
 
 ### Fallback model
 

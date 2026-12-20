@@ -228,7 +228,7 @@ impl Roots {
 /// usually case-insensitive), with characters HFS+ ignores in names, with trailing dots
 /// and spaces (dropped by Windows), or as its NTFS short name `git~1`. The same forms git
 /// itself refuses to check out (`core.protectHFS`, `core.protectNTFS`).
-fn is_git_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_git_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     let kept: String = name
         .chars()

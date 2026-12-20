@@ -12,7 +12,7 @@ use crate::native::{ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 use crate::providers::CompletionRequest;
 
 /// Bump whenever the system prompt text changes; it is part of the cache key.
-pub const SYSTEM_PROMPT_VERSION: u16 = 7;
+pub const SYSTEM_PROMPT_VERSION: u16 = 8;
 
 /// Used when the provider does not report a context window.
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
@@ -230,6 +230,10 @@ const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the wor
     Anything else fails with \"Access is denied\" or a similar access error; don't retry it \
     another way. Prefer the file tools for reading and editing files.";
 
+/// When a command is the better search, where both are offered.
+const COMMANDS_VS_SEARCH: &str = " Search with search_files; use run_command for it only \
+    when the results feed further processing (counting, sorting, combining).";
+
 /// How commands' git commits are attributed (`native::git`), sandboxed or not.
 const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits need no setup: \
     their author is the identity the user chose in Settings (or this app), unless the \
@@ -290,16 +294,25 @@ fn network_sentence(network: Option<&NetworkBrief>) -> String {
 /// How the built-in file tools address files, and which folders this run may use.
 fn builtin_section(b: &NativeBrief) -> String {
     let mut s = String::from(
-        "\n\nNative tools: the file tools (read_file, list_files, preview_data, write_file, \
-         edit_file) work in this chat's private workspace folder. Files the user attached to \
-         this chat are copied into `inputs/`: when an <attachment> tag has a `path`, read or \
-         edit the file at that path. The inline attachment is the original; the workspace \
-         copy may have later edits, so read it before changing it, and never recreate it \
-         from the inline attachment with write_file. Paths are always relative: `notes.txt` and \
+        "\n\nNative tools: the file tools (read_file, list_files, preview_data, search_files, \
+         write_file, edit_file) work in this chat's private workspace folder. Files the user \
+         attached to this chat are copied into `inputs/`: when an <attachment> tag has a `path`, \
+         read or edit the file at that path. The inline attachment is the original; the workspace \
+         copy may have later edits, so read it before changing it, and never recreate it from the \
+         inline attachment with write_file. Paths are always relative: `notes.txt` and \
          `inputs/data.csv` are workspace paths. Use `@name/path` only for a folder listed as \
          granted, and never put `@` before a workspace path such as `inputs/…`. Absolute paths, \
-         `..` and `~` are rejected. Files you write stay in the workspace for the rest of the chat.",
+         `..` and `~` are rejected. Files you write stay in the workspace for the rest of the \
+         chat.",
     );
+    if b.search {
+        s.push_str(
+            " To find text in files, use search_files with `pattern`, then read_file with \
+             `offset` for the lines around a hit; to find files of any type by name (videos, \
+             images), use search_files with `glob` alone, such as `*name*`. An attachment shown \
+             truncated is complete at its path: search it there.",
+        );
+    }
     if b.folders.is_empty() {
         s.push_str(" No other folders are granted.");
     } else {
@@ -326,6 +339,9 @@ fn builtin_section(b: &NativeBrief) -> String {
     match b.commands {
         Some(true) => {
             s.push_str(SANDBOXED_COMMANDS);
+            if b.search {
+                s.push_str(COMMANDS_VS_SEARCH);
+            }
             s.push_str(GIT_COMMITS);
             s.push_str(&network_sentence(b.network.as_ref()));
         }
@@ -336,6 +352,9 @@ fn builtin_section(b: &NativeBrief) -> String {
                  apply to it. Keep commands to the workspace and granted folders unless the \
                  user asks otherwise, and prefer the file tools for reading and editing files.",
             );
+            if b.search {
+                s.push_str(COMMANDS_VS_SEARCH);
+            }
             s.push_str(GIT_COMMITS);
         }
         None => {}
@@ -1481,12 +1500,51 @@ mod tests {
         assert!(plain.contains("connected MCP servers") && !plain.contains("Native tools"));
     }
 
+    /// Search guidance only where `search_files` is offered; the comparison with commands
+    /// only where both are. The text is fixed otherwise (#156).
+    #[test]
+    fn search_guidance_follows_whether_search_files_is_offered() {
+        let brief = |search, commands| BuiltinBrief {
+            native: Some(NativeBrief {
+                search,
+                commands,
+                ..NativeBrief::default()
+            }),
+            artifacts: None,
+        };
+        let on = tools_prompt(&[], Some(&brief(true, None)), false);
+        assert!(
+            on.contains("use search_files with `pattern`, then read_file with `offset`"),
+            "{on}"
+        );
+        assert!(on.contains("An attachment shown truncated is complete at its path"));
+        assert!(on.contains("use search_files with `glob` alone"), "{on}");
+        assert!(
+            !on.contains("Search with search_files"),
+            "no commands to compare with"
+        );
+        let off = tools_prompt(&[], Some(&brief(false, None)), false);
+        assert!(!off.contains("use search_files"), "{off}");
+        for sandboxed in [true, false] {
+            let both = tools_prompt(&[], Some(&brief(true, Some(sandboxed))), false);
+            assert!(
+                both.contains(
+                    "use run_command for it only when the results feed further processing"
+                ),
+                "{both}"
+            );
+            let commands = tools_prompt(&[], Some(&brief(false, Some(sandboxed))), false);
+            assert!(!commands.contains("search_files;"), "{commands}");
+        }
+    }
+
     #[test]
     fn tools_prompt_describes_builtins_with_or_without_servers() {
         let builtin = BuiltinBrief {
             native: Some(NativeBrief {
                 folders: vec![("src".into(), false), ("out".into(), true)],
                 tool_count: 4,
+                search: false,
                 disabled: vec!["write_file".into()],
                 commands: None,
                 network: None,

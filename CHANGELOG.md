@@ -16,6 +16,18 @@ under *Unreleased*.
 
 ### Added
 
+- **Tools**: `search_files`, a read-only native tool that finds text in files, or files of any
+  type by name, in the chat's workspace and granted folders, all of them unless one is named
+  (#123). It works without commands,
+  the same on macOS and Windows, skips hidden and git-ignored files unless named, lists files
+  it can't read as text (videos, images) whose names match the text searched for, and says
+  when a search was cut short (by results, output, files read, folder entries or time). A
+  folder search shows up to 10 matching lines a file, so a long document can't hide the rest. A
+  passage past the 60,000 characters of a long attachment the model is sent can now be found
+  in its workspace copy. Until you give it a permission of its
+  own, it takes the stricter of *Read file*'s and *List files*' in Settings and agents, and in a
+  chat their choices can only make it stricter; an agent whose *New tools* is *Off* doesn't
+  get it until you turn it on.
 - **Chat**: **Export…** on a canvas card saves the page as an `.html` file through the
   system's save dialog, exactly as the model wrote it (#149). Before the first export the
   card explains that the saved page runs outside the app's sandbox when opened in a browser;

@@ -165,12 +165,19 @@ pub enum CommandNetwork {
 pub const RUN_COMMAND: &str = "run_command";
 
 impl NativeToolsSettings {
-    /// The global policy of one built-in tool, before any chat or agent applies its own.
+    /// The global policy of one built-in tool, before any chat or agent applies its own: its
+    /// own entry, else (`search_files`) the stricter of the policies of the tools it follows,
+    /// else the default.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
-        match self.tool_policies.get(tool) {
-            Some(p) => *p,
+        let entry = |t: &str| self.tool_policies.get(t).copied();
+        match entry(tool) {
+            Some(p) => p,
             None if tool == RUN_COMMAND => ToolPolicy::Ask,
-            None => self.default_policy,
+            None => crate::native::policy_fallback(crate::native::NATIVE_SERVER_ID, tool)
+                .iter()
+                .map(|from| entry(from).unwrap_or(self.default_policy))
+                .reduce(ToolPolicy::stricter)
+                .unwrap_or(self.default_policy),
         }
     }
 }
@@ -1019,6 +1026,57 @@ mod tests {
         s.tool_policies
             .insert(RUN_COMMAND.into(), ToolPolicy::AlwaysAllow);
         assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::AlwaysAllow);
+    }
+
+    #[test]
+    fn search_files_follows_read_and_list_until_set() {
+        use ToolPolicy::*;
+        let mut s = NativeToolsSettings {
+            default_policy: Ask,
+            ..NativeToolsSettings::default()
+        };
+        assert_eq!(
+            s.policy("search_files"),
+            Ask,
+            "the default, with no entries"
+        );
+        // The stricter of the two, each its own entry or the default.
+        let cases = [
+            (Some(AlwaysAllow), None, Ask),
+            (Some(AlwaysAllow), Some(AlwaysAllow), AlwaysAllow),
+            (Some(AlwaysAllow), Some(Ask), Ask),
+            (None, Some(AlwaysAllow), Ask),
+            (Some(Block), Some(AlwaysAllow), Block),
+            (Some(AlwaysAllow), Some(Block), Block),
+        ];
+        for (read, list, want) in cases {
+            for (tool, p) in [("read_file", read), ("list_files", list)] {
+                match p {
+                    Some(p) => s.tool_policies.insert(tool.into(), p),
+                    None => s.tool_policies.remove(tool),
+                };
+            }
+            assert_eq!(
+                s.policy("search_files"),
+                want,
+                "read {read:?}, list {list:?}"
+            );
+        }
+        let all_allowed = NativeToolsSettings::default();
+        assert_eq!(all_allowed.default_policy, AlwaysAllow);
+        assert_eq!(all_allowed.policy("search_files"), AlwaysAllow);
+        // Its own entry wins, either way.
+        s.tool_policies.insert("search_files".into(), AlwaysAllow);
+        assert_eq!(s.policy("search_files"), AlwaysAllow);
+        s.tool_policies.insert("read_file".into(), AlwaysAllow);
+        s.tool_policies.insert("list_files".into(), AlwaysAllow);
+        s.tool_policies.insert("search_files".into(), Block);
+        assert_eq!(s.policy("search_files"), Block);
+        // No other tool follows them.
+        s.tool_policies.clear();
+        s.tool_policies.insert("read_file".into(), Block);
+        assert_eq!(s.policy("list_files"), Ask);
+        assert_eq!(s.policy("write_file"), Ask);
     }
 
     #[cfg(unix)]

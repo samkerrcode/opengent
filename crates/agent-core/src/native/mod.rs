@@ -19,6 +19,7 @@ mod location;
 pub mod network;
 pub(crate) mod paths;
 pub mod preview;
+mod search;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
@@ -56,17 +57,20 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "edit_file",
     "list_files",
     "preview_data",
+    "search_files",
     "run_command",
     "show_chart",
     "show_canvas",
 ];
 
-/// Every native tool, in the order Settings and the Tools menu list them: the file tools,
-/// then `run_command` (offered only while commands are allowed, see `commands_allowed`).
-pub(crate) const TOOLS: [files::ToolDef; 6] = [
+/// Every native tool, in the order Settings and the Tools menu list them: the read-only file
+/// tools, then the ones that write, then `run_command` (offered only while commands are
+/// allowed, see `commands_allowed`).
+pub(crate) const TOOLS: [files::ToolDef; 7] = [
     files::TOOLS[0],
     files::TOOLS[1],
     files::TOOLS[2],
+    search::TOOL,
     files::TOOLS[3],
     files::TOOLS[4],
     command::TOOL,
@@ -80,6 +84,23 @@ pub(crate) fn def(name: &str) -> Option<&'static files::ToolDef> {
 /// a chat or an agent) never covers them. `run_command` runs shell commands, possibly unsandboxed.
 pub fn needs_explicit_allow(server_id: &str, tool: &str) -> bool {
     server_id == NATIVE_SERVER_ID && tool == command::RUN_COMMAND
+}
+
+/// The tools whose permissions `tool` takes, the stricter of them, where it has none of its
+/// own. `search_files` reads file contents as `read_file` does and reveals names and sizes as
+/// `list_files` does, from the same folders, so until it is set on its own it lets through no
+/// more than both: a user who restricted either gets the same for search, and agents saved
+/// before search existed can use it unattended where they read and list unattended. How each
+/// level applies it is in `NativeToolsSettings::policy` and `ScopePolicies::policy_for` (a
+/// chat's entries only tighten; an agent whose *New tools* is Off keeps it off). Never for an
+/// MCP server (its tools aren't ours to vouch for), and never chained. Pinned with the UI's
+/// `policyFallback` by `src/features/native/policy-fallback.json`.
+pub fn policy_fallback(server_id: &str, tool: &str) -> &'static [&'static str] {
+    if server_id == NATIVE_SERVER_ID && tool == search::SEARCH_FILES {
+        &[files::READ_FILE, files::LIST_FILES]
+    } else {
+        &[]
+    }
 }
 
 /// Server ids that belong to built-in tools rather than MCP connections.
@@ -410,6 +431,25 @@ mod tests {
     use super::*;
     use crate::config::resolve_data_root;
     use crate::sandbox::{Confined, Launch, Probe, SandboxBackend, SandboxPolicy};
+
+    /// The UI keeps a copy of the fallbacks (`policyFallback`); both are pinned to one file.
+    #[test]
+    fn policy_fallbacks_match_the_ui() {
+        let pinned: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_str(
+            include_str!("../../../../src/features/native/policy-fallback.json"),
+        )
+        .unwrap();
+        for t in TOOLS.iter() {
+            let ours: Vec<String> = policy_fallback(NATIVE_SERVER_ID, t.name)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let theirs = pinned.get(t.name).cloned().unwrap_or_default();
+            assert_eq!(ours, theirs, "{}", t.name);
+        }
+        assert!(pinned.keys().all(|k| def(k).is_some()), "{pinned:?}");
+        assert!(policy_fallback("fs", "search_files").is_empty());
+    }
 
     /// Enforces, holds commands to a proxy as told, and may let them look up names.
     struct Backend {

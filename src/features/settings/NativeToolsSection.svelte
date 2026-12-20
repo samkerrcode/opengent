@@ -16,6 +16,8 @@
     commandsUnsandboxed,
     displayPath,
     globalPolicy,
+    NATIVE_SERVER_ID,
+    policyFallback,
     networkState,
     RUN_COMMAND,
     withToolPolicy,
@@ -272,6 +274,7 @@
       {#each nativeStore.status.tools as t (t.name)}
         {@const own = native.tool_policies[t.name]}
         {@const policy = globalPolicy(native, t.name)}
+        {@const follows = policyFallback(NATIVE_SERVER_ID, t.name)}
         {@const unavailable = commandsUnavailable(t.name, nativeStore.status)}
         <li class="tool" class:off={policy === "block" || unavailable}>
           <span class="tname" title={t.description ?? t.name}>{t.title ?? t.name}<small> {t.name}</small></span>
@@ -281,6 +284,9 @@
             {:else if commandsUnsandboxed(nativeStore.status)}
               <UnsandboxedBadge />
             {/if}
+          {/if}
+          {#if !own && follows.some((f) => native.tool_policies[f])}
+            <span class="hint" title="Without a permission of its own, this tool takes the stricter of {follows.join(' and ')}: it reads contents and shows names as they do">as {follows.join(", ")}</span>
           {/if}
           <ToolAccessBadge access={t.access} />
           {#if own}

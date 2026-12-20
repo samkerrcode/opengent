@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { CommandNetwork, NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
 import {
@@ -14,6 +15,8 @@ import {
   nativeView,
   NATIVE_SERVER_ID,
   networkState,
+  policyFallback,
+  stricter,
   unsandboxedCall,
   withToolPolicy,
   writtenPath,
@@ -96,6 +99,40 @@ describe("run_command", () => {
     expect(globalPolicy({ default_policy: "always_allow", tool_policies: { run_command: "always_allow" } }, "run_command")).toBe("always_allow");
     expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "read_file")).toBe("always_allow");
     expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "block" } }, "read_file")).toBe("block");
+  });
+});
+
+describe("search_files", () => {
+  it("takes the stricter of read_file and list_files until it has its own", () => {
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "search_files")).toBe("always_allow");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { read_file: "ask" } }, "search_files")).toBe("ask");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { list_files: "ask" } }, "search_files")).toBe("ask");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { read_file: "block" } }, "search_files")).toBe("block");
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "always_allow" } }, "search_files")).toBe("ask");
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "always_allow", list_files: "always_allow" } }, "search_files")).toBe(
+      "always_allow",
+    );
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "block", search_files: "always_allow" } }, "search_files")).toBe(
+      "always_allow",
+    );
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "always_allow" } }, "list_files")).toBe("ask");
+    expect(policyFallback("fs", "search_files")).toEqual([]);
+    expect(policyFallback(NATIVE_SERVER_ID, "list_files")).toEqual([]);
+  });
+
+  it("matches the fallbacks Rust pins in policy-fallback.json", () => {
+    const pinned = JSON.parse(readFileSync(new URL("./policy-fallback.json", import.meta.url), "utf8")) as Record<string, string[]>;
+    for (const [tool, from] of Object.entries(pinned)) expect(policyFallback(NATIVE_SERVER_ID, tool)).toEqual(from);
+    for (const tool of ["read_file", "list_files", "preview_data", "write_file", "edit_file", "run_command"]) {
+      expect(pinned[tool]).toBeUndefined();
+      expect(policyFallback(NATIVE_SERVER_ID, tool)).toEqual([]);
+    }
+  });
+
+  it("orders policies by what they let through", () => {
+    expect(stricter("always_allow", "ask")).toBe("ask");
+    expect(stricter("block", "ask")).toBe("block");
+    expect(stricter("ask", "always_allow")).toBe("ask");
   });
 
   it("is unavailable until commands are allowed", () => {

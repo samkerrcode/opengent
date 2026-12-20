@@ -16,10 +16,34 @@ export const NATIVE_SERVER_ID = "builtin:native";
 /** The built-in tool that runs shell commands. */
 export const RUN_COMMAND = "run_command";
 
-/** A native tool's policy in Settings: its own entry, else the default — except
- * `run_command`, which asks unless set. Mirrors `NativeToolsSettings::policy`. */
+/** The built-in tool that searches files; until set, it follows `read_file` and `list_files`. */
+export const SEARCH_FILES = "search_files";
+
+const NO_FALLBACK: readonly string[] = [];
+
+/** The tools whose permissions `name` takes, the stricter of them, where it has none of its
+ * own. Mirrors `native::policy_fallback`; both are pinned by `policy-fallback.json`. */
+export function policyFallback(serverId: string, name: string): readonly string[] {
+  return serverId === NATIVE_SERVER_ID && name === SEARCH_FILES ? ["read_file", "list_files"] : NO_FALLBACK;
+}
+
+const RANK: Record<ToolPolicy, number> = { always_allow: 0, ask: 1, block: 2 };
+
+/** The one that lets less through: Block over Ask over Allow. Mirrors `ToolPolicy::stricter`. */
+export function stricter(a: ToolPolicy, b: ToolPolicy): ToolPolicy {
+  return RANK[b] > RANK[a] ? b : a;
+}
+
+/** A native tool's policy in Settings: its own entry, else (`search_files`) the stricter of
+ * the policies of the tools it follows, else the default — except `run_command`, which asks
+ * unless set. Mirrors `NativeToolsSettings::policy`. */
 export function globalPolicy(native: Pick<NativeToolsSettings, "default_policy" | "tool_policies">, name: string): ToolPolicy {
-  return native.tool_policies[name] ?? (name === RUN_COMMAND ? "ask" : native.default_policy);
+  const own = native.tool_policies[name];
+  if (own) return own;
+  if (name === RUN_COMMAND) return "ask";
+  const from = policyFallback(NATIVE_SERVER_ID, name);
+  if (from.length === 0) return native.default_policy;
+  return from.map((t) => native.tool_policies[t] ?? native.default_policy).reduce(stricter);
 }
 
 /** `run_command` can't be offered: no sandbox confines commands and the user hasn't allowed
