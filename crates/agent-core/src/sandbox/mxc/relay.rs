@@ -61,10 +61,10 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
 };
 
 /// Profile names: this prefix, the owning process's id, and a random part. Lowercase, as
@@ -448,10 +448,25 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
         let info = started.map_err(fail)?;
         let process = OwnedHandle::from_raw_handle(info.hProcess.0);
         let thread = OwnedHandle::from_raw_handle(info.hThread.0);
-        // In the job before it runs a single instruction; if it can't be, it never runs.
-        AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process.as_raw_handle()))
-            .map_err(fail)?;
-        ResumeThread(HANDLE(thread.as_raw_handle()));
+        // In the job before it runs a single instruction; if it can't be, or won't resume,
+        // it's ended while still suspended rather than left behind.
+        let resumed =
+            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process.as_raw_handle()))
+                .and_then(|()| match ResumeThread(HANDLE(thread.as_raw_handle())) {
+                    u32::MAX => Err(windows::core::Error::from_thread()),
+                    _ => Ok(()),
+                });
+        if let Err(e) = resumed {
+            // Ending another process is asynchronous: wait, as `Relay`'s drop does, so the
+            // profile isn't deleted under it.
+            match TerminateProcess(HANDLE(process.as_raw_handle()), 1) {
+                Ok(()) => {
+                    let _ = WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000);
+                }
+                Err(e) => tracing::warn!(error = %e, "a command relay couldn't be ended"),
+            }
+            return Err(fail(e));
+        }
         Ok((job, process, info.dwProcessId))
     }
 }
