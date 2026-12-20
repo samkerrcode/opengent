@@ -745,11 +745,18 @@ highlighting, still with markers.
 
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
 `@folder/...`, checked like any native tool path). `workdir` is the only way a command
-reaches a granted folder: the shell doesn't know `@name`, and the model isn't given the
-folder's real path. The model is told so, and a command whose text names a granted folder as
-`@name` (such as `find @Videos -name '*.mp4'`) isn't run or put to you for approval; the
-model gets an error telling it to set `workdir` to `@Videos` and use relative paths instead.
-So a command works in one granted folder at a time. It gets a small, fixed environment:
+reaches a granted folder: the shell doesn't know `@name`, and the model is never told where a
+folder is on disk. The model is told so. A command whose text names a granted folder as
+`@name` (such as `find @Videos -name '*.mp4'`) isn't run or put to you for approval. Instead
+the model gets an error telling it to set `workdir` to `@Videos` and use relative paths. If
+`@Videos` meant something else there (an npm scope, a CSS rule), the model can send the same
+command again unchanged and it runs as written. A command works in one granted folder at a
+time. `WORKSPACE` holds the workspace's location (`$env:WORKSPACE` in PowerShell), so a
+command in a read-only folder can still write its output there. Paths in a command's output
+are shown the way the model addresses them: a granted folder as `@name`, the workspace as
+`$WORKSPACE` (`$env:WORKSPACE` on Windows). This keeps where they are on disk (and your
+account name) out of what the model sees. It's best effort: a command that encodes its output
+can still get a path past it. It gets a small, fixed environment:
 `PATH` and `LANG` from the app (on Windows also the system variables Windows programs need,
 such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locations, plus
 `PSModulePath` set to Windows PowerShell's own module folders), with `HOME` (and on Windows the user-profile and

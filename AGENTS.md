@@ -118,9 +118,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
-  `ToolHost::refusal` (default none) ends a call with an error before approval is asked; the built-in
-  host refuses a `run_command` whose text names a granted folder as `@name` (`command::alias_refusal`,
-  #247: the shell can't use it; `workdir` can).
+  `ToolHost::refusal` (default none; cheap, no I/O or blocking: it runs on the coordinator's task) ends a
+  call with an error before approval is asked. The built-in host refuses a `run_command` with invalid
+  arguments (`command::parse`) or whose text names a granted folder as `@name` (#247: the shell can't use
+  it; `workdir` can), once per run for the same command + `workdir` (`command::AliasRefusals`), so the
+  model can still mean something else by it. `run_command`'s output passes `command::PathScrub`
+  (granted folders → `@name`, workspace → `$WORKSPACE`, which commands get as an env var): the model is
+  never told where roots are on disk.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
 - `src-tauri/src/isolation` – webview hardening for isolated (model-authored) frames. Every webview window must be

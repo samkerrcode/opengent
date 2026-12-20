@@ -152,6 +152,8 @@ struct Inner {
     prepared: Mutex<Option<Prepared>>,
     /// What the run's commands may reach on the network.
     network: Arc<RunNetwork>,
+    /// Commands refused once for naming a granted folder; the same call again runs.
+    alias_refusals: command::AliasRefusals,
 }
 
 /// A run's workspace, once made: its roots and where each attachment was placed.
@@ -189,11 +191,6 @@ impl Inner {
             inputs: inputs.clone(),
         });
         Ok((roots, inputs))
-    }
-
-    /// The granted folders' names, without `@`.
-    fn aliases(&self) -> impl Iterator<Item = &str> {
-        self.folders.iter().filter_map(|f| f.alias.as_deref())
     }
 
     fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
@@ -304,6 +301,7 @@ impl BuiltinHost {
                 result_cap,
                 prepared: Mutex::new(None),
                 network,
+                alias_refusals: command::AliasRefusals::default(),
             }),
             settings,
             mcp,
@@ -594,10 +592,9 @@ fn run_command(
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
-    // Also checked before approval (`refusal`); here for any caller that skips it.
-    if let Some(refusal) =
-        command::alias_refusal(&req.command, req.workdir.as_deref(), inner.aliases())
-    {
+    // Checked before approval (`refusal`); here for any caller that skips it. A call refused
+    // there passes here, as its retry would.
+    if let Some(refusal) = inner.alias_refusals.check(&req, &inner.folders) {
         return Err(refusal);
     }
     let data_root = inner.native.data_root().to_path_buf();
@@ -625,7 +622,10 @@ fn run_command(
     let allow_unsandboxed = settings.allow_unsandboxed_commands;
     let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));
     let report = proxy.map(|p| runtime.block_on(p.stop()));
-    command::format(&ran?, req.timeout, report.as_ref())
+    // The model is never told where the workspace and granted folders are on disk.
+    let scrub = command::PathScrub::new(roots);
+    let ran = ran.map_err(|e| scrub.apply(&e))?;
+    command::format(&ran, req.timeout, report.as_ref(), &scrub)
 }
 
 /// Validates and stores a chart; the result is the summary for the model plus the part
@@ -686,15 +686,16 @@ impl ToolHost for BuiltinHost {
         self.mcp.grant(&self.scope, server_id, tool, policy);
     }
 
-    /// `run_command` with a granted folder's `@name` in its text, before anyone is asked
-    /// to approve a command that can't work (#247).
+    /// A `run_command` call that can't work as written, before anyone is asked to approve
+    /// it: invalid arguments, or a granted folder's `@name` in the command text (#247).
     fn refusal(&self, server_id: &str, tool: &str, arguments: &Value) -> Option<String> {
         if Group::of(server_id) != Some(Group::Native) || tool != RUN_COMMAND {
             return None;
         }
-        let command = arguments.get("command")?.as_str()?;
-        let workdir = arguments.get("workdir").and_then(Value::as_str);
-        command::alias_refusal(command, workdir, self.inner.aliases())
+        match command::parse(arguments) {
+            Ok(req) => self.inner.alias_refusals.check(&req, &self.inner.folders),
+            Err(e) => Some(e),
+        }
     }
 
     fn call(

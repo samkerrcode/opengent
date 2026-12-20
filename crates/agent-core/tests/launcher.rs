@@ -12,7 +12,9 @@ use agent_core::agents::{AgentInput, AgentServerAccess, ModelRef};
 use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
-use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
+use agent_core::domain::{
+    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolCallStatus, ToolPolicy,
+};
 use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore, PermissionScope};
 use agent_core::native::{
     git, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID,
@@ -391,6 +393,20 @@ const EMPTY_CANVAS_CALL: &str = concat!(
 /// Works the same in bash and PowerShell.
 const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo ran; echo hi > made.txt\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Runs `pwd` in the granted folder `@Videos`. Works the same in bash and PowerShell.
+const PWD_IN_FOLDER_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"pwd\",\"workdir\":\"@Videos\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Writes a file whose content names a granted folder: only commands are checked.
+const WRITE_ALIAS_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_w","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"notes.txt\",\"content\":\"see @Videos\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -1228,6 +1244,88 @@ async fn a_granted_folder_named_inside_a_command_is_refused_before_approval() {
         text.contains("Not run: `@Videos`") && text.contains("set `workdir` to `@Videos`"),
         "{text}"
     );
+    let asked = sink.log.lock().unwrap().iter().any(|e| {
+        matches!(
+            e,
+            Entry::Event(RunEventPayload::ToolStatus {
+                status: ToolCallStatus::PendingApproval,
+                ..
+            })
+        )
+    });
+    assert!(!asked, "the refused command was put to the user");
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A refused call sent again unchanged runs as written (`@Videos` may mean something else
+/// there); a command in the folder sees host paths only as `@Videos`; and file content that
+/// names a folder isn't checked (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_runs_when_sent_again_and_its_output_hides_host_paths() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
+    enable_native(&h);
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": { "tool_policies": {
+            "run_command": "always_allow", "write_file": "always_allow"
+        } } }))
+        .unwrap();
+    let outside = std::env::temp_dir().join(format!("opengent-grant-{}", uuid::Uuid::new_v4()));
+    let videos = outside.join("Videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let config = NativeToolsConfig {
+        folders: vec![h.services.native.validate_grant(&videos, &[]).unwrap()],
+        ..NativeToolsConfig::default()
+    };
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| store_config(c, scope, config))
+        .await
+        .unwrap();
+    let (model, _requests) = scripted(
+        &h,
+        vec![
+            ALIAS_IN_COMMAND_CALL,
+            ALIAS_IN_COMMAND_CALL,
+            PWD_IN_FOLDER_CALL,
+            WRITE_ALIAS_CALL,
+            DONE_TEXT,
+        ],
+    )
+    .await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "find my video"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let results = tool_results(&db, chat.id).await;
+    assert_eq!(results.len(), 4, "{results:?}");
+    let text = |i: usize| results[i].0.to_string();
+    assert!(
+        results[0].1 && text(0).contains("Not run: `@Videos`"),
+        "{}",
+        text(0)
+    );
+    assert!(!text(1).contains("Not run"), "the retry ran: {}", text(1));
+    assert!(text(1).contains("Exit code:"), "{}", text(1));
+    let pwd = text(2);
+    assert!(!results[2].1 && pwd.contains("@Videos"), "{pwd}");
+    // The grant's parent folder has a unique name: any host path to it would show it.
+    let parent = outside.file_name().unwrap().to_str().unwrap();
+    assert!(!pwd.contains(parent), "host path shown: {pwd}");
+    assert!(!results[3].1, "{}", text(3));
+    let ws = h.services.native.workspace_path(chat.id);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "see @Videos"
+    );
     let _ = std::fs::remove_dir_all(&outside);
 }
 
@@ -1517,6 +1615,21 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
 }
 
 /// The stored result of the chat's (only) tool call.
+/// Every tool result in the chat, in order.
+async fn tool_results(db: &Db, chat_id: ChatId) -> Vec<(serde_json::Value, bool)> {
+    messages(db, chat_id)
+        .await
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn tool_result(db: &Db, chat_id: ChatId) -> (serde_json::Value, bool) {
     messages(db, chat_id)
         .await

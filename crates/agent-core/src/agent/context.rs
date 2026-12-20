@@ -234,10 +234,17 @@ const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the wor
 const COMMANDS_VS_SEARCH: &str = " Search with search_files; use run_command for it only \
     when the results feed further processing (counting, sorting, combining).";
 
-/// How a command reaches a granted folder: the shell doesn't know `@name` (#247).
-const COMMANDS_IN_FOLDERS: &str = " To run a command in a granted folder, set `workdir` to \
-    `@name` (or `@name/sub`) and use paths relative to it: `@name` inside the command text \
-    means nothing to the shell, and the folder's real path isn't given.";
+/// How a command reaches a granted folder: the shell doesn't know `@name` (#247). Output
+/// shows host paths the same way (`command::PathScrub`), so there's nothing to probe for.
+fn commands_in_folders() -> String {
+    let ws = crate::native::command::WORKSPACE_REF;
+    format!(
+        " To run a command in a granted folder, set `workdir` to `@name` (or `@name/sub`) and \
+         use paths relative to it: the shell doesn't understand `@name`. Command output shows \
+         paths in granted folders as `@name/…` and in the workspace as `{ws}/…`; write a \
+         read-only folder's output to `{ws}`."
+    )
+}
 
 /// How commands' git commits are attributed (`native::git`), sandboxed or not.
 const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits need no setup: \
@@ -345,7 +352,7 @@ fn builtin_section(b: &NativeBrief) -> String {
         Some(true) => {
             s.push_str(SANDBOXED_COMMANDS);
             if !b.folders.is_empty() {
-                s.push_str(COMMANDS_IN_FOLDERS);
+                s.push_str(&commands_in_folders());
             }
             if b.search {
                 s.push_str(COMMANDS_VS_SEARCH);
@@ -361,7 +368,7 @@ fn builtin_section(b: &NativeBrief) -> String {
                  user asks otherwise, and prefer the file tools for reading and editing files.",
             );
             if !b.folders.is_empty() {
-                s.push_str(COMMANDS_IN_FOLDERS);
+                s.push_str(&commands_in_folders());
             }
             if b.search {
                 s.push_str(COMMANDS_VS_SEARCH);
@@ -1529,9 +1536,11 @@ mod tests {
             assert!(p.contains("- @Videos (read-only)"), "{p}");
             assert!(
                 p.contains("set `workdir` to `@name` (or `@name/sub`)")
-                    && p.contains("means nothing to the shell"),
+                    && p.contains("the shell doesn't understand `@name`")
+                    && p.contains("granted folders as `@name/…`"),
                 "{p}"
             );
+            assert!(!p.contains("real path"), "invites probing: {p}");
             let none = tools_prompt(&[], Some(&brief(Vec::new(), Some(sandboxed))), false);
             assert!(!none.contains("set `workdir`"), "no folders: {none}");
         }
