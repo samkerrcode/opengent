@@ -52,6 +52,13 @@ under *Unreleased*.
   Before, Windows sent both to a new folder for every command, so caches were never reused
   (#217). Folders left by earlier versions stay until the chat is deleted.
 
+- **Commands**: On Windows, a command that uses PowerShell's own commands (`echo`,
+  `Get-ChildItem`, `>` and the like) no longer waits while PowerShell searches every installed
+  module for them. On a computer with large modules installed (such as Azure's Az modules),
+  that search took about 17 seconds per command, more than half of the default 30-second
+  timeout; it now takes a fraction of a second (#164). The network relay for sandboxed
+  commands no longer searches either.
+
 ### Security
 
 - **Tools**: On Windows, commands can no longer change git's hooks or configuration in the

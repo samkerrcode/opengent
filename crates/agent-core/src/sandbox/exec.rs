@@ -161,15 +161,22 @@ const PASS_THROUGH: &[&str] = &[
     "ALLUSERSPROFILE",
 ];
 
-/// Lines PowerShell runs before the command: no progress records on the error stream,
-/// UTF-8 both ways through the pipe, and the command's proxy (if it has one) for .NET's web
-/// requests (`Invoke-WebRequest` and the like), which don't read `HTTPS_PROXY` in Windows
-/// PowerShell.
+/// Lines PowerShell runs before the command: no progress records on the error stream, the
+/// two modules nearly every command uses, UTF-8 both ways through the pipe, and the
+/// command's proxy (if it has one) for .NET's web requests (`Invoke-WebRequest` and the
+/// like), which don't read `HTTPS_PROXY` in Windows PowerShell.
+///
+/// The modules are imported by name because auto-loading them makes Windows PowerShell
+/// analyse every module on `PSModulePath` ahead of them, `Program Files` first. With large
+/// ones installed there (the Az modules, on GitHub's Windows runners) that took ~17 s on
+/// every launch, with a fresh home or a reused one; imported, they take ~0.1 s (#164).
+/// `-ErrorAction Ignore`: if an import fails, auto-loading still applies.
 #[cfg(windows)]
 const PS_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'\n\
+    Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management -ErrorAction Ignore\n\
     [Console]::OutputEncoding = [Text.Encoding]::UTF8\n\
     $OutputEncoding = [Text.Encoding]::UTF8\n\
-    if ($env:HTTPS_PROXY) { [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY) }\n";
+    if ($env:HTTPS_PROXY) { [Net.WebRequest]::DefaultWebProxy = [Net.WebProxy]::new($env:HTTPS_PROXY) }\n";
 /// Exit with the failing native program's code (or 1) when the last statement failed, as
 /// `bash -c` would.
 #[cfg(windows)]
@@ -936,12 +943,18 @@ mod tests {
     }
 
     /// A trivial command starts quickly. PowerShell without `PSModulePath` took ~22 s on
-    /// every launch, eating most of the default 30 s timeout. The first launch on a fresh CI
-    /// runner can stall for a minute regardless, so only a second, warm launch is timed.
+    /// every launch, eating most of the default 30 s timeout; with it, the first cmdlet still
+    /// took ~17 s where big modules are installed (the Az modules on GitHub's runners) until
+    /// the prelude imported its modules (#164), so the command uses one from each. Only a
+    /// second launch is timed, as the first on a fresh machine may be slow regardless.
     #[tokio::test]
     async fn the_shell_starts_quickly() {
         let (d, base) = dirs();
-        let launch = shell_launch(pick("true", "$null = 1"), &d, |n| std::env::var_os(n));
+        let launch = shell_launch(
+            pick("true", "Write-Output ok | Out-Null; $null = Get-Location"),
+            &d,
+            |n| std::env::var_os(n),
+        );
         if cfg!(windows) {
             let module_path = launch.env.get(std::ffi::OsStr::new("PSModulePath"));
             assert!(
@@ -1056,8 +1069,17 @@ mod tests {
         assert!(out.output.contains("PATH="), "{}", report(&out));
         assert!(!out.output.contains("hunter2"));
         // Nothing from this (test) process's real environment leaks either, except the
-        // allowlist and what the shell sets itself.
-        let shell_own: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PSModulePath"];
+        // allowlist and what the shell sets itself (`-ExecutionPolicy` sets
+        // `PSExecutionPolicyPreference`, which this process has too when started from such a
+        // PowerShell).
+        let shell_own: &[&str] = &[
+            "PWD",
+            "OLDPWD",
+            "SHLVL",
+            "_",
+            "PSModulePath",
+            "PSExecutionPolicyPreference",
+        ];
         let child: Vec<String> = out
             .output
             .lines()

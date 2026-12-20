@@ -628,7 +628,11 @@ such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locatio
 AppData variables) pointing at a private `.home` folder and the temporary folder at `.tmp`,
 both in the workspace. Nothing else from the app's environment is passed on. PowerShell
 runs with its execution policy set to *Bypass* for that process only, so script shims such as
-`npm.ps1` work whatever the machine's policy. There is no input: interactive prompts fail.
+`npm.ps1` work whatever the machine's policy. It also loads PowerShell's two core command
+modules (`Microsoft.PowerShell.Utility` and `Microsoft.PowerShell.Management`) by name before
+the command runs. Otherwise PowerShell searches every installed module for commands such as
+`Write-Output` or `Get-ChildItem`, which takes seconds per command on a computer with large
+modules installed (such as Azure's Az modules). There is no input: interactive prompts fail.
 Output and errors are returned together, in the order they were written (in the Windows
 sandbox, in the order they arrive, which can differ slightly).
 

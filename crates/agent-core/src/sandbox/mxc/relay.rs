@@ -84,11 +84,11 @@ const MAX_OPEN: usize = 256;
 /// The relay: listens on loopback in its AppContainer and passes each connection to the
 /// app through the up and down pipes. `{READY}`, `{UP}` and `{DOWN}` are filled in.
 const SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 [IO.File]::WriteAllText('{READY}', "$($listener.LocalEndpoint.Port)`n")
 function Open-Pipe($name, $id) {
-  $p = New-Object IO.Pipes.NamedPipeClientStream('.', $name, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+  $p = [IO.Pipes.NamedPipeClientStream]::new('.', $name, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
   $p.Connect(10000)
   $p.Write($id, 0, $id.Length)
   $p
@@ -96,7 +96,7 @@ function Open-Pipe($name, $id) {
 function Close-Connection($c) {
   foreach ($d in @($c.Up, $c.Down, $c.Client)) { if ($d) { try { $d.Dispose() } catch {} } }
 }
-$open = New-Object Collections.ArrayList
+$open = [Collections.ArrayList]::new()
 $accept = $listener.AcceptTcpClientAsync()
 while ($true) {
   try {
