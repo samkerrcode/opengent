@@ -11,6 +11,7 @@ use super::command::{self, RUN_COMMAND};
 use super::files::{self, ToolDef};
 use super::network::RunNetwork;
 use super::paths::{Root, Roots};
+use super::search::SEARCH_FILES;
 use super::workspace::{input_path, Workspace};
 use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
 use crate::agent::context::InputPaths;
@@ -41,6 +42,8 @@ pub struct NativeBrief {
     /// `(alias, writable)` of each granted folder.
     pub folders: Vec<(String, bool)>,
     pub tool_count: usize,
+    /// `search_files` is offered.
+    pub search: bool,
     /// Native tools turned off in this scope.
     pub disabled: Vec<String>,
     /// `run_command` is offered; `Some(true)` when a sandbox confines it.
@@ -440,6 +443,7 @@ impl BuiltinHost {
                     .filter_map(|f| Some((f.alias.clone()?, f.writable)))
                     .collect(),
                 tool_count: e.len(),
+                search: e.iter().any(|e| e.tool == SEARCH_FILES),
                 disabled: off.clone(),
                 commands: e
                     .iter()

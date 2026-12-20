@@ -35,7 +35,12 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
-  first-party CSV/JSON table reader.
+  first-party CSV/JSON table reader. `native::search` (`search_files`, read-only) has its own walker (never
+  `list_files`' `walk`, never `ignore::Walk`): no links followed, hidden and `.git` entries skipped, `.gitignore`
+  read only inside the root (`ignore::gitignore` + `globset` for matching only), each file opened through
+  `open_read`; bounded by `Limits` (results, output, entries, bytes, time), summary line first. Where it has no
+  permission of its own it takes `read_file`'s at the same level (`native::policy_fallback`, mirrored by
+  `policyFallback`/`globalPolicy`/`toolPolicy` in the UI); an agent whose *New tools* is Off keeps it off.
   `native::git` gives `run_command`'s git an identity (#185): committer = the app (`GIT_COMMITTER_*`), author =
   `settings.native_tools.git_author` or the app, written to `<data root>/command-git/gitconfig` (`GIT_CONFIG_GLOBAL`,
   which `[include]`s the command's `~/.gitconfig` first). Never set the author through `GIT_AUTHOR_*`: it would

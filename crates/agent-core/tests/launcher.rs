@@ -420,6 +420,20 @@ const FETCH_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+/// Searches an attachment's workspace copy.
+const SEARCH_INPUT_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_s","type":"function","function":{"name":"search_files","arguments":"{\"path\":\"inputs/notes.txt\",\"pattern\":\"hidden passage\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Searches the workspace.
+const SEARCH_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_s","type":"function","function":{"name":"search_files","arguments":"{\"pattern\":\"anything\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 const DONE_TEXT: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#,
     "\n\n",
@@ -508,6 +522,7 @@ async fn native_tools_work_without_any_mcp_server() {
         "read_file",
         "list_files",
         "preview_data",
+        "search_files",
         "write_file",
         "edit_file",
     ] {
@@ -545,6 +560,139 @@ async fn native_tools_work_without_any_mcp_server() {
     assert!(!result.1, "{:?}", result.0);
     assert!(result.0.to_string().contains("notes/hi.txt"));
     assert_eq!(stored.last().unwrap().status, MessageStatus::Complete);
+}
+
+/// The whole file is in the workspace: a passage past the excerpt the model was sent is
+/// found through its `inputs/` path, with commands disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_text_past_an_attachments_excerpt() {
+    let h = harness();
+    h.services
+        .settings
+        .update(&serde_json::json!({
+            "native_tools": { "enabled": true, "tool_policies": { "run_command": "block" } }
+        }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let body = format!(
+        "{}the hidden passage is here\n",
+        "filler line\n".repeat(6_000)
+    );
+    let id = attach_notes(&h, "big", &body).await;
+    let (model, requests) = scripted(&h, vec![SEARCH_INPUT_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        RunParams {
+            attachment_ids: vec![id],
+            ..params(chat.id, Some(model), "find the hidden passage")
+        },
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let sent = user_text(&requests[0]);
+    assert!(
+        sent.contains("truncated") && !sent.contains("hidden passage is"),
+        "past it"
+    );
+    let offered = offered_tools(&requests[0]);
+    assert!(offered.iter().any(|t| t == "search_files"), "{offered:?}");
+    assert!(!offered.iter().any(|t| t == "run_command"), "{offered:?}");
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    let text = content.to_string();
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("inputs/notes.txt\\n6001: the hidden passage is here"),
+        "{text}"
+    );
+}
+
+/// An agent saved before `search_files` existed has no entry for it: it takes the agent's
+/// `read_file` permission, so a scheduled run searches without waiting for an approval,
+/// unless the agent's New tools is Off or it can't read files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let agent_chat = |default_model: ModelRef, new_tools: ToolPolicy, read_file: ToolPolicy| {
+        let db = db.clone();
+        async move {
+            db.call(move |c| {
+                let agent = agents_repo::save_agent(
+                    c,
+                    AgentInput {
+                        id: None,
+                        name: "Reader".into(),
+                        description: String::new(),
+                        default_model,
+                        fallback_model: None,
+                        system_prompt: String::new(),
+                        servers: vec![AgentServerAccess {
+                            server_id: NATIVE_SERVER_ID.into(),
+                            tools: None,
+                            default_policy: Some(new_tools),
+                            policies: [
+                                ("read_file".to_owned(), read_file),
+                                ("list_files".to_owned(), ToolPolicy::AlwaysAllow),
+                                ("preview_data".to_owned(), ToolPolicy::AlwaysAllow),
+                                ("write_file".to_owned(), ToolPolicy::Ask),
+                                ("edit_file".to_owned(), ToolPolicy::Ask),
+                                ("run_command".to_owned(), ToolPolicy::Ask),
+                            ]
+                            .into(),
+                        }],
+                        max_tool_steps: None,
+                    },
+                )?;
+                repo::create_chat_with(c, "t", Some(agent.id), None)
+            })
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    let unattended = |chat, model| RunParams {
+        unattended: true,
+        ..params(chat, Some(model), "search")
+    };
+
+    let (model, _) = scripted(&h, vec![SEARCH_CALL, DONE_TEXT]).await;
+    let chat = agent_chat(model.clone(), ToolPolicy::Ask, ToolPolicy::AlwaysAllow).await;
+    let sink = Collector::default();
+    launch(&h.services, unattended(chat, model), sink.clone(), |_| {})
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), sink.wait())
+        .await
+        .expect("ran without waiting for an approval");
+    let (content, is_error) = tool_result(&db, chat).await;
+    assert!(!is_error, "{content}");
+
+    for (new_tools, read_file) in [
+        (ToolPolicy::Block, ToolPolicy::AlwaysAllow),
+        (ToolPolicy::Ask, ToolPolicy::Block),
+    ] {
+        let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+        let chat = agent_chat(model.clone(), new_tools, read_file).await;
+        let sink = Collector::default();
+        launch(&h.services, unattended(chat, model), sink.clone(), |_| {})
+            .await
+            .unwrap();
+        sink.wait().await;
+        let offered = offered_tools(&requests.await.unwrap()[0]);
+        assert!(
+            !offered.iter().any(|t| t == "search_files")
+                && offered.iter().any(|t| t == "list_files"),
+            "New tools {new_tools:?}, read_file {read_file:?}: {offered:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -62,6 +62,15 @@ base64 = "0.22.1"
 # Local-time schedule math (weekday/time-of-day recurrences across DST). Already in the
 # lockfile via rmcp; `clock` adds the OS time-zone lookup.
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+# `search_files`: the pattern engine (linear time, so model-written patterns can't blow up).
+# Already in the lockfile via Tauri; `unicode-case`/`unicode-perl` for case-insensitive
+# matching and `\w`, `\d`, `\b` beyond ASCII.
+regex = { version = "=1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+# `search_files`: git's ignore language (`ignore::gitignore` only, never `ignore::Walk`: the
+# walk, containment and budgets stay first-party) and globs with braces and `**` (`globset`,
+# which `ignore` builds on).
+ignore = "=0.4.35"
+globset = { version = "=0.4.22", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Native file tools: `O_NONBLOCK` so opening a FIFO can't hang a tool worker that holds the

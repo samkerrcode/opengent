@@ -1,5 +1,6 @@
-//! The five file tools (`run_command` is in `command`). Each takes the run's `Roots` and the model's arguments and returns
-//! text for the model; every path goes through `paths::Roots::resolve`.
+//! The file tools (`search_files` is in `search`, `run_command` in `command`). Each takes the
+//! run's `Roots` and the model's arguments and returns text for the model; every path goes
+//! through `paths::Roots::resolve`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -14,8 +15,10 @@ use crate::domain::ToolAccess;
 
 /// Lines `read_file` returns when no `limit` is given (and at most).
 pub(crate) const DEFAULT_READ_LINES: usize = 2_000;
-/// Files `read_file` and `edit_file` will open.
-const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// The tool that reads files, whose permission `search_files` follows (`super::policy_fallback`).
+pub(crate) const READ_FILE: &str = "read_file";
+/// Files `read_file` and `edit_file` will open (and `search_files` searches).
+pub(crate) const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest file `write_file` writes and `edit_file` edits.
 pub(crate) const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Largest file `preview_data` reads.
@@ -39,7 +42,7 @@ const PATH_HELP: &str = "Relative path: `notes.txt` is in the chat workspace, `@
 
 pub(crate) const TOOLS: [ToolDef; 5] = [
     ToolDef {
-        name: "read_file",
+        name: READ_FILE,
         title: "Read file",
         description: "Read a UTF-8 text file from the chat workspace or a granted folder. \
             Returns up to 2000 lines; use `offset` and `limit` to page through longer files.",
@@ -141,7 +144,8 @@ pub(crate) fn run(
         return Err("cancelled".into());
     }
     match tool {
-        "read_file" => read_file(roots, args, result_cap, cancel),
+        READ_FILE => read_file(roots, args, result_cap, cancel),
+        super::search::SEARCH_FILES => super::search::run(roots, args, result_cap, cancel),
         "list_files" => list_files(roots, args, cancel),
         "preview_data" => preview_data(roots, args),
         "write_file" => write_file(roots, args, cancel),
@@ -150,7 +154,7 @@ pub(crate) fn run(
     }
 }
 
-fn check_cancel(cancel: &CancellationToken) -> PathResult<()> {
+pub(crate) fn check_cancel(cancel: &CancellationToken) -> PathResult<()> {
     if cancel.is_cancelled() {
         Err("cancelled".into())
     } else {
@@ -175,7 +179,7 @@ fn uint_arg(args: &Value, key: &str) -> PathResult<Option<u64>> {
     }
 }
 
-fn size_text(bytes: u64) -> String {
+pub(crate) fn size_text(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
         b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
@@ -952,6 +956,7 @@ mod tests {
         use super::super::def;
         assert!(def("read_file").is_some() && def("run_command").is_some());
         assert!(def("show_chart").is_none());
-        assert_eq!(super::super::TOOLS.len(), TOOLS.len() + 1);
+        assert!(def("search_files").is_some());
+        assert_eq!(super::super::TOOLS.len(), TOOLS.len() + 2);
     }
 }

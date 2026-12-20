@@ -165,12 +165,16 @@ pub enum CommandNetwork {
 pub const RUN_COMMAND: &str = "run_command";
 
 impl NativeToolsSettings {
-    /// The global policy of one built-in tool, before any chat or agent applies its own.
+    /// The global policy of one built-in tool, before any chat or agent applies its own: its
+    /// own entry, else (`search_files`) the entry of the tool it follows, else the default.
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         match self.tool_policies.get(tool) {
             Some(p) => *p,
             None if tool == RUN_COMMAND => ToolPolicy::Ask,
-            None => self.default_policy,
+            None => crate::native::policy_fallback(crate::native::NATIVE_SERVER_ID, tool)
+                .and_then(|from| self.tool_policies.get(from))
+                .copied()
+                .unwrap_or(self.default_policy),
         }
     }
 }
@@ -1019,6 +1023,32 @@ mod tests {
         s.tool_policies
             .insert(RUN_COMMAND.into(), ToolPolicy::AlwaysAllow);
         assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::AlwaysAllow);
+    }
+
+    #[test]
+    fn search_files_follows_read_file_until_set() {
+        use ToolPolicy::*;
+        let mut s = NativeToolsSettings {
+            default_policy: Ask,
+            ..NativeToolsSettings::default()
+        };
+        assert_eq!(
+            s.policy("search_files"),
+            Ask,
+            "the default, with no entries"
+        );
+        for p in [AlwaysAllow, Ask, Block] {
+            s.tool_policies.insert("read_file".into(), p);
+            assert_eq!(s.policy("search_files"), p, "read_file {p:?}");
+        }
+        // Its own entry wins, either way.
+        s.tool_policies.insert("search_files".into(), AlwaysAllow);
+        assert_eq!(s.policy("search_files"), AlwaysAllow);
+        s.tool_policies.insert("read_file".into(), AlwaysAllow);
+        s.tool_policies.insert("search_files".into(), Block);
+        assert_eq!(s.policy("search_files"), Block);
+        // No other tool follows read_file.
+        assert_eq!(s.policy("list_files"), Ask);
     }
 
     #[cfg(unix)]

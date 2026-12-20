@@ -10,7 +10,9 @@
 //! Resolution (see `ScopePolicies::resolve`): a disabled connection offers nothing; tools
 //! off in the scope are neither offered nor named; a global Block is a hard ceiling no scope
 //! can loosen; otherwise the scope's policy applies, falling back to the global one. A
-//! scope's group-wide Allow never covers a `native::needs_explicit_allow` tool. An
+//! scope's group-wide Allow never covers a `native::needs_explicit_allow` tool. A tool with a
+//! `native::policy_fallback` takes, where the scope has no entry for it, the scope's entry
+//! for the tool it follows (an agent whose *New tools* is Off keeps it off). An
 //! `AlwaysAllow` is honored only while the definition signature pinned for the scope that
 //! granted it (or the global pin, for an inherited value) still matches.
 
@@ -22,7 +24,7 @@ use ts_rs::TS;
 
 use crate::agents::AgentServerAccess;
 use crate::domain::{AgentId, ChatId, ToolPolicy};
-use crate::native::needs_explicit_allow;
+use crate::native::{needs_explicit_allow, policy_fallback};
 use crate::{Error, Result};
 
 /// Bounds on webview-supplied scope data.
@@ -226,21 +228,37 @@ impl ScopePolicies {
             overridden,
             ceiling: false,
         };
+        // The scope's entry for the tool this one follows (`search_files` → `read_file`).
+        let followed = |policies: &BTreeMap<String, ToolPolicy>| {
+            policy_fallback(server_id, tool).and_then(|from| policies.get(from).copied())
+        };
         match self {
-            Self::Chat(o) => match o.servers.get(server_id).and_then(|s| s.policies.get(tool)) {
-                Some(&p) => scoped(p, true),
+            Self::Chat(o) => match o.servers.get(server_id) {
+                Some(s) => match (s.policies.get(tool), followed(&s.policies)) {
+                    (Some(&p), _) => scoped(p, true),
+                    (None, Some(p)) => scoped(p, false),
+                    (None, None) => inherit,
+                },
                 None => inherit,
             },
             Self::Agent(_) => match self.agent_access(server_id) {
                 Some(a) => match (a.policies.get(tool), a.default_policy) {
                     (Some(&p), _) => scoped(p, true),
-                    // A group-wide Allow never covers `run_command` (as in Settings).
-                    (None, Some(ToolPolicy::AlwaysAllow))
-                        if needs_explicit_allow(server_id, tool) =>
-                    {
-                        scoped(ToolPolicy::Ask, false)
-                    }
-                    (None, Some(p)) => scoped(p, false),
+                    // *New tools* Off keeps every tool added later off, a followed one too:
+                    // the user chose not to have this agent's tools change.
+                    (None, Some(ToolPolicy::Block)) => scoped(ToolPolicy::Block, false),
+                    (None, Some(default)) => match followed(&a.policies) {
+                        // The user's explicit choice for a tool that reads the same files
+                        // stands in for *New tools* (Ask).
+                        Some(p) => scoped(p, false),
+                        // A group-wide Allow never covers `run_command` (as in Settings).
+                        None if default == ToolPolicy::AlwaysAllow
+                            && needs_explicit_allow(server_id, tool) =>
+                        {
+                            scoped(ToolPolicy::Ask, false)
+                        }
+                        None => scoped(default, false),
+                    },
                     // Legacy agent (no own permissions yet): follows the connection.
                     (None, None) => inherit,
                 },
@@ -493,6 +511,97 @@ mod tests {
                 .unwrap()
                 .policy,
             AlwaysAllow
+        );
+    }
+
+    /// `search_files` takes the scope's `read_file` entry where it has none of its own:
+    /// both ways, so restricting reading restricts searching too.
+    #[test]
+    fn search_files_follows_the_scopes_read_file_entry() {
+        use crate::native::NATIVE_SERVER_ID as N;
+        let resolve = |p: &ScopePolicies, global| {
+            let r = p.resolve(N, "search_files", global).unwrap();
+            (r.policy, r.overridden)
+        };
+
+        // A chat: its read_file override, else the Settings value.
+        let mut o = ChatToolOverrides::default();
+        assert_eq!(resolve(&ScopePolicies::Chat(o.clone()), Ask), (Ask, false));
+        for p in [AlwaysAllow, Ask, Block] {
+            o.set_tool(N, "read_file", Some(p));
+            assert_eq!(resolve(&ScopePolicies::Chat(o.clone()), Ask), (p, false));
+        }
+        o.set_tool(N, "search_files", Some(AlwaysAllow));
+        assert_eq!(
+            resolve(&ScopePolicies::Chat(o.clone()), Ask),
+            (AlwaysAllow, true),
+            "its own override wins"
+        );
+        // A tool disabled in Settings stays a ceiling.
+        o.set_tool(N, "search_files", None);
+        o.set_tool(N, "read_file", Some(AlwaysAllow));
+        let r = ScopePolicies::Chat(o)
+            .resolve(N, "search_files", Block)
+            .unwrap();
+        assert!(r.ceiling && r.policy == Block);
+
+        // An agent saved before search existed: read_file's entry stands in for New tools.
+        let mut a = access(N);
+        a.policies.insert("read_file".into(), AlwaysAllow);
+        assert_eq!(resolve(&agent(vec![a.clone()]), Ask), (AlwaysAllow, false));
+        a.policies.insert("read_file".into(), Block);
+        assert_eq!(
+            resolve(&agent(vec![a.clone()]), AlwaysAllow),
+            (Block, false),
+            "reading off: no new way to read"
+        );
+        // Without a read_file entry: New tools.
+        a.policies.remove("read_file");
+        assert_eq!(resolve(&agent(vec![a.clone()]), AlwaysAllow), (Ask, false));
+        // New tools Off keeps it off, whatever read_file is.
+        a.default_policy = Some(Block);
+        a.policies.insert("read_file".into(), AlwaysAllow);
+        assert_eq!(
+            resolve(&agent(vec![a.clone()]), AlwaysAllow),
+            (Block, false)
+        );
+        // Its own entry wins over both.
+        a.policies.insert("search_files".into(), Ask);
+        assert_eq!(resolve(&agent(vec![a.clone()]), AlwaysAllow), (Ask, true));
+        // A legacy agent follows the connection (Settings, which has its own fallback).
+        let mut legacy = access(N);
+        legacy.default_policy = None;
+        legacy.policies.insert("read_file".into(), Block);
+        assert_eq!(
+            resolve(&agent(vec![legacy]), AlwaysAllow),
+            (AlwaysAllow, false)
+        );
+
+        // Only the built-in pair: an MCP server's tools of the same names don't follow.
+        let mut m = access("fs");
+        m.policies.insert("read_file".into(), AlwaysAllow);
+        assert_eq!(
+            agent(vec![m])
+                .resolve("fs", "search_files", Ask)
+                .unwrap()
+                .policy,
+            Ask
+        );
+        let mut c = ChatToolOverrides::default();
+        c.set_tool("fs", "read_file", Some(Block));
+        assert_eq!(
+            ScopePolicies::Chat(c)
+                .resolve("fs", "search_files", AlwaysAllow)
+                .unwrap()
+                .policy,
+            AlwaysAllow
+        );
+        // Nor does any other built-in.
+        let mut b = access(N);
+        b.policies.insert("read_file".into(), AlwaysAllow);
+        assert_eq!(
+            agent(vec![b]).resolve(N, "list_files", Ask).unwrap().policy,
+            Ask
         );
     }
 

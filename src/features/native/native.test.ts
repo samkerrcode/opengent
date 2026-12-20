@@ -14,6 +14,7 @@ import {
   nativeView,
   NATIVE_SERVER_ID,
   networkState,
+  policyFallback,
   unsandboxedCall,
   withToolPolicy,
   writtenPath,
@@ -96,6 +97,21 @@ describe("run_command", () => {
     expect(globalPolicy({ default_policy: "always_allow", tool_policies: { run_command: "always_allow" } }, "run_command")).toBe("always_allow");
     expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "read_file")).toBe("always_allow");
     expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "block" } }, "read_file")).toBe("block");
+  });
+});
+
+describe("search_files", () => {
+  it("follows read_file's entry until it has its own", () => {
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: {} }, "search_files")).toBe("always_allow");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { read_file: "ask" } }, "search_files")).toBe("ask");
+    expect(globalPolicy({ default_policy: "always_allow", tool_policies: { read_file: "block" } }, "search_files")).toBe("block");
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "block", search_files: "always_allow" } }, "search_files")).toBe(
+      "always_allow",
+    );
+    expect(globalPolicy({ default_policy: "ask", tool_policies: { read_file: "always_allow" } }, "list_files")).toBe("ask");
+    expect(policyFallback(NATIVE_SERVER_ID, "search_files")).toBe("read_file");
+    expect(policyFallback("fs", "search_files")).toBeNull();
+    expect(policyFallback(NATIVE_SERVER_ID, "list_files")).toBeNull();
   });
 
   it("is unavailable until commands are allowed", () => {

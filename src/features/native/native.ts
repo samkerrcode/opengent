@@ -16,10 +16,24 @@ export const NATIVE_SERVER_ID = "builtin:native";
 /** The built-in tool that runs shell commands. */
 export const RUN_COMMAND = "run_command";
 
-/** A native tool's policy in Settings: its own entry, else the default — except
- * `run_command`, which asks unless set. Mirrors `NativeToolsSettings::policy`. */
+/** The built-in tool that searches files; it follows `read_file`'s permission until set. */
+export const SEARCH_FILES = "search_files";
+
+/** The tool whose permission `name` takes where it has none of its own, at the same level
+ * (Settings, a chat, an agent). Mirrors `native::policy_fallback`. */
+export function policyFallback(serverId: string, name: string): string | null {
+  return serverId === NATIVE_SERVER_ID && name === SEARCH_FILES ? "read_file" : null;
+}
+
+/** A native tool's policy in Settings: its own entry, else (`search_files`) the entry of the
+ * tool it follows, else the default — except `run_command`, which asks unless set. Mirrors
+ * `NativeToolsSettings::policy`. */
 export function globalPolicy(native: Pick<NativeToolsSettings, "default_policy" | "tool_policies">, name: string): ToolPolicy {
-  return native.tool_policies[name] ?? (name === RUN_COMMAND ? "ask" : native.default_policy);
+  const own = native.tool_policies[name];
+  if (own) return own;
+  if (name === RUN_COMMAND) return "ask";
+  const from = policyFallback(NATIVE_SERVER_ID, name);
+  return (from && native.tool_policies[from]) || native.default_policy;
 }
 
 /** `run_command` can't be offered: no sandbox confines commands and the user hasn't allowed

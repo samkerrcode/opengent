@@ -2,7 +2,7 @@
 // Rust resolves and enforces them (`mcp/permissions.rs`); these helpers only build the
 // `AgentServerAccess` the UI saves.
 import type { AgentServerAccess, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
-import type { ToolSource } from "$features/native/native";
+import { policyFallback, type ToolSource } from "$features/native/native";
 
 /** What an agent starts with for a tool, copied from the connection. Allow carries over
  * only for read-only tools: agents can run unattended, so tools that may change things
@@ -26,9 +26,16 @@ export function ownAccess(a: AgentServerAccess, s: ToolSource | undefined): Agen
   return a.default_policy === null && s ? snapshotAccess(s, a) : a;
 }
 
+/** The agent's permission for a tool: its own entry; else, unless *New tools* is Off, the
+ * entry of the tool it follows (`search_files` → `read_file`); else *New tools*. Mirrors
+ * `ScopePolicies::policy_for`. */
 export function toolPolicy(a: AgentServerAccess, name: string): ToolPolicy {
   if (a.tools && !a.tools.includes(name)) return "block";
-  return a.policies[name] ?? a.default_policy ?? "ask";
+  const own = a.policies[name];
+  if (own) return own;
+  const from = policyFallback(a.server_id, name);
+  const followed = from && a.default_policy !== "block" && a.default_policy !== null ? a.policies[from] : undefined;
+  return followed ?? a.default_policy ?? "ask";
 }
 
 export function toolOn(a: AgentServerAccess, name: string): boolean {

@@ -19,6 +19,7 @@ mod location;
 pub mod network;
 pub(crate) mod paths;
 pub mod preview;
+mod search;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
@@ -56,17 +57,20 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "edit_file",
     "list_files",
     "preview_data",
+    "search_files",
     "run_command",
     "show_chart",
     "show_canvas",
 ];
 
-/// Every native tool, in the order Settings and the Tools menu list them: the file tools,
-/// then `run_command` (offered only while commands are allowed, see `commands_allowed`).
-pub(crate) const TOOLS: [files::ToolDef; 6] = [
+/// Every native tool, in the order Settings and the Tools menu list them: the read-only file
+/// tools, then the ones that write, then `run_command` (offered only while commands are
+/// allowed, see `commands_allowed`).
+pub(crate) const TOOLS: [files::ToolDef; 7] = [
     files::TOOLS[0],
     files::TOOLS[1],
     files::TOOLS[2],
+    search::TOOL,
     files::TOOLS[3],
     files::TOOLS[4],
     command::TOOL,
@@ -80,6 +84,17 @@ pub(crate) fn def(name: &str) -> Option<&'static files::ToolDef> {
 /// a chat or an agent) never covers them. `run_command` runs shell commands, possibly unsandboxed.
 pub fn needs_explicit_allow(server_id: &str, tool: &str) -> bool {
     server_id == NATIVE_SERVER_ID && tool == command::RUN_COMMAND
+}
+
+/// The tool whose permission `tool` takes where it has none of its own, at the same level
+/// (Settings, a chat, an agent) and before that level's default. `search_files` reads only
+/// what `read_file` can, from the same folders, so it follows `read_file` until it is set on
+/// its own: a user who restricted reading gets the same for search, and agents saved before
+/// search existed can use it unattended. Never for an MCP server (its tools aren't ours to
+/// vouch for), and never chained. An agent whose *New tools* is Off keeps it off
+/// (`ScopePolicies::policy_for`). Mirrored by `policyFallback` in `src/features/native/native.ts`.
+pub fn policy_fallback(server_id: &str, tool: &str) -> Option<&'static str> {
+    (server_id == NATIVE_SERVER_ID && tool == search::SEARCH_FILES).then_some(files::READ_FILE)
 }
 
 /// Server ids that belong to built-in tools rather than MCP connections.
