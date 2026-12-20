@@ -144,7 +144,43 @@ pub(crate) fn run_with(
     } else {
         return Err(format!("`{}` is not a file or folder", r.display));
     }
-    Ok(search.render(&r.display))
+    let mut out = search.render(&r.display);
+    let found = search.hits > 0 || search.named > 0 || search.dropped;
+    if let Some(note) = scope_note(roots, &query.path).filter(|_| !found) {
+        // Second, right under the summary: what a model that meant a granted folder needs.
+        let at = out.find('\n').unwrap_or(out.len());
+        out.insert_str(at, &format!("\n{note}"));
+    }
+    Ok(out)
+}
+
+/// Granted folders listed in a note when `path` was left out.
+const FOLDERS_NAMED: usize = 5;
+
+/// With `path` left out only the workspace is searched, which a model that has been told
+/// about a granted folder easily takes for "everywhere": when that found nothing, say so and
+/// name the folders.
+fn scope_note(roots: &Roots, path: &str) -> Option<String> {
+    if !path.trim().is_empty() || roots.folders.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = roots
+        .folders
+        .iter()
+        .filter_map(|f| f.alias.as_ref())
+        .take(FOLDERS_NAMED)
+        .map(|a| format!("`@{a}`"))
+        .collect();
+    let more = roots.folders.len().saturating_sub(names.len());
+    Some(format!(
+        "Only the workspace was searched: set `path` to search a granted folder ({}{}).",
+        names.join(", "),
+        if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +432,22 @@ struct Skipped {
     hidden: usize,
     ignored: usize,
     links: usize,
+}
+
+impl Skipped {
+    /// Files reached but not searched as text.
+    fn unsearchable(&self) -> usize {
+        self.binary + self.not_utf8 + self.oversized + self.unreadable + self.online_only
+    }
+}
+
+/// How a summary names the folder searched: the workspace's root as such.
+fn place(shown: &str) -> String {
+    if shown == "." {
+        "the workspace".to_owned()
+    } else {
+        format!("`{shown}`")
+    }
 }
 
 /// What scanning one file came to.
@@ -1158,7 +1210,7 @@ impl<'a> Search<'a> {
         let mut out = if self.query.pattern.is_none() {
             match (self.hits, reason) {
                 (_, _) if self.single => format!("`{shown}` matches `glob`."),
-                (0, _) if self.files == 0 => format!("No files in `{shown}`."),
+                (0, _) if self.files == 0 => format!("No files in {}.", place(shown)),
                 (0, None) => format!("None of the {files} match `glob`."),
                 (0, Some(_)) => format!("No files match `glob` among the {files} looked at."),
                 (hits, None) => format!("{hits} of {files} match `glob`."),
@@ -1176,6 +1228,9 @@ impl<'a> Search<'a> {
                 _ if self.single => format!("No matches in `{shown}`."),
                 _ if self.files == 0 && self.query.glob.is_some() => {
                     "No text files matching `glob` were searched.".to_owned()
+                }
+                _ if self.files == 0 && self.skipped.unsearchable() == 0 => {
+                    format!("No files in {}.", place(shown))
                 }
                 _ if self.files == 0 => "No text files were searched.".to_owned(),
                 None => format!("No matches in {files} searched."),
@@ -1421,6 +1476,39 @@ mod tests {
 
     fn first_line(out: &str) -> &str {
         out.lines().next().unwrap_or_default()
+    }
+
+    /// Left without `path`, a search covers only the workspace: when it finds nothing there,
+    /// the result says so and names the granted folders, right under the summary.
+    #[test]
+    fn an_empty_default_search_names_the_granted_folders() {
+        let t = tree();
+        let note = "Only the workspace was searched: set `path` to search a granted folder \
+                    (`@ro`, `@rw`).";
+        let out = search(&t, json!({ "pattern": "absent" })).unwrap();
+        assert_eq!(out.lines().nth(1), Some(note), "{out}");
+        let out = search(&t, json!({ "glob": "*mxc*" })).unwrap();
+        assert_eq!(out.lines().nth(1), Some(note), "{out}");
+        // Not where something was found, nor where a folder was named.
+        write(&t, "ws/hit.txt", "absent no more\n");
+        let out = search(&t, json!({ "pattern": "absent" })).unwrap();
+        assert!(!out.contains("Only the workspace"), "{out}");
+        let out = search(&t, json!({ "pattern": "nothing", "path": "." })).unwrap();
+        assert!(!out.contains("Only the workspace"), "{out}");
+        let out = search(&t, json!({ "pattern": "nothing", "path": "@ro" })).unwrap();
+        assert!(!out.contains("Only the workspace"), "{out}");
+    }
+
+    /// An empty workspace reads as such, not as files that weren't text.
+    #[test]
+    fn an_empty_folder_says_it_has_no_files() {
+        let t = tree();
+        std::fs::create_dir_all(t.base.join("ws/empty")).unwrap();
+        let out = search(&t, json!({ "pattern": "x", "path": "empty" })).unwrap();
+        assert_eq!(first_line(&out), "No files in `empty`.", "{out}");
+        let out = search(&t, json!({ "glob": "*.rs", "path": "empty" })).unwrap();
+        assert_eq!(first_line(&out), "No files in `empty`.", "{out}");
+        assert_eq!(place("."), "the workspace");
     }
 
     /// A text search can't read videos or other binary files, but their names are often what
@@ -1946,7 +2034,7 @@ mod tests {
         let under = search(&t, json!({ "path": "sub", "glob": "deeper/*" })).unwrap();
         assert!(under.ends_with("\n\nsub/deeper/x.ts (0 B)"), "{under}");
         assert_eq!(
-            search(&t, json!({ "glob": "*.md" })).unwrap(),
+            first_line(&search(&t, json!({ "glob": "*.md" })).unwrap()),
             "None of the 7 files match `glob`."
         );
         // A glob narrows a text search.
@@ -2027,7 +2115,7 @@ mod tests {
             write(&t, &format!("ws/f{i}.txt"), "match\n");
         }
         assert_eq!(
-            search(&t, json!({ "pattern": "absent" })).unwrap(),
+            first_line(&search(&t, json!({ "pattern": "absent" })).unwrap()),
             "No matches in 5 files searched."
         );
         // Exactly max_results: complete, even though the last file had to be read to know.

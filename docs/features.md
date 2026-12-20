@@ -681,7 +681,8 @@ the 64 MiB, and when too little is left to read one, the search stops there rath
 leave its rules out. Results come in the same order
 every time for a complete search; when the folder-entry limit stops one, which entries were
 read depends on the file system. PDF text isn't searched. A search doesn't cover granted
-folders unless the model names one, and it searches one file or folder per call.
+folders unless the model names one (when a search of the workspace finds nothing, the result
+names the granted folders it could search instead), and it searches one file or folder per call.
 
 ### Commands
 
