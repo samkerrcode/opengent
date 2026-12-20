@@ -3,6 +3,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { providerStore } from "./provider-store.svelte";
   import ProviderIcon from "./ProviderIcon.svelte";
+  import { discoveredFor, formatTokens } from "./models";
   import { describeError, type ImageSupport, type KindSpec, type ProviderConfig, type ProviderInput, type ProviderKind, type ProviderPreset, type ProviderTestResult, type TlsMode } from "$lib/ipc/commands";
   import { product } from "$lib/generated/product";
   import { trapFocus } from "$lib/focus-trap";
@@ -32,7 +33,13 @@
   // Common context sizes offered when the server can't report them. Doubling steps keep the
   // list short; the provider default covers models without an override.
   const CONTEXT_SIZES = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
-  const fmtCtx = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
+
+  /** A model row's "no override" choice; names the window the provider reported when that
+      is what applies (no provider-wide value set). */
+  function defaultContextLabel(m: string): string {
+    const reported = current && !editing?.context_window ? discoveredFor(current, m).context_window : null;
+    return reported ? `Reported · ${formatTokens(reported)}` : "Provider default";
+  }
 
   /** `null` = the provider picker; otherwise the form for a new or saved provider. */
   let editing = $state<Form | null>(null);
@@ -447,7 +454,7 @@
                     <span>Context window</span>
                     <select bind:value={editing.context_window}>
                       <option value="">Reported by the provider, else 8K</option>
-                      {#each CONTEXT_SIZES as n (n)}<option value={String(n)}>{fmtCtx(n)} tokens</option>{/each}
+                      {#each CONTEXT_SIZES as n (n)}<option value={String(n)}>{formatTokens(n)} tokens</option>{/each}
                     </select>
                     <small class="field-help">
                       Caps how much of the conversation is sent each turn. When unset, {product.displayName}
@@ -468,8 +475,8 @@
                       <div class="ctx-row" class:hidden={hiddenSet.has(m)}>
                         <span class="ctx-name" title={m}>{m}</span>
                         <select bind:value={editing.model_context[m]} aria-label="Context window for {m}">
-                          <option value="">Provider default</option>
-                          {#each CONTEXT_SIZES as n (n)}<option value={String(n)}>{fmtCtx(n)} tokens</option>{/each}
+                          <option value="">{defaultContextLabel(m)}</option>
+                          {#each CONTEXT_SIZES as n (n)}<option value={String(n)}>{formatTokens(n)} tokens</option>{/each}
                         </select>
                         {#if m === editing.default_model.trim()}
                           <span class="chip">default</span>

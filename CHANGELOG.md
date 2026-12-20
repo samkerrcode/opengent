@@ -22,6 +22,13 @@ under *Unreleased*.
   *Settings → Artifacts → Warn before exporting a canvas* brings the notice back. Models are
   now asked to declare UTF-8 in canvases, so exported pages show their text correctly.
 
+- **Providers**: OpenAI-compatible providers now read each model's context window from what
+  the server reports — OpenRouter, the Hugging Face router, vLLM, llama.cpp (and the Llama
+  app) and LM Studio — instead of assuming 8K, and learn which models can't call tools from
+  OpenRouter, the Hugging Face router and Ollama, so those models are no longer sent tools
+  the server rejects. The model picker shows each model's context window and marks models
+  without tools. Your own context window settings still win (#87).
+
 ### Changed
 
 - **Tools**: When the model addresses a workspace folder or file as if it were a granted

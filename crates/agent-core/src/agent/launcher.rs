@@ -184,7 +184,7 @@ pub async fn launch<S: RunSink>(
         .build(&provider_id)
         .map_err(missing_provider)?;
     // capabilities_for resolves the context window per provider+model:
-    // per-model override → provider default → adapter-declared.
+    // per-model override → provider default → discovered → adapter-declared.
     let caps = services
         .providers
         .capabilities_for(&provider_id, &model)

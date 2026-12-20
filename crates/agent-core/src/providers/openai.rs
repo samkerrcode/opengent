@@ -243,6 +243,7 @@ pub fn parse_models(doc: &Value) -> Vec<(String, DiscoveredModel)> {
                 max_output_tokens: known_max_output(id),
                 vision: Some(accepts_images(id)),
                 reasoning: Some(is_reasoning_model(id)),
+                tools: None,
             };
             (id.to_owned(), details)
         })

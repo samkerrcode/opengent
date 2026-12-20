@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod common;
 pub mod fake;
 pub mod gemini;
+pub mod listing;
 pub mod openai;
 pub mod openai_compat;
 pub mod registry;
@@ -121,6 +122,23 @@ pub struct DiscoveredModel {
     pub vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    /// Whether the model accepts function tools. Only `Some(false)` changes anything: the
+    /// model is then offered no tools, which its server would reject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+}
+
+impl DiscoveredModel {
+    /// Each field from `self`, or from `fallback` where `self` leaves it unset.
+    pub fn or(&self, fallback: &DiscoveredModel) -> DiscoveredModel {
+        DiscoveredModel {
+            context_window: self.context_window.or(fallback.context_window),
+            max_output_tokens: self.max_output_tokens.or(fallback.max_output_tokens),
+            vision: self.vision.or(fallback.vision),
+            reasoning: self.reasoning.or(fallback.reasoning),
+            tools: self.tools.or(fallback.tools),
+        }
+    }
 }
 
 /// Result of model discovery. `models` is sorted; `details` carries whatever metadata the

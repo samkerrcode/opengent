@@ -275,3 +275,48 @@ data: [DONE]
     assert_eq!(c.text, "the answer");
     assert_eq!(c.done, Some(StopReason::EndTurn));
 }
+
+fn discovery_provider(origin: &str) -> OpenAiCompatProvider {
+    OpenAiCompatProvider::new(
+        OpenAiCompatConfig::new("t", format!("{origin}/v1")),
+        agent_core::http::client().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn llamacpp_discovery_reads_the_served_context_from_props() {
+    // The listing reports only the training context; `/props` has the slot's window.
+    let (origin, requests) = common::serve_many(vec![
+        r#"{"object":"list","data":[{"id":"Qwen3-8B-Q4_K_M.gguf","object":"model","owned_by":"llamacpp","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"meta":{"n_ctx_train":40960}}]}"#,
+        r#"{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"modalities":{"vision":false}}"#,
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    assert_eq!(d.models, ["Qwen3-8B-Q4_K_M.gguf"]);
+    let m = &d.details["Qwen3-8B-Q4_K_M.gguf"];
+    assert_eq!(
+        (m.context_window, m.vision, m.tools),
+        (Some(8192), Some(false), None)
+    );
+    let raw = requests.await.unwrap();
+    assert!(raw[1].starts_with("GET /props "), "{}", raw[1]);
+}
+
+#[tokio::test]
+async fn ollama_discovery_reads_tool_support_from_show() {
+    let (origin, requests) = common::serve_many(vec![
+        r#"{"object":"list","data":[{"id":"qwen3:8b","object":"model","owned_by":"library"},{"id":"gemma2:2b","object":"model","owned_by":"library"}]}"#,
+        r#"{"version":"0.12.0"}"#,
+        r#"{"capabilities":["completion"]}"#,
+        r#"{"capabilities":["completion","tools","thinking","vision"]}"#,
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    let flags = |m: &str| (d.details[m].tools, d.details[m].vision);
+    // Probed in sorted order: gemma2 first.
+    assert_eq!(flags("gemma2:2b"), (Some(false), Some(false)));
+    assert_eq!(flags("qwen3:8b"), (Some(true), Some(true)));
+    let raw = requests.await.unwrap();
+    assert!(raw[2].starts_with("POST /api/show "), "{}", raw[2]);
+    assert!(raw[2].contains(r#""model":"gemma2:2b""#), "{}", raw[2]);
+}

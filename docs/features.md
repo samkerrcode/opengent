@@ -24,7 +24,7 @@ Each feature is described the same way:
 | | [History & search](#history--search) | Chats saved locally, searchable, recovered after a crash |
 | [Models & providers](#models--providers) | [Provider types](#provider-types) | OpenAI, Google Gemini, Anthropic, xAI, any OpenAI-compatible server, Simulated |
 | | [Provider settings](#provider-settings) | Add, test and manage connections; keys go to the OS keychain |
-| | [Model list & hiding](#model-list--hiding) | Discovered models, per-model context windows, hide the ones you don't use |
+| | [Model list & hiding](#model-list--hiding) | Discovered models with their context windows and tool support, per-model overrides, hide the ones you don't use |
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
@@ -347,11 +347,31 @@ An API key is only needed for hosted gateways or servers started with one.
 **How it works.** Models are discovered from the server's `/models` list. Reasoning is shown
 when the server streams it (`reasoning_content` or `reasoning`).
 
+Each model's context window and tool support are read from what the server reports, where it
+reports them:
+
+| Server | Context window | Tool support |
+|---|---|---|
+| OpenRouter | The model's context length | Whether the model accepts tools |
+| Hugging Face router | The smallest window among the backends serving the model, or the pinned backend's for `model:provider` | Yes while any serving backend takes tools, or the pinned backend's |
+| vLLM | The served maximum (`--max-model-len`) | — |
+| llama.cpp, the Llama app | The window each request gets (`--ctx-size` per slot) | — |
+| LM Studio | The loaded model's window, else the model's maximum | — |
+| Ollama | — | Whether the model's template takes tools |
+
+A model reported as unable to call tools gets none in its chats, instead of a request the
+server would reject; the model picker marks it *no tools*. Values a server reports wrongly
+or implausibly (a window above 10M tokens, a number sent as text) are ignored. Discovery runs
+again each time the model picker opens, so the next reply uses a restarted server's new
+window.
+
 **Limits.** Capabilities vary by server: tool calling and image input depend on the model and
 on what the server implements. Servers that report no context window use your setting, or 8K.
-The app can't yet read the context a server actually serves (for llama.cpp, `--ctx-size`
-per slot); if your setting is larger, long replies are cut off — see
-[Conversations](#conversations).
+LM Studio loads a model on first use with its own context setting, which can be smaller than
+the model's maximum the app assumes before then; Ollama serves less context than its models
+support and doesn't report how much. For both, set a context window on the provider or the
+model, or long replies are cut off — see [Conversations](#conversations). A model reported
+as unable to call tools can't be given them.
 
 #### Simulated
 
@@ -404,7 +424,9 @@ model from the chat picker and the agent model dropdowns; set a per-model contex
 the default is wrong.
 
 **How it works.** The context window for a model is the first of: your per-model value → your
-provider-wide setting → the value the provider reports → 8K. Hiding is a listing preference,
+provider-wide setting → the value the provider reports → 8K. The model picker shows the
+window that applies next to each model (*128K*), and a model row's default choice names the
+reported window (*Reported · 128K*). Hiding is a listing preference,
 not a block: the model you currently have selected, and agents or schedules already using a
 hidden model, keep working. Hidden models survive a model refresh.
 

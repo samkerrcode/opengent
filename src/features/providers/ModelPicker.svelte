@@ -1,5 +1,6 @@
 <script lang="ts">
   import { providerStore } from "./provider-store.svelte";
+  import { callsTools, contextWindowFor, formatTokens } from "./models";
   import type { ProviderConfig } from "$lib/ipc/commands";
 
   let { onopenproviders }: { onopenproviders: () => void } = $props();
@@ -66,10 +67,13 @@
         <div class="group" role="presentation">{g.provider.name}</div>
         {#each g.models as m (m)}
           {@const sel = providerStore.active?.provider_id === g.provider.id && providerStore.active.model === m}
+          {@const ctx = contextWindowFor(g.provider, m)}
           <button type="button" class="opt" role="option" aria-selected={sel} onclick={() => choose(g.provider.id, m)}>
             <span class="dot {dotClass(g.provider, m)}" aria-hidden="true"></span>
             <span class="opt-name">{m}</span>
+            {#if !callsTools(g.provider, m)}<span class="tag" title="The provider reports that this model can't call tools, so it is offered none">no tools</span>{/if}
             {#if isVision(g.provider, m)}<span class="tag">vision</span>{/if}
+            {#if ctx}<span class="tag" title="Context window: {ctx.toLocaleString()} tokens">{formatTokens(ctx)}</span>{/if}
             {#if sel}<span class="check" aria-hidden="true">✓</span>{/if}
           </button>
         {/each}
@@ -173,6 +177,8 @@
   .tag {
     font-size: 11px;
     color: var(--fg-faint);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
   .check {
     color: var(--accent);

@@ -359,6 +359,7 @@ pub fn parse_models_page(doc: &Value) -> (Vec<(String, DiscoveredModel)>, Option
                             .map(|n| n.min(u32::MAX as u64) as u32),
                         vision: supported(m, "image_input"),
                         reasoning: supported(m, "thinking"),
+                        tools: None,
                     };
                     Some((id.to_owned(), details))
                 })
