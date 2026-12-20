@@ -307,9 +307,10 @@ fn builtin_section(b: &NativeBrief) -> String {
     );
     if b.search {
         s.push_str(
-            " To find text or files, use search_files, then read_file with `offset` for the \
-             lines around a hit. An attachment shown truncated is complete at its path: search \
-             it there.",
+            " To find text in files, use search_files with `pattern`, then read_file with \
+             `offset` for the lines around a hit; to find files of any type by name (videos, \
+             images), use search_files with `glob` alone, such as `*name*`. An attachment shown \
+             truncated is complete at its path: search it there.",
         );
     }
     if b.folders.is_empty() {
@@ -1513,10 +1514,11 @@ mod tests {
         };
         let on = tools_prompt(&[], Some(&brief(true, None)), false);
         assert!(
-            on.contains("use search_files, then read_file with `offset`"),
+            on.contains("use search_files with `pattern`, then read_file with `offset`"),
             "{on}"
         );
         assert!(on.contains("An attachment shown truncated is complete at its path"));
+        assert!(on.contains("use search_files with `glob` alone"), "{on}");
         assert!(
             !on.contains("Search with search_files"),
             "no commands to compare with"

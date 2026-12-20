@@ -607,7 +607,8 @@ works the same on macOS and Windows, with or without a sandbox, and while *Run c
 off.
 
 **How to use.** Ask in your own words: "where is `RunCoordinator` defined in @project?",
-"which of the attached logs mention a timeout?", "list every `Cargo.toml` in @project". The
+"which of the attached logs mention a timeout?", "list every `Cargo.toml` in @project", "find
+the riverfront videos in @GoPro". The
 model chooses what to search. A long attachment is only partly sent to the model (60,000
 characters), but its copy in `inputs/` is complete, so "find the section on pricing in the
 report I attached" works past that point too.
@@ -623,7 +624,9 @@ report I attached" works past that point too.
 - **File names**: a pattern such as `*.md` or `*.{ts,tsx}` matches a file's name in any
   folder; one with a `/`, such as `src/**/*.rs`, matches its path under the searched folder.
   Letter case is ignored on both platforms. Without text to find, the matching files are
-  listed (with their sizes) and not opened.
+  listed (with their sizes) and not opened, whatever their type: videos, images, archives.
+  A text search can't look inside those files, so it lists the ones whose names contain the
+  text instead (up to 20, with a count of the rest).
 - **What's searched**: the workspace unless the model names a file or folder. Folders are
   read in name order. Hidden entries (names starting with `.`, including `.git` folders and
   `.env` files) and anything `.gitignore` files exclude are left out unless the model names

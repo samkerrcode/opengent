@@ -49,6 +49,8 @@ const MAX_IGNORE_FILE_BYTES: u64 = 64 * 1024;
 /// Lines, or bytes, between cancellation and time checks while a file is scanned.
 const CHECK_EVERY: u64 = 256;
 const CHECK_BYTES: u64 = 1024 * 1024;
+/// Files listed whose contents couldn't be searched but whose names match `pattern`.
+const NAMES_SHOWN: usize = 20;
 /// Characters kept for the summary lines when the body's budget is set.
 const HEADER_RESERVE: usize = 500;
 
@@ -89,16 +91,16 @@ impl Limits {
 pub(crate) const TOOL: ToolDef = ToolDef {
     name: SEARCH_FILES,
     title: "Search files",
-    description: "Find text in files, or files by name, in the workspace or a granted folder. \
-        Skips hidden, binary and git-ignored files unless named in `path`. Line numbers fit \
-        read_file's `offset`.",
+    description: "Find text in files (`pattern`), or files of any type by name (`glob`), in the \
+        workspace or a granted folder. Skips hidden and git-ignored files unless named in \
+        `path`.",
     access: ToolAccess::ReadOnly,
     parameters: || {
         json!({
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "Text to find: literal unless `regex`, any case unless `case_sensitive`." },
-                "glob": { "type": "string", "description": "Only these files: a name (`*.{ts,tsx}`) or, with `/`, a path under `path` (`src/**/*.rs`). Alone, lists them." },
+                "glob": { "type": "string", "description": "Only these files: a name (`*report*`, `*.{mp4,mov}`) or, with `/`, a path under `path` (`src/**/*.rs`). Alone, lists them." },
                 "path": { "type": "string", "description": "File or folder; default the workspace root. Relative, or `@folder/...`." },
                 "regex": { "type": "boolean", "description": "Rust regex syntax." },
                 "case_sensitive": { "type": "boolean" },
@@ -473,6 +475,11 @@ struct Search<'a> {
     dropped: bool,
     /// A line was long enough to be searched in windows.
     windowed: bool,
+    /// Files whose contents couldn't be searched (binary, not UTF-8, too large, online
+    /// only) but whose names match `pattern`: how many, and the first few with their sizes.
+    /// A model looking for "riverfront videos" searches for the text first.
+    named: usize,
+    names: Vec<(String, u64)>,
     skipped: Skipped,
 }
 
@@ -505,6 +512,8 @@ impl<'a> Search<'a> {
             exhausted: false,
             dropped: false,
             windowed: false,
+            named: 0,
+            names: Vec::new(),
             skipped: Skipped::default(),
         }
     }
@@ -701,6 +710,7 @@ impl<'a> Search<'a> {
             }
             if online_only(&meta) {
                 self.skipped.online_only += 1;
+                self.not_text(&path, display_of(self.root, &path), meta.len());
                 continue;
             }
             self.file(&path, meta.len())?;
@@ -825,6 +835,7 @@ impl<'a> Search<'a> {
         let display = display_of(self.root, path);
         if len > self.limits.file_bytes {
             self.skipped.oversized += 1;
+            self.not_text(path, display, len);
             return Ok(());
         }
         if len > self.bytes_left {
@@ -837,13 +848,31 @@ impl<'a> Search<'a> {
             display,
         };
         match self.scan(&r)? {
-            Scan::Searched => {}
+            Scan::Searched => return Ok(()),
             Scan::Binary => self.skipped.binary += 1,
             Scan::NotUtf8 => self.skipped.not_utf8 += 1,
             Scan::TooLarge => self.skipped.oversized += 1,
-            Scan::Unreadable => self.skipped.unreadable += 1,
+            Scan::Unreadable => {
+                self.skipped.unreadable += 1;
+                return Ok(());
+            }
         }
+        self.not_text(path, r.display, len);
         Ok(())
+    }
+
+    /// A file whose contents can't be searched: noted if its name matches `pattern`.
+    fn not_text(&mut self, path: &Path, display: String, len: u64) {
+        let Some(regex) = self.query.pattern.as_ref() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if regex.is_match(name.as_ref()) {
+            self.named += 1;
+            if self.names.len() < NAMES_SHOWN {
+                self.names.push((display, len));
+            }
+        }
     }
 
     /// Searches one file line by line, never holding more than one line (and the context
@@ -1071,11 +1100,48 @@ impl<'a> Search<'a> {
                 size_text(self.limits.overlap as u64)
             ));
         }
+        if let Some(names) = self.names_block() {
+            out.push_str("\n\n");
+            out.push_str(&names);
+        }
         if !self.body.is_empty() {
             out.push_str("\n\n");
             out.push_str(&self.body);
         }
         out
+    }
+
+    /// The files whose contents couldn't be searched but whose names match `pattern`, in
+    /// what is left of the output budget.
+    fn names_block(&self) -> Option<String> {
+        if self.named == 0 {
+            return None;
+        }
+        let mut out = format!(
+            "{} that couldn't be searched as text (binary, too large or not UTF-8) {} `pattern` \
+             in {} name:",
+            count(self.named, "file", "files"),
+            if self.named == 1 { "matches" } else { "match" },
+            if self.named == 1 { "its" } else { "their" },
+        );
+        let room = self.budget.saturating_sub(self.body_chars + 2);
+        let mut shown = 0;
+        for (display, len) in &self.names {
+            let line = format!("\n{display} ({})", size_text(*len));
+            let n = line.chars().count();
+            if n > room.saturating_sub(out.chars().count()) {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+        }
+        if shown < self.named {
+            out.push_str(&format!(
+                "\n…and {} more: search with `glob` alone (`*name*`) to list files by name.",
+                self.named - shown
+            ));
+        }
+        Some(out)
     }
 
     /// Why the search is incomplete, if it is: the limit that stopped it. `Stop::Results`
@@ -1124,6 +1190,9 @@ impl<'a> Search<'a> {
                 _ => format!("{showing}{lines} in {} of {files} searched.", self.hits),
             }
         };
+        if self.hits == 0 && self.named > 0 && !self.dropped {
+            out.push_str(" Some file names match, though: see below.");
+        }
         if let Some(reason) = reason {
             out.push(' ');
             out.push_str(&self.incomplete(reason));
@@ -1352,6 +1421,67 @@ mod tests {
 
     fn first_line(out: &str) -> &str {
         out.lines().next().unwrap_or_default()
+    }
+
+    /// A text search can't read videos or other binary files, but their names are often what
+    /// was meant ("find the riverfront videos"): the result lists those whose names match.
+    #[test]
+    fn files_that_cant_be_read_as_text_are_listed_when_their_names_match() {
+        let t = tree();
+        write(
+            &t,
+            "ws/2021-02-07/Riverfront020721.mp4",
+            [b"\0\0\0 ftypmp42".as_slice(), &[0u8; 64]].concat(),
+        );
+        write(&t, "ws/2021-11-07/riverfront-11-7-21.MP4", [0u8; 32]);
+        write(&t, "ws/2021-11-07/GOPR0078.MP4", [0u8; 32]);
+        write(&t, "ws/notes.txt", "nothing here\n");
+        let out = search(&t, json!({ "pattern": "riverfront" })).unwrap();
+        assert!(
+            first_line(&out).contains("Some file names match, though: see below."),
+            "{out}"
+        );
+        assert!(
+            out.contains("2 files that couldn't be searched as text"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n2021-02-07/Riverfront020721.mp4 (76 B)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n2021-11-07/riverfront-11-7-21.MP4 (32 B)"),
+            "{out}"
+        );
+        assert!(!out.contains("GOPR0078"), "{out}");
+
+        // Text matches come first; matching names of unreadable files still show.
+        write(&t, "ws/plan.txt", "riverfront ride\n");
+        let out = search(&t, json!({ "pattern": "riverfront" })).unwrap();
+        assert!(!first_line(&out).contains("see below"), "{out}");
+        assert!(out.contains("plan.txt\n1: riverfront ride"), "{out}");
+        assert!(out.contains("Riverfront020721.mp4"), "{out}");
+
+        // A glob alone already lists them, any type, without opening them.
+        let out = search(&t, json!({ "glob": "*riverfront*" })).unwrap();
+        assert!(
+            first_line(&out).starts_with("2 of 6 files match `glob`."),
+            "{out}"
+        );
+
+        // More than fit: a count and how to list them all.
+        for i in 0..30 {
+            write(&t, &format!("ws/many/riverfront{i:02}.mp4"), [0u8; 8]);
+        }
+        let out = search(&t, json!({ "pattern": "riverfront", "path": "many" })).unwrap();
+        assert!(
+            out.contains("30 files that couldn't be searched as text"),
+            "{out}"
+        );
+        assert!(
+            out.contains("…and 10 more: search with `glob` alone"),
+            "{out}"
+        );
     }
 
     /// Bytes are charged as read from the file, buffered or not: files rejected while
