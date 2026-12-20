@@ -256,7 +256,8 @@ In every case:
 - **Export…** saves a canvas without running it: the webview sends only the chat and canvas
   ids, Rust reads the page from storage (refusing anything that isn't that chat's canvas) and
   writes it byte for byte to the path the native save dialog returns, which asks before
-  replacing a file. The webview never supplies the page or a path and never sees the path.
+  replacing a file. It goes through a temp file beside it, so a failed write leaves an
+  existing file unchanged. The webview never supplies the page or a path and never sees the path.
 - Provider traffic originates in Rust, never the webview. API keys live in the OS keychain.
   HTTPS is required for non-loopback endpoints unless the user explicitly opts out, and
   redirects are never followed.

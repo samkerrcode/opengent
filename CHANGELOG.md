@@ -19,7 +19,8 @@ under *Unreleased*.
 - **Chat**: **Export…** on a canvas card saves the page as an `.html` file through the
   system's save dialog, exactly as the model wrote it (#149). Before the first export the
   card explains that the saved page runs outside the app's sandbox when opened in a browser;
-  *Settings → Artifacts → Warn before exporting a canvas* brings the notice back.
+  *Settings → Artifacts → Warn before exporting a canvas* brings the notice back. Models are
+  now asked to declare UTF-8 in canvases, so exported pages show their text correctly.
 
 ### Changed
 

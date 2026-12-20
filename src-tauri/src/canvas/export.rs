@@ -3,6 +3,7 @@
 //! dialog returned. Nothing about tokens, isolation or the `artifact` scheme is involved:
 //! exporting runs nothing, so it works whether or not isolation is enforced.
 
+use std::io::{self, Write};
 use std::path::Path;
 
 use agent_core::artifacts::canvas::CANVAS_VERSION;
@@ -36,18 +37,64 @@ pub async fn load(db: &Db, chat: ChatId, artifact: ArtifactId) -> Result<Export,
     }
 }
 
-/// Writes the page exactly as stored. The path is the one the save dialog returned, which
-/// already asked before replacing a file, so it is used as given.
+/// Writes the page exactly as stored to the path the save dialog returned, used as given
+/// (the dialog already asked before replacing a file). The page goes to a temp file beside it
+/// first, and an existing file is replaced only once the whole page is on disk, so a failed
+/// export leaves it as it was. A replaced file keeps its permission bits on Unix; otherwise
+/// the file gets what the folder gives new files. A symlink at the path is replaced, not
+/// written through. The error is the OS's reason alone: the card says what failed.
 pub fn write(path: &Path, html: &str) -> Result<(), Error> {
-    std::fs::write(path, html.as_bytes())
-        .map_err(|e| Error::Io(format!("couldn't save the canvas: {e}")))
+    replace(path, html.as_bytes(), |_| Ok(())).map_err(|e| Error::Io(e.to_string()))
+}
+
+/// [`write`], with `before_swap` run on the finished temp file just before it replaces
+/// `path` (tests make it fail).
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    before_swap: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let not_a_file = || io::Error::new(io::ErrorKind::InvalidInput, "that isn't a file path");
+    let parent = path.parent().ok_or_else(not_a_file)?;
+    let name = path.file_name().ok_or_else(not_a_file)?.to_string_lossy();
+    let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    let mode = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o7777
+        });
+    let swapped = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        before_swap(&tmp)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    swapped
 }
 
 /// `<title>.html`, made safe as a file name on macOS and Windows: no path separators or
-/// characters either system refuses, no control or invisible characters (a bidi override
-/// could make the name read differently in the dialog), no leading dot (hidden on macOS) or
-/// trailing dot or space (dropped by Windows), not a Windows device name, and at most
-/// [`MAX_STEM_CHARS`] characters before the extension.
+/// characters either system refuses, no control characters or the common invisible format
+/// characters [`is_invisible`] lists (a bidi override could make the name read differently in
+/// the dialog), no leading dot (hidden on macOS) or trailing dot or space (dropped by
+/// Windows), not a Windows device name, and at most [`MAX_STEM_CHARS`] characters before the
+/// extension. A title that already ends in `.html` or `.htm` (any case) doesn't get a second
+/// extension. This is only the suggested name: the path the user picks is used as given.
 pub fn file_name(title: &str) -> String {
     let mut cleaned = String::with_capacity(title.len());
     let mut space = false;
@@ -66,19 +113,31 @@ pub fn file_name(title: &str) -> String {
         cleaned.push(if forbidden(c) { '-' } else { c });
     }
     let edge = |c: char| c == '.' || c.is_whitespace();
-    // Trimmed again after the cut, which can end the name on a space or dot.
-    let cut: String = cleaned
+    let mut stem = without_html_extension(cleaned.trim_end_matches(edge))
         .trim_matches(edge)
-        .chars()
-        .take(MAX_STEM_CHARS)
-        .collect();
-    let mut stem = cut.trim_end_matches(edge).to_owned();
-    if stem.is_empty() {
-        stem = FALLBACK_STEM.to_owned();
-    } else if is_device_name(&stem) {
+        .to_owned();
+    if is_device_name(&stem) {
         stem.insert(0, '_');
     }
-    format!("{stem}.html")
+    // Trimmed again after the cut, which can end the name on a space or dot.
+    let cut: String = stem.chars().take(MAX_STEM_CHARS).collect();
+    match cut.trim_end_matches(edge) {
+        "" => format!("{FALLBACK_STEM}.html"),
+        stem => format!("{stem}.html"),
+    }
+}
+
+/// `name` without one trailing `.html` or `.htm`, in any case.
+fn without_html_extension(name: &str) -> &str {
+    for ext in [".html", ".htm"] {
+        let Some(at) = name.len().checked_sub(ext.len()) else {
+            continue;
+        };
+        if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(ext) {
+            return &name[..at];
+        }
+    }
+    name
 }
 
 fn forbidden(c: char) -> bool {
@@ -146,11 +205,24 @@ mod tests {
     #[test]
     fn file_names_have_no_invisible_or_reordering_characters() {
         // A right-to-left override would make the rest of the name read backwards.
-        assert_eq!(file_name("Game\u{202E}exe.html"), "Gameexe.html.html");
+        assert_eq!(file_name("Game\u{202E}lmth.exe"), "Gamelmth.exe.html");
         assert_eq!(
             file_name("a\u{200B}b\u{2066}c\u{FEFF}d\u{00AD}e"),
             "abcde.html"
         );
+    }
+
+    #[test]
+    fn file_names_get_one_html_extension() {
+        assert_eq!(file_name("Calculator.html"), "Calculator.html");
+        assert_eq!(file_name("Demo.HTML"), "Demo.html");
+        assert_eq!(file_name("Game.htm"), "Game.html");
+        assert_eq!(file_name("Game.htm. "), "Game.html");
+        assert_eq!(file_name("page.html.html"), "page.html.html");
+        assert_eq!(file_name("Notes.htmlx"), "Notes.htmlx.html");
+        assert_eq!(file_name(".html"), "Canvas.html");
+        assert_eq!(file_name("CON.html"), "_CON.html");
+        assert_eq!(file_name("é.html"), "é.html");
     }
 
     #[test]
@@ -176,11 +248,23 @@ mod tests {
         );
         let wide = "é".repeat(MAX_STEM_CHARS * 2);
         assert_eq!(file_name(&wide).chars().count(), MAX_STEM_CHARS + 5);
+        // The device-name prefix counts towards the limit.
+        let device = format!("nul.{}", "z".repeat(MAX_STEM_CHARS));
+        let name = file_name(&device);
+        assert_eq!(name.chars().count(), MAX_STEM_CHARS + 5, "{name}");
+        assert!(name.starts_with("_nul."), "{name}");
     }
 
     #[test]
     fn file_names_are_stable_when_cleaned_again() {
-        for title in ["a/b", " .x. ", "CON", "Game\u{202E}exe", "\t\tTabs\t"] {
+        for title in [
+            "a/b",
+            " .x. ",
+            "CON",
+            "Game\u{202E}exe",
+            "\t\tTabs\t",
+            "x.htm",
+        ] {
             let once = file_name(title);
             let stem = once.strip_suffix(".html").unwrap();
             assert_eq!(file_name(stem), once, "{title:?}");
@@ -269,6 +353,63 @@ mod tests {
 
         let e = write(&dir.join("missing").join("page.html"), PAGE).expect_err("no such folder");
         assert!(matches!(e, Error::Io(_)), "{e}");
+        assert!(
+            !e.to_string().contains("canvas"),
+            "the card adds the context: {e}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_original_file() {
+        let dir = std::env::temp_dir().join(format!("og-canvas-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page.html");
+        std::fs::write(&path, "the page the user already had").unwrap();
+        let mut staged = None;
+        let e = replace(&path, PAGE.as_bytes(), |tmp| {
+            // The whole page is written before anything is replaced.
+            assert_eq!(std::fs::read(tmp).unwrap(), PAGE.as_bytes());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"the page the user already had"
+            );
+            staged = Some(tmp.to_path_buf());
+            Err(io::Error::other("the disk is full"))
+        })
+        .expect_err("failed");
+        assert_eq!(e.to_string(), "the disk is full");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"the page the user already had"
+        );
+        assert!(!staged.unwrap().exists(), "the temp file is removed");
+        assert_eq!(entries(&dir), ["page.html"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("og-canvas-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page.html");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write(&path, PAGE).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(entries(&dir), ["page.html"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

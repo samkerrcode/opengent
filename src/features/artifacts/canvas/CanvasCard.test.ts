@@ -156,6 +156,66 @@ describe("CanvasCard", () => {
     unmount(view);
   });
 
+  it("exports once while the notice choice is still being saved, however often it's clicked", async () => {
+    withExportWarning(true);
+    let saved: (v: unknown) => void = () => {};
+    updateSettings.mockImplementationOnce(() => new Promise((resolve) => (saved = resolve)));
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    notice(target)!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    noticeButton(target, "Export…")!.click();
+    await settle();
+    // The choice already shows as off, so these would export straight away if unguarded.
+    const exportButton = button(target, "Export…")!;
+    expect(exportButton.getAttribute("aria-disabled")).toBe("true");
+    exportButton.click();
+    exportButton.click();
+    await settle();
+    expect(exportCanvas).not.toHaveBeenCalled();
+
+    saved({ ...(settingsStore.settings as object) });
+    await settle();
+    expect(exportCanvas).toHaveBeenCalledTimes(1);
+    expect(exportButton.getAttribute("aria-disabled")).toBeNull();
+    unmount(view);
+  });
+
+  it("still exports when the notice choice can't be saved", async () => {
+    withExportWarning(true);
+    updateSettings.mockRejectedValueOnce("settings.json is read-only");
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    notice(target)!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    noticeButton(target, "Export…")!.click();
+    await settle();
+    expect(exportCanvas).toHaveBeenCalledTimes(1);
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    unmount(view);
+  });
+
+  it("describes the confirm button with the warning, separately for each card", async () => {
+    withExportWarning(true);
+    const one = card("a");
+    const two = card("b");
+    for (const { target } of [one, two]) {
+      button(target, "Export…")!.click();
+      await settle();
+    }
+    const ids = [one, two].map(({ target }) => {
+      const id = noticeButton(target, "Export…")!.getAttribute("aria-describedby")!;
+      const warning = document.getElementById(id);
+      expect(target.contains(warning)).toBe(true);
+      expect(warning?.textContent).toContain("runs outside the app's sandbox");
+      expect(warning?.textContent).toContain("Only open it if you trust its contents.");
+      return id;
+    });
+    expect(ids[0]).not.toBe(ids[1]);
+    unmount(one.view);
+    unmount(two.view);
+  });
+
   it("says why an export failed, and nothing when the dialog was cancelled", async () => {
     withExportWarning(false);
     exportCanvas.mockResolvedValueOnce(false).mockRejectedValueOnce("the disk is full");

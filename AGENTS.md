@@ -122,7 +122,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   are never logged (`CanvasToken`'s `Debug` is redacted). The main CSP's `frame-src` is per platform in
   `tauri.macos.conf.json` / `tauri.windows.conf.json` (a test checks the compiled config).
   `canvas::export` (`export_canvas`, the card's Export…) takes only chat + artifact ids, reads that chat's
-  `canvas.v1` from storage and writes it byte for byte to the path the native save dialog returns; it runs
+  `canvas.v1` from storage and writes it byte for byte (temp file + rename) to the path the native save dialog returns; it runs
   nothing, so it needs no isolation check. The card's notice before it is UI only
   (`settings.artifacts.warn_before_canvas_export`).
 - `src-tauri/src/harness` – the canvas isolation harness (#117), compiled only with the dev-only `isolation-harness`

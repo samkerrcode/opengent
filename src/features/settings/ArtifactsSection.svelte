@@ -20,14 +20,16 @@
     if (!artifactStore.status) void artifactStore.loadStatus();
   });
 
-  async function update(patch: SettingsPatch, setError: (e: string | null) => void) {
+  /** `affectsTools`: the change can alter which artifact tools are offered or how (not the
+   *  export notice), so the tool status and scope views are reloaded. */
+  async function update(patch: SettingsPatch, setError: (e: string | null) => void, affectsTools = true) {
     setError(null);
     try {
       await settingsStore.update(patch);
     } catch (e) {
       setError(describeError(e));
     }
-    await artifactStore.settingsChanged();
+    if (affectsTools) await artifactStore.settingsChanged();
   }
 
   const setPolicies = (tool_policies: Record<string, ToolPolicy>) =>
@@ -60,7 +62,7 @@
     {#if artifacts}
       <Switch
         checked={artifacts.warn_before_canvas_export}
-        onchange={(on) => update({ artifacts: { warn_before_canvas_export: on } }, (e) => (exportError = e))}
+        onchange={(on) => update({ artifacts: { warn_before_canvas_export: on } }, (e) => (exportError = e), false)}
         label="Warn before exporting a canvas"
       />
     {/if}

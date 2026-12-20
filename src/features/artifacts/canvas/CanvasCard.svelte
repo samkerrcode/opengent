@@ -27,6 +27,7 @@
   import { sourceView } from "./source";
 
   let { chatId, ref }: { chatId: string; ref: ArtifactRef } = $props();
+  const uid = $props.id();
 
   let tab = $state<"preview" | "source">("preview");
   let error = $state<string | null>(null);
@@ -116,17 +117,19 @@
     exportButton?.focus();
   }
 
-  async function confirmExport() {
+  function confirmExport() {
     const remember = dontWarnAgain;
     closeNotice();
-    // Best effort: if it isn't stored, the notice just shows again next time.
-    if (remember) await settingsStore.update({ artifacts: { warn_before_canvas_export: false } }).catch(() => {});
-    await exportCanvas();
+    void exportCanvas(remember);
   }
 
-  async function exportCanvas() {
+  /** The whole export, guarded as one: saving the notice choice, then the dialog. */
+  async function exportCanvas(remember = false) {
+    if (exporting) return;
     exporting = true;
     try {
+      // Best effort: if it isn't stored, the notice just shows again next time.
+      if (remember) await settingsStore.update({ artifacts: { warn_before_canvas_export: false } }).catch(() => {});
       await commands.exportCanvas(chatId, ref.id);
     } catch (e) {
       exportError = describeError(e);
@@ -219,17 +222,27 @@
 
   {#if confirming}
     <div class="notice" role="group" aria-label="Before you export" bind:this={notice}>
-      <p>
-        <strong>The saved page runs outside the app's sandbox.</strong> Opened in a browser, it can do
-        what any website can: use the internet, load scripts from other sites, open windows and keep
-        data. Only open it if you trust what the page does.
-      </p>
+      <div id="{uid}-warning">
+        <p><strong>The exported page runs outside the app's sandbox.</strong></p>
+        <p>
+          When opened in a browser, it can access the internet, load external scripts, open windows and
+          store data. Only open it if you trust its contents.
+        </p>
+      </div>
       <label class="check">
         <input type="checkbox" bind:checked={dontWarnAgain} />
         Don't show this again
       </label>
       <div class="actions">
-        <button type="button" class="btn-sm btn-primary" bind:this={noticeButton} onclick={confirmExport}>Export…</button>
+        <button
+          type="button"
+          class="btn-sm btn-primary"
+          bind:this={noticeButton}
+          aria-describedby="{uid}-warning"
+          onclick={confirmExport}
+        >
+          Export…
+        </button>
         <button type="button" class="btn-sm btn-ghost" onclick={closeNotice}>Cancel</button>
       </div>
     </div>
@@ -404,6 +417,9 @@
   .notice p {
     margin: 0;
     color: var(--fg-muted);
+  }
+  .notice p + p {
+    margin-top: 4px;
   }
   .notice strong {
     color: var(--fg);

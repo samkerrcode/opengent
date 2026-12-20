@@ -1192,8 +1192,9 @@ its title; the page itself is never printed.
 
 Exporting runs nothing: the app reads the page from the chat and writes it exactly as the
 model wrote it to the place you chose in the system's save dialog, which asks before
-replacing a file. Characters a file name can't have are replaced, and long titles are
-shortened. Opened in a browser, the saved file is an ordinary web page: it can use the
+replacing a file. An existing file is replaced only once the new one is completely saved,
+so an export that fails (a full disk, for example) leaves it as it was. Characters a file
+name can't have are replaced, and long titles are shortened. Opened in a browser, the saved file is an ordinary web page: it can use the
 internet, load scripts and other files from any site, open windows and keep data, like any
 website, and none of the protections above apply. Only open pages you trust.
 
@@ -1212,8 +1213,9 @@ Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't
 the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters, or
 so dense with tags that highlighting would hold up the app, are shown in Source without
 highlighting. Models that don't support tool calls can't make
-canvases. An exported page that doesn't declare its character set (`<meta charset="utf-8">`)
-may show accented letters and symbols wrongly in a browser; the app saves it unchanged.
+canvases. Models are asked to declare the page's character set (`<meta charset="utf-8">`),
+but one may not; an exported page without it may show accented letters and symbols wrongly
+in a browser. The app saves the page unchanged.
 
 ### Connections
 
