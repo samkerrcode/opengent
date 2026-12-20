@@ -629,9 +629,11 @@ report I attached" works past that point too.
   `.env` files) and anything `.gitignore` files exclude are left out unless the model names
   them as the path; the model can also include git-ignored files explicitly. Only
   `.gitignore` files inside the workspace or the granted folder count: none above a granted
-  folder, and no global excludes file. Symlinks and Windows junctions are never followed;
-  OneDrive folders are searched, but files kept only online are skipped rather than
-  downloaded. Binary files, files that aren't UTF-8 (including UTF-16, which Windows
+  folder, and no global excludes file. A folder search never follows symlinks or Windows
+  junctions; a path the model names may lead through one only to somewhere inside the same
+  workspace or granted folder, as with `read_file`. OneDrive folders are searched, but files
+  kept only online are skipped rather than downloaded (named directly, they get an error
+  asking to make them available on this computer). Binary files, files that aren't UTF-8 (including UTF-16, which Windows
   PowerShell 5.1 writes by default) and files over 16 MiB are skipped; named directly, they
   get the same error as with `read_file`.
 - **Results** start with a summary line that says how much was found and whether the search
@@ -649,7 +651,9 @@ own, it takes the stricter of theirs:
 - **In an agent**, the stricter of the agent's own *Read file* and *List files* permissions,
   so an agent saved before this tool existed searches the way it reads and lists files, also
   on a schedule, where nobody is there to approve a call. An agent whose *New tools* is *Off*
-  doesn't get it until you turn it on.
+  doesn't get it until you turn it on. An agent whose permissions are copied after this tool
+  exists (a new agent, or a connection turned off and on again in one) gets a *Search files*
+  permission of its own like every other tool, so this applies only to agents without one.
 
 Give *Search files* a permission of its own to set it apart. A tool disabled in Settings stays
 off everywhere, as always.
@@ -667,9 +671,11 @@ off everywhere, as always.
 
 Matching is one line at a time: a pattern can't span lines. A line longer than 1 MiB (minified
 code, for instance) is searched 1 MiB at a time, so the time limit holds inside it; there, a
-match longer than 64 KiB can be missed. Only the first 8 KiB of a file are checked for binary
+regular-expression match longer than 64 KiB can be missed, and the result says so. Only the first 8 KiB of a file are checked for binary
 content, so a mostly-text file with a NUL byte further on can show a few matches before the
-search reaches it. A `.gitignore` file over 64 KiB is ignored. Results come in the same order
+search reaches it. A `.gitignore` file over 64 KiB is ignored; the ones read count towards
+the 64 MiB, and when too little is left to read one, the search stops there rather than
+leave its rules out. Results come in the same order
 every time for a complete search; when the folder-entry limit stops one, which entries were
 read depends on the file system. PDF text isn't searched. A search doesn't cover granted
 folders unless the model names one, and it searches one file or folder per call.

@@ -19,7 +19,7 @@ under *Unreleased*.
 - **Tools**: `search_files`, a read-only native tool that finds text in files, or files by
   name, in the chat's workspace and granted folders (#123). It works without commands, the
   same on macOS and Windows, skips hidden, binary and git-ignored files unless named, and says
-  when a search was cut short. A passage past the 60,000 characters of a long attachment the
+  when a search was cut short (by results, output, files read, folder entries or time). A passage past the 60,000 characters of a long attachment the
   model is sent can now be found in its workspace copy. Until you give it a permission of its
   own, it takes the stricter of *Read file*'s and *List files*' in Settings and agents, and in a
   chat their choices can only make it stricter; an agent whose *New tools* is *Off* doesn't

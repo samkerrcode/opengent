@@ -138,7 +138,7 @@ pub(crate) fn run_with(
     if meta.is_dir() {
         search.walk(&r)?;
     } else if meta.is_file() {
-        search.one_file(&r, meta.len())?;
+        search.one_file(&r, &meta)?;
     } else {
         return Err(format!("`{}` is not a file or folder", r.display));
     }
@@ -158,6 +158,9 @@ enum Mode {
 struct Query {
     /// `None`: list the files `glob` matches, without opening them.
     pattern: Option<Regex>,
+    /// `pattern` is a regular expression (a literal one can't be long enough to be missed
+    /// across windows).
+    regex: bool,
     glob: Option<NameGlob>,
     path: String,
     mode: Mode,
@@ -266,6 +269,7 @@ fn parse(args: &Value) -> PathResult<Query> {
         pattern: pattern
             .map(|p| compile(p, regex, case_sensitive))
             .transpose()?,
+        regex,
         glob: glob.map(NameGlob::new).transpose()?,
         path: string_arg(args, "path")?.unwrap_or("").to_owned(),
         mode,
@@ -467,6 +471,8 @@ struct Search<'a> {
     exhausted: bool,
     /// A match was found that didn't fit in the output.
     dropped: bool,
+    /// A line was long enough to be searched in windows.
+    windowed: bool,
     skipped: Skipped,
 }
 
@@ -498,6 +504,7 @@ impl<'a> Search<'a> {
             stop: None,
             exhausted: false,
             dropped: false,
+            windowed: false,
             skipped: Skipped::default(),
         }
     }
@@ -555,8 +562,9 @@ impl<'a> Search<'a> {
     }
 
     /// Searches the file `path` names.
-    fn one_file(&mut self, r: &Resolved<'_>, len: u64) -> PathResult<()> {
+    fn one_file(&mut self, r: &Resolved<'_>, meta: &std::fs::Metadata) -> PathResult<()> {
         self.single = true;
+        let len = meta.len();
         let name = r
             .path
             .file_name()
@@ -574,6 +582,14 @@ impl<'a> Search<'a> {
             self.files += 1;
             self.list(&r.display, len);
             return Ok(());
+        }
+        if online_only(meta) {
+            // Reading it would download it; listing it (above) doesn't.
+            return Err(format!(
+                "`{}` is kept online only (a OneDrive or other cloud file); make it available \
+                 on this computer to search it",
+                r.display
+            ));
         }
         let limit = self.limits.file_bytes;
         let too_large = |len: u64| {
@@ -611,13 +627,19 @@ impl<'a> Search<'a> {
                 .unwrap_or(Path::new(""));
             let mut dir = self.root.path.clone();
             for part in rel.components() {
-                if let Some(rules) = self.load_ignore(&dir) {
+                if let Some(rules) = self.load_ignore(&dir)? {
                     outer.push((dir.clone(), rules));
+                }
+                if self.stop.is_some() {
+                    return Ok(());
                 }
                 dir.push(part);
             }
         }
         let Some(first) = self.open_dir(&start.path)? else {
+            if self.stop.is_some() {
+                return Ok(());
+            }
             return Err(format!("`{}` can't be read", start.display));
         };
         let mut stack = vec![first];
@@ -698,8 +720,12 @@ impl<'a> Search<'a> {
             return Ok(None);
         };
         let mut entries = Vec::new();
-        for entry in read {
+        for (i, entry) in read.enumerate() {
             check_cancel(self.cancel)?;
+            if (i as u64).is_multiple_of(CHECK_EVERY) && self.out_of_time() {
+                self.stop = Some(Stop::Time);
+                return Ok(None);
+            }
             if self.entries_left == 0 {
                 self.exhausted = true;
                 break;
@@ -722,7 +748,7 @@ impl<'a> Search<'a> {
         let ignore = if self.query.include_ignored {
             None
         } else {
-            self.load_ignore(dir)
+            self.load_ignore(dir)?
         };
         Ok(Some(Frame {
             dir: dir.to_path_buf(),
@@ -734,36 +760,64 @@ impl<'a> Search<'a> {
     /// The rules of `dir/.gitignore`, read through the same checks as any file in the root
     /// and counted in the bytes read. Case is ignored, as git does by default on macOS and
     /// Windows.
-    fn load_ignore(&mut self, dir: &Path) -> Option<Gitignore> {
+    ///
+    /// A `.gitignore` over `MAX_IGNORE_FILE_BYTES` is left out, as documented; one within it
+    /// is read whole or the search stops (`Stop::Bytes`, `Stop::Time`): its rules never go
+    /// missing because earlier files used the budget.
+    fn load_ignore(&mut self, dir: &Path) -> PathResult<Option<Gitignore>> {
+        check_cancel(self.cancel)?;
+        if self.out_of_time() {
+            self.stop = Some(Stop::Time);
+            return Ok(None);
+        }
         let path = dir.join(".gitignore");
-        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Ok(None);
+        };
         if !meta.is_file()
             || is_link(&meta)
             || online_only(&meta)
-            || meta.len() > MAX_IGNORE_FILE_BYTES.min(self.bytes_left)
+            || meta.len() > MAX_IGNORE_FILE_BYTES
         {
-            return None;
+            return Ok(None);
+        }
+        let cap = MAX_IGNORE_FILE_BYTES.min(self.bytes_left);
+        if meta.len() > cap {
+            self.stop = Some(Stop::Bytes);
+            return Ok(None);
         }
         let r = Resolved {
             root: self.root,
             path,
             display: String::new(),
         };
+        let Ok(file) = open_read(&r) else {
+            return Ok(None);
+        };
         let mut bytes = Vec::new();
-        open_read(&r)
-            .ok()?
-            .take(MAX_IGNORE_FILE_BYTES)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        let read = file.take(cap + 1).read_to_end(&mut bytes);
         self.bytes_left = self.bytes_left.saturating_sub(bytes.len() as u64);
+        if read.is_err() {
+            return Ok(None);
+        }
+        if bytes.len() as u64 > cap {
+            // It grew after the check: over the size cap it is left out, over the budget the
+            // search stops.
+            if cap < MAX_IGNORE_FILE_BYTES {
+                self.stop = Some(Stop::Bytes);
+            }
+            return Ok(None);
+        }
         let text = String::from_utf8_lossy(&bytes);
         let mut rules = GitignoreBuilder::new(dir);
-        rules.case_insensitive(true).ok()?;
+        if rules.case_insensitive(true).is_err() {
+            return Ok(None);
+        }
         for line in text.trim_start_matches('\u{feff}').lines() {
             // Git skips a pattern it can't read; so does this.
             let _ = rules.add_line(None, line);
         }
-        rules.build().ok().filter(|r| !r.is_empty())
+        Ok(rules.build().ok().filter(|r| !r.is_empty()))
     }
 
     /// A file the walk reached (past the glob) to search.
@@ -795,7 +849,8 @@ impl<'a> Search<'a> {
     /// Searches one file line by line, never holding more than one line (and the context
     /// before it). Results are added only once the file is known to be text.
     fn scan(&mut self, r: &Resolved<'_>) -> PathResult<Scan> {
-        let Some(regex) = self.query.pattern.as_ref() else {
+        let query = self.query;
+        let Some(regex) = query.pattern.as_ref() else {
             return Ok(Scan::Searched);
         };
         let Ok(file) = open_read(r) else {
@@ -812,6 +867,21 @@ impl<'a> Search<'a> {
             return Ok(Scan::Searched);
         }
         let mut reader = BufReader::with_capacity(64 * 1024, file.take(len));
+        let outcome = self.scan_lines(r, regex, &mut reader);
+        // Everything taken from the file, buffered or not and however the scan ended: the
+        // `take` above is what reads it, so what it has left says what was read.
+        let taken = len - reader.get_ref().limit();
+        self.bytes_left = self.bytes_left.saturating_sub(taken);
+        outcome
+    }
+
+    /// `scan` from the first byte: sniffing, then line by line.
+    fn scan_lines(
+        &mut self,
+        r: &Resolved<'_>,
+        regex: &Regex,
+        reader: &mut BufReader<std::io::Take<std::fs::File>>,
+    ) -> PathResult<Scan> {
         let Ok(head) = reader.fill_buf() else {
             return Ok(Scan::Unreadable);
         };
@@ -869,6 +939,7 @@ impl<'a> Search<'a> {
                 break Scan::NotUtf8;
             };
             let line = text.trim_end_matches(['\n', '\r']);
+            self.windowed |= line.len() > self.limits.window;
             let hit = match find(regex, line, self.limits.window, self.limits.overlap, more)? {
                 Found::Hit(start, end) => Some((start, end)),
                 Found::None => None,
@@ -953,7 +1024,6 @@ impl<'a> Search<'a> {
                 None => {}
             }
         };
-        self.bytes_left = self.bytes_left.saturating_sub(read);
         if !matches!(outcome, Scan::Searched) {
             return Ok(outcome);
         }
@@ -993,6 +1063,14 @@ impl<'a> Search<'a> {
             out.push('\n');
             out.push_str(&line);
         }
+        if self.windowed && self.query.regex {
+            out.push_str(&format!(
+                "\nLines over {} were searched in overlapping sections: a match longer than {} \
+                 can be missed there.",
+                size_text(self.limits.window as u64),
+                size_text(self.limits.overlap as u64)
+            ));
+        }
         if !self.body.is_empty() {
             out.push_str("\n\n");
             out.push_str(&self.body);
@@ -1000,16 +1078,11 @@ impl<'a> Search<'a> {
         out
     }
 
-    /// Why the search is incomplete, if it is. A search that had all its results and was
-    /// then stopped while looking for one more reports the result limit.
+    /// Why the search is incomplete, if it is: the limit that stopped it. `Stop::Results`
+    /// only once one more result was found, so a search that had all its results and then
+    /// ran out of time looking for another says so, not "raise `max_results`".
     fn reason(&self) -> Option<Stop> {
-        match (self.stop, self.exhausted) {
-            (Some(Stop::Output), _) => Some(Stop::Output),
-            (Some(_), _) | (None, true) if self.full() => Some(Stop::Results),
-            (Some(stop), _) => Some(stop),
-            (None, true) => Some(Stop::Entries),
-            (None, false) => None,
-        }
+        self.stop.or(self.exhausted.then_some(Stop::Entries))
     }
 
     fn summary(&self, shown: &str) -> String {
@@ -1281,6 +1354,130 @@ mod tests {
         out.lines().next().unwrap_or_default()
     }
 
+    /// Bytes are charged as read from the file, buffered or not: files rejected while
+    /// sniffed, and files left after their first match, use the budget too.
+    #[test]
+    fn the_byte_budget_counts_everything_read() {
+        let t = tree();
+        for i in 0..10 {
+            write(
+                &t,
+                &format!("ws/bin/{i}.dat"),
+                [b"\0".as_slice(), &[b'x'; 10_239]].concat(),
+            );
+            write(
+                &t,
+                &format!("ws/u16/{i}.txt"),
+                [[0xFF, 0xFE].as_slice(), &[b'x'; 10_238]].concat(),
+            );
+            write(
+                &t,
+                &format!("ws/hit/{i}.txt"),
+                format!("needle\n{}\n", "x".repeat(10_232)),
+            );
+        }
+        let mut limits = Limits::DEFAULT;
+        limits.bytes = 50 * 1024;
+        for (path, mode) in [
+            ("bin", "content"),
+            ("u16", "content"),
+            ("hit", "files_with_matches"),
+        ] {
+            let out = limited(
+                &t,
+                json!({ "pattern": "needle", "path": path, "output_mode": mode }),
+                limits,
+            );
+            assert!(
+                first_line(&out).contains("stopped after reading 50.0 KB"),
+                "{path}: {out}"
+            );
+        }
+        let out = limited(
+            &t,
+            json!({ "pattern": "needle", "path": "hit", "output_mode": "files_with_matches" }),
+            limits,
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.ends_with(".txt")).count(),
+            5,
+            "{out}"
+        );
+    }
+
+    /// A `.gitignore` within the size cap that the remaining budget can't cover stops the
+    /// search: its rules aren't dropped while the files they exclude are searched.
+    #[test]
+    fn an_exhausted_budget_stops_before_dropping_gitignore_rules() {
+        let t = tree();
+        write(&t, "ws/a.txt", format!("needle{}\n", "a".repeat(993)));
+        write(&t, "ws/b/.gitignore", "secret.txt\n");
+        write(&t, "ws/b/secret.txt", "needle");
+        let mut limits = Limits::DEFAULT;
+        limits.bytes = 1_000 + 8;
+        let out = limited(&t, json!({ "pattern": "needle" }), limits);
+        assert!(!out.contains("secret.txt"), "{out}");
+        assert!(first_line(&out).contains("stopped after reading"), "{out}");
+        limits.bytes = 1_000 + 11 + 6;
+        let out = limited(&t, json!({ "pattern": "needle" }), limits);
+        assert!(!out.contains("secret.txt\n1:"), "{out}");
+        assert!(out.contains("1 git-ignored"), "{out}");
+    }
+
+    #[test]
+    fn regex_results_say_when_long_lines_were_searched_in_sections() {
+        let t = tree();
+        write(&t, "ws/long.txt", format!("{}needle\n", "a".repeat(5_000)));
+        let mut limits = Limits::DEFAULT;
+        limits.window = 1024;
+        limits.overlap = 64;
+        let note = "searched in overlapping sections: a match longer than 64 B can be missed";
+        let out = limited(&t, json!({ "pattern": "ne+dle", "regex": true }), limits);
+        assert!(out.contains(note), "{out}");
+        assert!(out.contains("1: …"), "{out}");
+        let out = limited(&t, json!({ "pattern": "needle" }), limits);
+        assert!(!out.contains("overlapping sections"), "literal: {out}");
+        let out = limited(
+            &t,
+            json!({ "pattern": "ne+dle", "regex": true }),
+            Limits::DEFAULT,
+        );
+        assert!(!out.contains("overlapping sections"), "short lines: {out}");
+    }
+
+    /// Windows: a file kept online only isn't opened (that would download it), whether the
+    /// walk reaches it or `path` names it; listing it by name doesn't open it.
+    #[cfg(windows)]
+    #[test]
+    fn online_only_files_are_not_opened() {
+        use std::os::windows::fs::MetadataExt;
+        let t = tree();
+        write(&t, "ws/cloud.txt", "needle\n");
+        let path = t.base.join("ws/cloud.txt");
+        let set = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(&path)
+            .status();
+        let offline = std::fs::metadata(&path).unwrap().file_attributes() & 0x1000 != 0;
+        if !set.is_ok_and(|s| s.success()) || !offline {
+            eprintln!("skipped: attrib +O didn't mark the file offline here");
+            return;
+        }
+        let out = search(&t, json!({ "pattern": "needle" })).unwrap();
+        assert!(
+            out.contains("1 online-only") && !out.contains("cloud.txt\n1:"),
+            "{out}"
+        );
+        let err = search(&t, json!({ "pattern": "needle", "path": "cloud.txt" })).unwrap_err();
+        assert!(err.contains("kept online only"), "{err}");
+        let out = search(&t, json!({ "glob": "cloud.txt" })).unwrap();
+        assert!(out.contains("cloud.txt (7 B)"), "{out}");
+        let _ = std::process::Command::new("attrib")
+            .arg("-O")
+            .arg(&path)
+            .status();
+    }
+
     /// Windows' search of a long line finds what a whole-line search does, sees the line's
     /// real ends and word boundaries at a window's edge, and stops when told to.
     #[test]
@@ -1340,7 +1537,9 @@ mod tests {
     }
 
     /// A pattern that is slow on every byte, against one multi-megabyte line: the time limit
-    /// still holds, because the line is searched a window at a time.
+    /// still holds, because the line is searched a window at a time. (Whether the limit is
+    /// asked between windows is `long_lines_are_searched_in_windows_that_see_the_whole_line`;
+    /// a faster engine may finish here first, which is fine.)
     #[test]
     fn time_limit_holds_inside_one_long_line() {
         let t = tree();
@@ -1369,7 +1568,12 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert!(first_line(&out).contains("stopped after 0.2 s"), "{out}");
+        let first = first_line(&out);
+        assert!(
+            first.contains("stopped after 0.2 s") || first == "No matches in `min.js`.",
+            "{out}"
+        );
+        assert!(out.contains("searched in overlapping sections"), "{out}");
     }
 
     #[test]
@@ -1387,14 +1591,16 @@ mod tests {
         limits.overlap = 64;
         let out = limited(
             &t,
-            json!({ "pattern": "needle", "path": "c.txt", "output_mode": "count" }),
+            json!({ "pattern": "needle", "path": "c.txt", "output_mode": "count", "max_results": 1 }),
             limits,
         );
         assert!(
             out.contains("c.txt: at least 1 (stopped in this file)"),
             "{out}"
         );
-        assert!(first_line(&out).contains("Incomplete"), "{out}");
+        // Full at max_results, but time stopped it: no "raise `max_results`".
+        assert!(first_line(&out).contains("stopped after 0 s"), "{out}");
+        assert!(!out.contains("max_results"), "{out}");
 
         // Context lines that don't fit are dropped before the match is.
         let ctx = "c".repeat(120);
