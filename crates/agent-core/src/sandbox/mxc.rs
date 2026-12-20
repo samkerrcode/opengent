@@ -531,12 +531,10 @@ fn start(
         "command sandbox: planned"
     );
     // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
-    // on the relay's port or profile name. The request spawned is checked again below, so
-    // a later SDK that reads them can't run it in a weaker tier.
-    let stand_in = relay.as_ref().map(|_| Peer {
-        port: 1,
-        profile: "opengent.commandrelay.check".into(),
-    });
+    // on the relay's port or profile name (a live test checks it after an SDK bump). The
+    // request spawned is checked again below, so a later SDK that reads them can't run it
+    // in a weaker tier.
+    let stand_in = relay.as_ref().map(|_| Peer::stand_in());
     let checking = Instant::now();
     check(&request(&launch, &paths, stand_in.as_ref())?)?;
     tracing::debug!(
@@ -760,6 +758,16 @@ fn check(request: &v1::ContainerRequest) -> Result<(), String> {
 struct Peer {
     port: u16,
     profile: String,
+}
+
+impl Peer {
+    /// The relay a proxied request is first checked with, before its own has started.
+    fn stand_in() -> Self {
+        Self {
+            port: 1,
+            profile: "opengent.commandrelay.check".into(),
+        }
+    }
 }
 
 /// The request for `launch` under `paths`: no clipboard or input injection, exactly
@@ -2437,6 +2445,66 @@ mod tests {
         );
         drop((first, second, third));
         relay::discard_spare();
+    }
+
+    /// The early check's stand-in relay gets the verdict the real relay's request gets (what
+    /// [`check`] reads: tier, ACL changes, error), and that verdict is one `check` accepts: a
+    /// BaseContainer without ACL changes or an error. With `mxc-sdk` 1.0.1 neither the
+    /// relay's port nor its profile changes it. If a later SDK makes them matter, this
+    /// fails: proxied commands are then refused early when the real request would run, or
+    /// refused only after waiting for their relay. The second check keeps them from
+    /// running in a weaker tier either way. Warnings aren't compared (`check` ignores them);
+    /// they're shown if it fails.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_the_stand_in_relay_is_checked_like_a_real_one() {
+        let support = host().unwrap();
+        let h = Host::new();
+        let proxy_port = 9;
+        let mut policy = h.policy();
+        policy.network = Network::Proxy { port: proxy_port };
+        let mut launch = shell_launch(
+            "'ok'",
+            &ShellDirs {
+                cwd: h.workspace.clone(),
+                home: h.workspace.join(".home"),
+                tmp: h.workspace.join(".tmp"),
+            },
+            |name| std::env::var_os(name),
+        );
+        // As `Sandbox::run` sets them, pointed at the proxy.
+        for (name, value) in proxy_env(&format!("http://127.0.0.1:{proxy_port}")) {
+            launch.env.insert(name.into(), value.into());
+        }
+        let paths = Paths::plan(&policy, &[], None, support, &RealDisk).unwrap();
+        let verdict = |launch: &Launch, peer: &Peer| {
+            let out = v1::probe(Some(&request(launch, &paths, Some(peer)).unwrap())).unwrap();
+            (
+                (out.tier, out.needs_dacl_augmentation, out.error),
+                out.warnings,
+            )
+        };
+
+        let (early, early_warnings) = verdict(&launch, &Peer::stand_in());
+        let relay = Relay::start().unwrap();
+        let peer = Peer {
+            port: relay.port(),
+            profile: relay.profile().to_owned(),
+        };
+        // As `start` changes the request once the relay is there.
+        point_proxy_at(&mut launch.env, proxy_port, peer.port);
+        let (real, real_warnings) = verdict(&launch, &peer);
+        drop(relay);
+        assert_eq!(
+            early, real,
+            "the stand-in's verdict differs from the relay's (warnings: stand-in \
+             {early_warnings:?}, relay {real_warnings:?})"
+        );
+        assert_eq!(
+            real,
+            (Some(BASE_CONTAINER), Some(false), None),
+            "not a verdict `check` accepts (warnings: {real_warnings:?})"
+        );
     }
 
     /// Git's install folder (the one holding `cmd\git.exe`), which commands may read.

@@ -76,6 +76,11 @@ Prerequisites and commands are in the [README](README.md#build-from-source). In 
   run the [canvas isolation harness](scripts/dev/isolation-harness/README.md) on macOS and
   Windows and post the summary in the PR. A bump can switch canvases to source-only or reopen
   a channel a canvas could leave through.
+- If you bump `mxc-sdk`, run the checks in
+  [After an `mxc-sdk` bump](docs/releasing.md#after-an-mxc-sdk-bump) on Windows 11 24H2 or
+  later and record the Windows build and the results in the PR. The Windows sandbox's tier
+  and its network isolation rest on undocumented SDK and OS behaviour that no default test
+  covers.
 - Keep PRs focused: one issue per PR.
 
 ## Conventions
