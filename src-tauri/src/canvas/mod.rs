@@ -2,8 +2,10 @@
 //! scheme that serves them ([`scheme`]) and the tokens that say which frame may load which
 //! canvas ([`tokens`]). The UI asks for a token with `mint_canvas_token` when the user starts
 //! a canvas, uses the returned URL as the sandboxed frame's `src`, and revokes the token with
-//! `revoke_canvas_token` on Stop or unmount.
+//! `revoke_canvas_token` on Stop or unmount. Exporting a canvas as a file ([`export`])
+//! runs nothing and needs none of that.
 
+pub mod export;
 mod scheme;
 mod tokens;
 

@@ -16,6 +16,11 @@ under *Unreleased*.
 
 ### Added
 
+- **Chat**: **Export…** on a canvas card saves the page as an `.html` file through the
+  system's save dialog, exactly as the model wrote it (#149). Before the first export the
+  card explains that the saved page runs outside the app's sandbox when opened in a browser;
+  *Settings → Artifacts → Warn before exporting a canvas* brings the notice back. Models are
+  now asked to declare UTF-8 in canvases, so exported pages show their text correctly.
 - **Commands**: Git commits made by commands no longer fail with *Author identity unknown*.
   They are committed by OpenGent, so you can tell them apart in `git log`, and authored by
   the repository's own identity, OpenGent, or a name and email you choose under *Settings →
