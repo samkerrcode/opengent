@@ -457,7 +457,14 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
                     _ => Ok(()),
                 });
         if let Err(e) = resumed {
-            let _ = TerminateProcess(HANDLE(process.as_raw_handle()), 1);
+            // Ending another process is asynchronous: wait, as `Relay`'s drop does, so the
+            // profile isn't deleted under it.
+            match TerminateProcess(HANDLE(process.as_raw_handle()), 1) {
+                Ok(()) => {
+                    let _ = WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000);
+                }
+                Err(e) => tracing::warn!(error = %e, "a command relay couldn't be ended"),
+            }
             return Err(fail(e));
         }
         Ok((job, process, info.dwProcessId))
