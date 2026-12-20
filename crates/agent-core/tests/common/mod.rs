@@ -70,12 +70,19 @@ pub async fn serve_once(
 /// Accepts one connection per entry, serving `responses[i]` (an SSE body, 200 OK) to request
 /// `i`. Returns the origin and every captured request (head + body).
 pub async fn serve_many(responses: Vec<&'static str>) -> (String, oneshot::Receiver<Vec<String>>) {
+    serve_many_with(responses.into_iter().map(|body| (200, body)).collect()).await
+}
+
+/// `serve_many` with a status per response.
+pub async fn serve_many_with(
+    responses: Vec<(u16, &'static str)>,
+) -> (String, oneshot::Receiver<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let mut requests = Vec::new();
-        for body in responses {
+        for (status, body) in responses {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
@@ -94,7 +101,7 @@ pub async fn serve_many(responses: Vec<&'static str>) -> (String, oneshot::Recei
             }
             requests.push(String::from_utf8_lossy(&req).into_owned());
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status} Status\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             if sock.write_all(head.as_bytes()).await.is_err()

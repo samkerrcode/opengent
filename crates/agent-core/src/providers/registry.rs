@@ -442,6 +442,26 @@ fn simulated_config() -> ProviderConfig {
     }
 }
 
+/// Discovered metadata for `model`. A model the provider lists is a model of its own (an
+/// Ollama or llama.cpp `name:tag`, an OpenRouter `:free` variant) and has only its own entry.
+/// An id the listing doesn't name but whose part before the last `:` it reported on is a
+/// routed form of that model: a Hugging Face router pin (`model:provider`, whose entry exists
+/// only where that backend differs) or policy (`model:fastest`), an OpenRouter variant
+/// (`model:online`). It takes what its own entry leaves unset from the base model's.
+/// `src/features/providers/models.ts` mirrors this.
+fn discovered_for(config: &ProviderConfig, model: &str) -> DiscoveredModel {
+    let own = config.discovered.get(model);
+    let base = model
+        .rsplit_once(':')
+        .filter(|(base, _)| !base.is_empty())
+        .and_then(|(base, _)| config.discovered.get(base))
+        .filter(|_| !config.models.iter().any(|m| m == model));
+    match (own, base) {
+        (Some(own), Some(base)) => own.or(base),
+        (own, base) => own.or(base).cloned().unwrap_or_default(),
+    }
+}
+
 /// A client built for a provider's non-default TLS settings, reused while they are unchanged.
 struct TlsClient {
     mode: TlsMode,
@@ -791,7 +811,8 @@ impl ProviderStore {
 
     /// Effective capabilities for a provider+model pair: adapter-level flags plus model-level
     /// resolution. Context window: per-model override → provider default (a deliberate user
-    /// cap) → discovered → adapter-declared. Images: explicit tri-state, else server report
+    /// cap) → discovered → adapter-declared. Tools: the adapter's flag, off when discovery
+    /// reports the model takes none. Images: explicit tri-state, else server report
     /// (discovered or cached) or the name heuristic. Runs on every model change and run
     /// start, so it reads the config in place: no clone, keychain read or adapter.
     pub fn capabilities_for(&self, provider_id: &str, model: &str) -> Result<Capabilities> {
@@ -802,22 +823,22 @@ impl ProviderStore {
             .find(|p| p.id == provider_id)
             .ok_or_else(|| Error::NotFound(format!("provider `{provider_id}`")))?;
         let mut caps = config.kind.capabilities();
-        let discovered = config.discovered.get(model);
+        let discovered = discovered_for(config, model);
         caps.context_window = config
             .model_context_windows
             .get(model)
             .copied()
             .or(config.context_window)
-            .or(discovered.and_then(|d| d.context_window))
+            .or(discovered.context_window)
             .or(caps.context_window);
-        caps.max_output_tokens = discovered
-            .and_then(|d| d.max_output_tokens)
-            .or(caps.max_output_tokens);
+        caps.max_output_tokens = discovered.max_output_tokens.or(caps.max_output_tokens);
+        // The server would reject a request offering tools to this model.
+        caps.tools &= discovered.tools != Some(false);
         caps.images = match config.image_support {
             ImageSupport::Always => true,
             ImageSupport::Never => false,
             ImageSupport::Auto => {
-                discovered.and_then(|d| d.vision) == Some(true)
+                discovered.vision == Some(true)
                     || config.vision_models.iter().any(|m| m == model)
                     || looks_like_vision_model(model)
             }
@@ -1053,6 +1074,7 @@ mod tests {
                     max_output_tokens: None,
                     vision: Some(true),
                     reasoning: None,
+                    tools: None,
                 },
             );
         assert_eq!(window("m"), Some(1_000_000), "discovered");
@@ -1069,6 +1091,81 @@ mod tests {
         e.model_context_windows.insert("m".into(), 8192);
         s.save(e.clone()).unwrap();
         assert_eq!(window("m"), Some(8192), "per-model override wins");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn listed_tools_and_routed_ids_resolve_through_the_base_model() {
+        let (s, tmp) = store();
+        let p = s.save(input("Router")).unwrap();
+        let d = |context_window, vision, tools| DiscoveredModel {
+            context_window,
+            vision,
+            tools,
+            ..Default::default()
+        };
+        {
+            let mut state = s.state.lock().unwrap();
+            let c = state.providers.iter_mut().find(|c| c.id == p.id).unwrap();
+            // As discovery stores them: every listed id, and entries for those it reported on
+            // plus routed backends (`org/m:slow`) that differ from their model.
+            c.models = [
+                "example",
+                "example:large",
+                "example:small",
+                "llama3.1:8b",
+                "org/m",
+            ]
+            .map(String::from)
+            .to_vec();
+            c.discovered = HashMap::from([
+                ("org/m".to_owned(), d(Some(64_000), Some(true), Some(true))),
+                ("org/m:slow".to_owned(), d(Some(16_384), None, Some(false))),
+                ("plain".to_owned(), d(None, Some(false), Some(false))),
+                ("llama3.1:8b".to_owned(), d(Some(8192), None, None)),
+                ("example".to_owned(), d(Some(131_072), None, Some(false))),
+                ("example:large".to_owned(), d(Some(65_536), None, None)),
+                ("example:small".to_owned(), d(None, None, Some(true))),
+            ]);
+        }
+        let caps = |model: &str| s.capabilities_for(&p.id, model).unwrap();
+        assert!(caps("org/m").tools);
+        assert_eq!(caps("org/m").context_window, Some(64_000));
+        // A pinned backend's own values win; what it leaves unset comes from the model.
+        let pinned = caps("org/m:slow");
+        assert!(!pinned.tools && pinned.images);
+        assert_eq!(pinned.context_window, Some(16_384));
+        // A routing policy, or a backend like the model, has no entry: the model's apply.
+        let policy = caps("org/m:fastest");
+        assert!(policy.tools && policy.images);
+        assert_eq!(policy.context_window, Some(64_000));
+        assert!(!caps("plain").tools, "listed without tools");
+        assert!(caps("unlisted").tools, "unknown keeps the adapter's flag");
+        // A listed `name:tag` is matched whole; an unlisted tag has no base to fall back to.
+        assert_eq!(caps("llama3.1:8b").context_window, Some(8192));
+        assert_eq!(caps("llama3.1:70b").context_window, None);
+        // A listed variant is a model of its own, even beside its base: it takes nothing
+        // from the base's entry.
+        let large = caps("example:large");
+        assert!(large.tools, "the base's tools flag isn't the variant's");
+        assert_eq!(large.context_window, Some(65_536));
+        let small = caps("example:small");
+        assert!(small.tools);
+        assert_eq!(
+            small.context_window, None,
+            "the base's window isn't the variant's"
+        );
+        assert!(!caps("example").tools);
+        // An unlisted id under a listed base is still a routed form of it.
+        assert_eq!(caps("example:online").context_window, Some(131_072));
+
+        // User values still win over a listed window; nothing re-enables listed-off tools.
+        let mut e = input("Router");
+        e.id = Some(p.id.clone());
+        e.model_context_windows.insert("org/m".into(), 8192);
+        s.save(e).unwrap();
+        assert_eq!(caps("org/m").context_window, Some(8192));
+        assert!(!caps("plain").tools);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

@@ -304,6 +304,7 @@ pub fn parse_models_page(doc: &Value) -> (Vec<(String, DiscoveredModel)>, Option
                         // Gemini chat models accept image input; `ImageSupport` overrides it.
                         vision: Some(true),
                         reasoning: m.get("thinking").and_then(Value::as_bool),
+                        tools: None,
                     };
                     Some((id, details))
                 })

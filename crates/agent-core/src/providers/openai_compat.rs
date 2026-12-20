@@ -1,7 +1,9 @@
 //! OpenAI-compatible Chat Completions adapter. This is the protocol spoken by most local
 //! servers (Ollama, LM Studio, vLLM, llama.cpp) and many hosted gateways. Function tools are
-//! sent as `tools`; streamed `tool_calls` fragments are assembled into whole calls.
+//! sent as `tools`; streamed `tool_calls` fragments are assembled into whole calls. Model
+//! metadata comes from the listing's extension fields (`listing`) and server-specific probes.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -15,8 +17,8 @@ use super::common::{
     MAX_TOOL_ARG_CHARS,
 };
 use super::{
-    Capabilities, CompletionRequest, DiscoveredModel, ModelDiscovery, ModelProvider, ProviderEvent,
-    ProviderFuture, PROVIDER_EVENT_BUFFER,
+    listing, Capabilities, CompletionRequest, DiscoveredModel, ModelDiscovery, ModelProvider,
+    ProviderEvent, ProviderFuture, PROVIDER_EVENT_BUFFER,
 };
 use crate::domain::{tool_result_text, ContentBlock, Role, StopReason, Usage};
 use crate::{Error, Result};
@@ -180,15 +182,17 @@ impl OpenAiCompatProvider {
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        Ok(self.discover_models().await?.0)
+        Ok(self.discover_models().await?.models)
     }
 
-    /// `GET /models` plus a best-effort vision probe. Returns the model ids and, when the
-    /// server exposes capability metadata, the subset that accepts image input (`None` =
-    /// undetectable, callers keep any previously cached result).
-    pub async fn discover_models(&self) -> Result<(Vec<String>, Option<Vec<String>>)> {
+    /// `GET /models` plus best-effort probes for what the listing doesn't say. Context
+    /// windows and tool support come from the listing's extension fields
+    /// (`listing::details_from_models`). Vision is set for every listed model when the
+    /// server reports it at all; otherwise it stays unset and callers keep any previously
+    /// cached flags.
+    pub async fn discover_models(&self) -> Result<ModelDiscovery> {
         let doc = self.fetch_models_doc().await?;
-        let mut ids: Vec<String> = doc
+        let mut models: Vec<String> = doc
             .get("data")
             .and_then(Value::as_array)
             .map(|d| {
@@ -197,31 +201,100 @@ impl OpenAiCompatProvider {
                     .collect()
             })
             .unwrap_or_default();
-        ids.sort();
-        let vision = self.detect_vision(&doc, &ids).await;
-        Ok((ids, vision))
+        models.sort();
+        let mut details = listing::details_from_models(&doc);
+        if let Some(id) = listing::llamacpp_single(&doc) {
+            // The listing says which server this is, so the other servers' probes would
+            // only miss: `/props` has what the listing lacks.
+            let mut d = details.remove(id).unwrap_or_default();
+            self.probe_llamacpp(&doc, id, &mut d).await;
+            if d != DiscoveredModel::default() {
+                details.insert(id.to_owned(), d);
+            }
+        } else if let Some(found) = self.probe(&doc, &models).await {
+            for m in &models {
+                let d = details.entry(m.clone()).or_default();
+                let reported = found.get(m);
+                if let Some(f) = reported {
+                    *d = d.or(f);
+                }
+                d.vision = Some(reported.and_then(|f| f.vision) == Some(true));
+            }
+        }
+        Ok(ModelDiscovery { models, details })
     }
 
-    /// Detection order: hints inside the `/models` document (OpenRouter `architecture.
+    /// Metadata the listing may lack, keyed by model; `Some` settles vision for every listed
+    /// model. Order: hints inside the `/models` document (OpenRouter `architecture.
     /// modality`, LM Studio `type`, generic `*_modalities` fields — top-level or nested
     /// under `architecture` as llama.cpp does), then an Ollama probe (`/api/show` per
-    /// model), then LM Studio's `/api/v0/models`. Probes hit the server root, so they
-    /// only run against servers that actually answer them.
-    async fn detect_vision(&self, doc: &Value, listed: &[String]) -> Option<Vec<String>> {
+    /// model, which also reports tool support), then LM Studio's `/api/v0/models` (which
+    /// also reports context windows). Probes hit the server root, so they only run against
+    /// servers that actually answer them.
+    async fn probe(
+        &self,
+        doc: &Value,
+        listed: &[String],
+    ) -> Option<HashMap<String, DiscoveredModel>> {
         if let Some(ids) = vision_flags_from_models(doc) {
-            return Some(ids);
+            let vision = DiscoveredModel {
+                vision: Some(true),
+                ..Default::default()
+            };
+            return Some(ids.into_iter().map(|id| (id, vision.clone())).collect());
         }
         let origin = server_origin(&self.config.base_url)?;
-        if let Some(ids) = self.probe_ollama(&origin, listed).await {
-            return Some(ids);
+        if let Some(found) = self.probe_ollama(&origin, listed).await {
+            return Some(found);
         }
         self.probe_lm_studio(&origin).await
     }
 
+    /// Fills in the model of a single-model llama.cpp server (`listing::llamacpp_single`):
+    /// vision from the listing's modalities, else from `/props`, which also has the context
+    /// window each request gets (`listing::llamacpp_context`). `/props` is asked only for
+    /// what is still unknown.
+    async fn probe_llamacpp(&self, doc: &Value, id: &str, d: &mut DiscoveredModel) {
+        if let Some(vision) = vision_flags_from_models(doc) {
+            d.vision = Some(vision.iter().any(|m| m == id));
+        }
+        if d.context_window.is_some() && d.vision.is_some() {
+            return;
+        }
+        let Some(origin) = server_origin(&self.config.base_url) else {
+            return;
+        };
+        let Ok(resp) = self
+            .probe_request(
+                reqwest::Method::GET,
+                format!("{origin}/props"),
+                Duration::from_secs(5),
+            )
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(props) = read_json(resp, "/props").await else {
+            return;
+        };
+        d.context_window = d.context_window.or(listing::llamacpp_context(&props));
+        d.vision = d.vision.or(listing::llamacpp_vision(&props));
+    }
+
     /// Ollama exposes `GET /api/version`; per-model `POST /api/show` reports a
-    /// `capabilities` array that includes `"vision"`. Returns `None` if the server is not
-    /// Ollama; per-model failures are ignored (that model simply isn't flagged).
-    async fn probe_ollama(&self, origin: &str, listed: &[String]) -> Option<Vec<String>> {
+    /// `capabilities` array that includes `"vision"`, and `"tools"` for models whose
+    /// template takes tools (Ollama refuses tools for the others). Returns `None` if the
+    /// server is not Ollama; per-model failures and capability lists that aren't a non-empty
+    /// list of names are ignored (that model simply isn't flagged).
+    async fn probe_ollama(
+        &self,
+        origin: &str,
+        listed: &[String],
+    ) -> Option<HashMap<String, DiscoveredModel>> {
         let resp = self
             .probe_request(
                 reqwest::Method::GET,
@@ -244,7 +317,7 @@ impl OpenAiCompatProvider {
         if !looks_ollama {
             return None;
         }
-        let mut vision = Vec::new();
+        let mut found = HashMap::new();
         for model in listed {
             let Ok(resp) = self
                 .probe_request(
@@ -258,22 +331,28 @@ impl OpenAiCompatProvider {
             else {
                 continue;
             };
+            if !resp.status().is_success() {
+                continue;
+            }
             let Ok(doc) = read_json(resp, "/api/show").await else {
                 continue;
             };
-            let is_vision = doc
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")));
-            if is_vision {
-                vision.push(model.clone());
-            }
+            let Some(caps) = doc.get("capabilities").and_then(listing::names) else {
+                continue;
+            };
+            let d = DiscoveredModel {
+                vision: Some(caps.contains(&"vision")),
+                tools: Some(caps.contains(&"tools")),
+                ..Default::default()
+            };
+            found.insert(model.clone(), d);
         }
-        Some(vision)
+        Some(found)
     }
 
-    /// LM Studio's REST API lists `type` per model (`llm` / `vlm` / `embeddings`).
-    async fn probe_lm_studio(&self, origin: &str) -> Option<Vec<String>> {
+    /// LM Studio's REST API lists `type` per model (`llm` / `vlm` / `embeddings`) and its
+    /// context windows (`listing::details_from_models`).
+    async fn probe_lm_studio(&self, origin: &str) -> Option<HashMap<String, DiscoveredModel>> {
         let resp = self
             .probe_request(
                 reqwest::Method::GET,
@@ -287,14 +366,14 @@ impl OpenAiCompatProvider {
             return None;
         }
         let doc = read_json(resp, "/api/v0/models").await.ok()?;
-        let vision: Vec<String> = doc
-            .get("data")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter(|m| m.get("type").and_then(Value::as_str) == Some("vlm"))
-            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        Some(vision)
+        let mut found = listing::details_from_models(&doc);
+        for m in doc.get("data").and_then(Value::as_array)? {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                let vlm = m.get("type").and_then(Value::as_str) == Some("vlm");
+                found.entry(id.to_owned()).or_default().vision = Some(vlm);
+            }
+        }
+        Some(found)
     }
 
     fn build_body(request: &CompletionRequest, include_usage: bool) -> Value {
@@ -554,25 +633,7 @@ impl ModelProvider for OpenAiCompatProvider {
     }
 
     fn discover(&self) -> ProviderFuture<'_, ModelDiscovery> {
-        Box::pin(async move {
-            let (models, vision) = self.discover_models().await?;
-            // When the server reports capability metadata, every listed model gets a
-            // definite flag; otherwise details stay empty and cached flags are kept.
-            let details = match vision {
-                Some(v) => models
-                    .iter()
-                    .map(|m| {
-                        let d = DiscoveredModel {
-                            vision: Some(v.contains(m)),
-                            ..Default::default()
-                        };
-                        (m.clone(), d)
-                    })
-                    .collect(),
-                None => Default::default(),
-            };
-            Ok(ModelDiscovery { models, details })
-        })
+        Box::pin(self.discover_models())
     }
 }
 

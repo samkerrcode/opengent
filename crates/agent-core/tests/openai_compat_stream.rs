@@ -275,3 +275,90 @@ data: [DONE]
     assert_eq!(c.text, "the answer");
     assert_eq!(c.done, Some(StopReason::EndTurn));
 }
+
+fn discovery_provider(origin: &str) -> OpenAiCompatProvider {
+    OpenAiCompatProvider::new(
+        OpenAiCompatConfig::new("t", format!("{origin}/v1")),
+        agent_core::http::client().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn llamacpp_discovery_reads_the_served_context_from_props() {
+    // The listing reports only the training context; `/props` has the slot's window.
+    let (origin, requests) = common::serve_many(vec![
+        r#"{"object":"list","data":[{"id":"Qwen3-8B-Q4_K_M.gguf","object":"model","owned_by":"llamacpp","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"meta":{"n_ctx_train":40960}}]}"#,
+        r#"{"default_generation_settings":{"n_ctx":8192},"total_slots":4,"modalities":{"vision":false}}"#,
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    assert_eq!(d.models, ["Qwen3-8B-Q4_K_M.gguf"]);
+    let m = &d.details["Qwen3-8B-Q4_K_M.gguf"];
+    assert_eq!(
+        (m.context_window, m.vision, m.tools),
+        (Some(8192), Some(false), None)
+    );
+    let raw = requests.await.unwrap();
+    assert!(raw[1].starts_with("GET /props "), "{}", raw[1]);
+}
+
+#[tokio::test]
+async fn llamacpp_discovery_asks_only_props_for_what_the_listing_lacks() {
+    // An older listing without modalities: vision comes from `/props` too, and no other
+    // server's probe (Ollama's `/api/version`, LM Studio's `/api/v0/models`) is tried.
+    let (origin, requests) = common::serve_many(vec![
+        r#"{"object":"list","data":[{"id":"gemma-3-4b-it.gguf","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":131072}}]}"#,
+        r#"{"default_generation_settings":{"n_ctx":16384},"modalities":{"vision":true}}"#,
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    let m = &d.details["gemma-3-4b-it.gguf"];
+    assert_eq!((m.context_window, m.vision), (Some(16_384), Some(true)));
+    let raw = requests.await.unwrap();
+    assert!(raw[1].starts_with("GET /props "), "{}", raw[1]);
+}
+
+#[tokio::test]
+async fn lm_studio_discovery_prefers_the_loaded_context() {
+    // `/v1/models` carries nothing; Ollama's probe misses; `/api/v0/models` has the windows.
+    let (origin, requests) = common::serve_many_with(vec![
+        (200, r#"{"object":"list","data":[{"id":"qwen2.5-7b-instruct","object":"model","owned_by":"organization_owner"},{"id":"qwen2-vl-7b-instruct","object":"model","owned_by":"organization_owner"}]}"#),
+        (404, r#"{"error":"Unexpected endpoint or method."}"#),
+        (200, r#"{"object":"list","data":[{"id":"qwen2.5-7b-instruct","type":"llm","state":"loaded","max_context_length":32768,"loaded_context_length":8192},{"id":"qwen2-vl-7b-instruct","type":"vlm","state":"not-loaded","max_context_length":32768}]}"#),
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    let facts = |m: &str| (d.details[m].context_window, d.details[m].vision);
+    assert_eq!(facts("qwen2.5-7b-instruct"), (Some(8192), Some(false)));
+    assert_eq!(facts("qwen2-vl-7b-instruct"), (Some(32_768), Some(true)));
+    let raw = requests.await.unwrap();
+    assert!(raw[1].starts_with("GET /api/version "), "{}", raw[1]);
+    assert!(raw[2].starts_with("GET /api/v0/models "), "{}", raw[2]);
+}
+
+#[tokio::test]
+async fn ollama_discovery_reads_tool_support_from_show() {
+    let (origin, requests) = common::serve_many_with(vec![
+        (200, r#"{"object":"list","data":[{"id":"qwen3:8b","object":"model","owned_by":"library"},{"id":"gemma2:2b","object":"model","owned_by":"library"},{"id":"broken:1b","object":"model","owned_by":"library"},{"id":"gone:1b","object":"model","owned_by":"library"},{"id":"odd:1b","object":"model","owned_by":"library"}]}"#),
+        (200, r#"{"version":"0.12.0"}"#),
+        // Probed in sorted order.
+        (500, r#"{"capabilities":["completion"],"error":"failed to load"}"#),
+        (200, r#"{"capabilities":["completion"]}"#),
+        (404, r#"{"capabilities":["completion"],"error":"model not found"}"#),
+        (200, r#"{"capabilities":[null]}"#),
+        (200, r#"{"capabilities":["completion","tools","thinking","vision"]}"#),
+    ])
+    .await;
+    let d = discovery_provider(&origin).discover().await.unwrap();
+    let flags = |m: &str| (d.details[m].tools, d.details[m].vision);
+    assert_eq!(flags("gemma2:2b"), (Some(false), Some(false)));
+    assert_eq!(flags("qwen3:8b"), (Some(true), Some(true)));
+    // A failed `/api/show` or an unusable list says nothing about tools; vision is settled
+    // for every model once the server is known to report it.
+    for unknown in ["broken:1b", "gone:1b", "odd:1b"] {
+        assert_eq!(flags(unknown), (None, Some(false)), "{unknown}");
+    }
+    let raw = requests.await.unwrap();
+    assert!(raw[2].starts_with("POST /api/show "), "{}", raw[2]);
+    assert!(raw[2].contains(r#""model":"broken:1b""#), "{}", raw[2]);
+}

@@ -184,7 +184,7 @@ pub async fn launch<S: RunSink>(
         .build(&provider_id)
         .map_err(missing_provider)?;
     // capabilities_for resolves the context window per provider+model:
-    // per-model override → provider default → adapter-declared.
+    // per-model override → provider default → discovered → adapter-declared.
     let caps = services
         .providers
         .capabilities_for(&provider_id, &model)
@@ -193,8 +193,10 @@ pub async fn launch<S: RunSink>(
     let mut notices = Vec::new();
 
     // Agent fallback: resolved up front so a broken fallback is reported, not discovered
-    // mid-failure. The request is compiled to fit the smaller of the two windows.
+    // mid-failure. The request is compiled to fit the smaller of the two windows. Tools follow
+    // the primary model; a fallback that takes none drops them when the run switches to it.
     let mut fallback = None;
+    let mut fallback_takes_tools = true;
     if let Some(fb) = agent.as_ref().and_then(|a| a.fallback_model.clone()) {
         let resolved = services.providers.build(&fb.provider_id).and_then(|p| {
             Ok((
@@ -215,10 +217,12 @@ pub async fn launch<S: RunSink>(
                                 .unwrap_or(context::DEFAULT_CONTEXT_TOKENS),
                         ),
                 );
+                fallback_takes_tools = fb_caps.tools;
                 fallback = Some(FallbackModel {
                     provider: p,
                     provider_id: fb.provider_id,
                     model: fb.model,
+                    system_without_tools: None,
                 });
             }
             Err(e) => notices.push(format!("The fallback model is unavailable ({e}).")),
@@ -485,6 +489,12 @@ pub async fn launch<S: RunSink>(
         &profile,
         &env,
     );
+    if let Some(fb) = fallback
+        .as_mut()
+        .filter(|_| run_tools.is_some() && !fallback_takes_tools)
+    {
+        fb.system_without_tools = Some(context::system_for(&profile, "", &env.prompt));
+    }
     if compiled.trimmed_messages > 0 {
         notices.push(format!(
             "Older messages were left out to fit the model's context window ({} omitted).",

@@ -28,6 +28,14 @@ under *Unreleased*.
   them in from your own git configuration). The app keeps that identity in its own data
   folder, which commands can read but not change; nothing is added to the workspace.
 
+- **Providers**: OpenAI-compatible providers now read each model's context window from what
+  the server reports — OpenRouter, the Hugging Face router, vLLM, llama.cpp (and the Llama
+  app) and LM Studio — instead of assuming 8K, and learn which models can't call tools from
+  OpenRouter, the Hugging Face router and Ollama, so those models are no longer sent tools
+  the server rejects. The model picker shows each model's context window and marks models
+  without tools, and an agent's fallback model that can't call tools takes over without them.
+  Your own context window settings still win (#87).
+
 ### Changed
 
 - **Providers**: A model marked offline in the model picker turns green as soon as it starts

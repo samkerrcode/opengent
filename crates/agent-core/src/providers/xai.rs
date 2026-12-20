@@ -202,6 +202,7 @@ fn parse_models(doc: &Value) -> Vec<(String, DiscoveredModel)> {
                         .map(|e| !e.is_empty())
                         .unwrap_or_else(|| is_reasoning_model(id)),
                 ),
+                tools: None,
             };
             Some((id.to_owned(), details))
         })
