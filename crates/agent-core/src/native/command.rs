@@ -14,7 +14,6 @@ use super::{git, workspace};
 use crate::domain::ToolAccess;
 use crate::sandbox::proxy::{Refusal, Report};
 use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, ShellDirs};
-use crate::settings::GitIdentity;
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -133,14 +132,13 @@ fn whole_number(v: &Value) -> Option<u64> {
 
 /// The launch and policy for `req`: the working directory resolves like every native path,
 /// `HOME` and the temporary directory are private folders in the workspace, git commits as
-/// `git::apply` says (`git_author`: the user's choice in Settings), and the policy covers
-/// the workspace and granted folders and denies the app's data root, except for reading
-/// the git settings `git::apply` wrote there.
+/// `git::apply` says (with the author Settings saved last), and the policy covers the
+/// workspace and granted folders and denies the app's data root, except for reading the
+/// git settings `git::apply` wrote there.
 pub(crate) fn prepare(
     roots: &Roots,
     req: &Request,
     data_root: PathBuf,
-    git_author: Option<&GitIdentity>,
 ) -> PathResult<(Launch, SandboxPolicy)> {
     let cwd = match &req.workdir {
         None => roots.workspace.path.clone(),
@@ -157,7 +155,7 @@ pub(crate) fn prepare(
     let mut launch = shell_launch(&req.command, &ShellDirs { cwd, home, tmp }, |name| {
         std::env::var_os(name)
     });
-    let git_settings = git::apply(&mut launch.env, &data_root, git_author);
+    let git_settings = git::apply(&mut launch.env, &data_root);
     let mut policy = SandboxPolicy::for_run(
         &roots.workspace.path,
         roots.folders.iter().map(|f| (f.path.clone(), f.writable)),
@@ -347,14 +345,14 @@ mod tests {
             workdir: Some(w.into()),
         };
         for bad in ["../out", "/etc", "~", "@nope"] {
-            let e = prepare(&t.roots, &req(bad), data.clone(), None).unwrap_err();
+            let e = prepare(&t.roots, &req(bad), data.clone()).unwrap_err();
             assert!(!e.contains(t.base.to_str().unwrap()), "no host paths: {e}");
         }
         std::fs::write(t.base.join("ws/file.txt"), "x").unwrap();
-        assert!(prepare(&t.roots, &req("file.txt"), data.clone(), None)
+        assert!(prepare(&t.roots, &req("file.txt"), data.clone())
             .unwrap_err()
             .contains("not a folder"));
-        let (launch, policy) = prepare(&t.roots, &req("sub"), data.clone(), None).unwrap();
+        let (launch, policy) = prepare(&t.roots, &req("sub"), data.clone()).unwrap();
         // (Compared canonically: Windows launches drop the `\\?\` prefix.)
         let canonical = |p: &std::ffi::OsStr| std::fs::canonicalize(p).unwrap();
         assert_eq!(

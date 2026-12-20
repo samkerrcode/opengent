@@ -523,6 +523,28 @@ impl SettingsStore {
     }
 }
 
+/// The git author saved in the settings file at `data_root` now, rather than in a
+/// [`SettingsStore`] loaded earlier: the command line loads settings once per run, so its
+/// copy can still hold an author the user has since cleared in the app (`native::git`).
+/// `None` (the app's own identity) if none is saved or the file can't be read.
+pub(crate) fn saved_git_author(data_root: &Path) -> Option<GitIdentity> {
+    let bytes = match std::fs::read(data_root.join(FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't read the settings file for the git author");
+            return None;
+        }
+    };
+    match decode::<Settings>(&bytes) {
+        Ok((settings, _)) => settings.native_tools.git_author,
+        Err(e) => {
+            tracing::warn!(error = %e, "settings file is corrupt; commands commit as the app");
+            None
+        }
+    }
+}
+
 /// Moves a corrupt file to `settings.json.corrupt-<unix secs>` so it can be inspected.
 fn set_aside(path: &Path) -> Option<PathBuf> {
     let secs = std::time::SystemTime::now()
@@ -957,6 +979,35 @@ mod tests {
             .update(&json!({ "native_tools": { "git_author": null } }))
             .unwrap();
         assert_eq!(cleared.native_tools.git_author, None);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn the_saved_git_author_is_read_from_the_file_not_a_loaded_store() {
+        let (root, tmp) = root();
+        assert_eq!(saved_git_author(root.path()), None, "no file");
+        let app = SettingsStore::load(&root).unwrap();
+        app.update(&json!({ "native_tools": { "git_author": {
+            "name": "Ada", "email": "ada@example.com"
+        } } }))
+        .unwrap();
+        // The command line loaded its settings while the author was set.
+        let cli = SettingsStore::load_read_only(&root).unwrap();
+        app.update(&json!({ "native_tools": { "git_author": null } }))
+            .unwrap();
+        assert!(cli.get().native_tools.git_author.is_some(), "a stale copy");
+        assert_eq!(saved_git_author(root.path()), None, "the file says cleared");
+        app.update(&json!({ "native_tools": { "git_author": {
+            "name": "Ada", "email": "ada@example.com"
+        } } }))
+        .unwrap();
+        assert_eq!(
+            saved_git_author(root.path()).map(|a| a.email),
+            Some("ada@example.com".into())
+        );
+        // A file that can't be read gives the app's identity.
+        std::fs::write(root.path().join(FILE_NAME), "{ not json").unwrap();
+        assert_eq!(saved_git_author(root.path()), None);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

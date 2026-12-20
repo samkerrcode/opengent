@@ -571,7 +571,8 @@ impl BuiltinHost {
 }
 
 /// Runs one `run_command` call through the sandbox launch path, under `settings` as read at
-/// dispatch: the user's opt-in to unsandboxed commands and their choice of git author. A
+/// dispatch: the user's opt-in to unsandboxed commands and the network. (The git author is
+/// read from the settings file by `command::prepare`, never from this copy.) A
 /// confined command gets a proxy of its own when commands may use the network
 /// (`NativeTools::commands_network`: this computer's sandbox can hold it to the proxy, on
 /// the user's terms); the proxy stops with the command.
@@ -585,8 +586,7 @@ fn run_command(
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
     let data_root = inner.native.data_root().to_path_buf();
-    let author = settings.git_author.as_ref();
-    let (launch, mut policy) = command::prepare(roots, &req, data_root, author)?;
+    let (launch, mut policy) = command::prepare(roots, &req, data_root)?;
     let network = inner.native.commands_network(settings);
     let mut limits = command::limits(&req, inner.result_cap);
     let sandbox = inner.native.sandbox();

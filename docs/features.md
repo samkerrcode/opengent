@@ -657,8 +657,9 @@ otherwise OpenGent, or you, if you choose:
    git settings (`user.name` and `user.email`; the app runs `git config --global` itself,
    outside any sandbox, and reads only those two values).
 3. Click **Save**. It applies from the next command, in every chat and agent, schedules and
-   the command line included. Turn the switch off to go back to OpenGent: your name and
-   email are removed from the app's git settings for commands at once.
+   the command line included (a command-line run already under way picks it up too). Turn
+   the switch off to go back to OpenGent: your name and email are removed from the app's
+   git settings for commands at once, and no command started afterwards puts them back.
 
 The app keeps the author in one git settings file of its own, in its data folder
 (`command-git/gitconfig`), and points every command's git at it as its global settings
@@ -667,7 +668,9 @@ The app keeps the author in one git settings file of its own, in its data folder
 commit the file and no file of yours is replaced. The sandbox lets commands read that file
 but not change it: `git config --global` fails with *Permission denied*, and models are told
 to use `git config --file ~/.gitconfig` instead (settings the command keeps in
-`~/.gitconfig`, its `.home`, are still read). Models are told not to set another identity
+`~/.gitconfig`, its `.home`, are still read). A command run [without a
+sandbox](#commands) can change the file, like anything else of yours; the app writes it
+again before the next command. Models are told not to set another identity
 unless you ask: an identity given for one commit (`git -c user.name=…`, `--author`) still
 becomes its author, but never its committer. Because commands can read the file, **a command
 can read the name and email you save** and pass them to the model, and so to its provider;
@@ -898,7 +901,9 @@ Commits can't be signed: your GPG and SSH keys and their agents are out of a com
 reach. In a repository that requires signing (`commit.gpgsign`), a command's commit fails,
 and models are told to tell you rather than turn signing off. Identities your own git
 settings choose per repository (with `includeIf`) aren't seen: commands get the one name and
-email you saved, unless the repository's own configuration sets them.
+email you saved, unless the repository's own configuration sets them. The identity needs
+git 2.32 or later, which reads `GIT_CONFIG_GLOBAL`; with an older git a commit still fails
+with *Author identity unknown*, and models are told to say so.
 
 On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
 script before it runs. On a computer where application control (WDAC or AppLocker) puts
@@ -1580,7 +1585,9 @@ example `debug`) adds diagnostics on stderr; without it only warnings are shown.
 - **Configuration is read-only.** `providers.json`, `mcp.json` and `settings.json` are never
   written, so the command line can't undo a change made in the app meanwhile; servers,
   permissions and settings are edited in the app. App settings such as *Share environment
-  with models* apply to command-line runs.
+  with models* apply to command-line runs, as they were when the run started; the one
+  exception is the [git author](#commands), which every command reads afresh, so turning
+  it off in the app reaches a run already under way.
 - **MCP**: only the servers the run can use are connected, for at most 30 seconds; a server
   that isn't ready by then is left out with a warning. Nothing is connected when the model
   can't call tools. Server instructions the app hasn't accepted are left out.
@@ -1636,7 +1643,8 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 
-**How it works.** Changes apply as soon as you make them; there is no Save button. If a
+**How it works.** Changes apply as soon as you make them, except the name and email under
+*Native tools → Commands → Git commits*, which have their own **Save** button. If a
 change can't be saved, the control returns to its previous value and the reason is shown
 next to it. Preferences are kept in `settings.json` in the data folder and contain no
 secrets. If the file is missing the defaults are used;
@@ -1662,6 +1670,7 @@ network traffic is to the providers and MCP servers you configure.
 | Chat workspaces (native tools) | `~/.opengent/workspaces/<chat id>`, deleted with the chat |
 | Provider and connection settings | JSON files in `~/.opengent` (no secrets) |
 | App-wide preferences | `~/.opengent/settings.json` (no secrets) |
+| Commands' git settings (author name and email) | `~/.opengent/command-git/gitconfig` |
 | API keys, secret headers and variables, OAuth tokens and client secrets | OS credential store |
 
 **How it works.** With a local model (Ollama, LM Studio, vLLM, llama.cpp) nothing leaves

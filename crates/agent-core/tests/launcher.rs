@@ -967,6 +967,20 @@ async fn a_commands_commits_have_an_identity_without_setup() {
         out.contains(&format!("A:Ada Lovelace:ada@example.com:{committer}")),
         "{out}"
     );
+    // Another process (the app, while this one is the command line) turns it off, and
+    // hasn't refreshed the file yet. This process's settings still hold the author (the
+    // updates `commit_in_a_command` makes change nothing, so they don't save that copy);
+    // its next command must not use it.
+    let app_settings = SettingsStore::load(&resolve_data_root(Some(&h.root)).unwrap()).unwrap();
+    app_settings
+        .update(&serde_json::json!({ "native_tools": { "git_author": null } }))
+        .unwrap();
+    assert!(h.services.settings.get().native_tools.git_author.is_some());
+    let out = commit_in_a_command(&h, None).await;
+    assert!(
+        out.contains(&format!("A:{}:{}:{committer}", app.name, app.email)),
+        "{out}"
+    );
 }
 
 /// macOS: the same in the sandbox.

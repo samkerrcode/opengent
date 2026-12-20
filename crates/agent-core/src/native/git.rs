@@ -19,6 +19,12 @@
 //! The file is written to a new temporary file and renamed over the old one, so a git
 //! reading it never sees half of it.
 //!
+//! Every process that runs commands writes the file (the app, and the command line, which
+//! loads its settings once per run), so the author is read from the settings file each
+//! time, never from settings loaded earlier, and read again after writing (`refresh_from`):
+//! whichever process writes last, the file ends up with the author Settings saved last.
+//! Without a sandbox a command can change the file; it's written again before the next one.
+//!
 //! The user's own identity reaches the sandbox only as these two values. Settings fills it
 //! in from their git settings on request (`read_user_identity`), read by the host and never
 //! from inside a sandbox.
@@ -43,6 +49,10 @@ pub(crate) const CONFIG_DIR: &str = "command-git";
 /// The configuration file in [`CONFIG_DIR`].
 pub(crate) const CONFIG_FILE: &str = "gitconfig";
 
+/// How many times `refresh_from` writes the file while the saved author keeps changing
+/// before it writes the app's identity instead.
+const REFRESH_TRIES: usize = 4;
+
 /// How long reading the user's git settings may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -60,19 +70,16 @@ pub(crate) fn config_dir(data_root: &Path) -> PathBuf {
     data_root.join(CONFIG_DIR)
 }
 
-/// Gives a command's environment its git identity: the app as committer, and `author`
-/// (or the app) through the global configuration file. Returns the folder the command
-/// must be able to read. If the file can't be written, git reads `~/.gitconfig` (in
-/// `.home`) as before, and a commit without an identity fails as it would have.
-pub(crate) fn apply(
-    env: &mut BTreeMap<OsString, OsString>,
-    data_root: &Path,
-    author: Option<&GitIdentity>,
-) -> Option<PathBuf> {
+/// Gives a command's environment its git identity: the app as committer, and the author
+/// saved in Settings (or the app) through the global configuration file. Returns the
+/// folder the command must be able to read. If the file can't be written, git reads
+/// `~/.gitconfig` (in `.home`) as before, and a commit without an identity fails as it
+/// would have.
+pub(crate) fn apply(env: &mut BTreeMap<OsString, OsString>, data_root: &Path) -> Option<PathBuf> {
     let app = app_identity();
     env.insert("GIT_COMMITTER_NAME".into(), app.name.clone().into());
     env.insert("GIT_COMMITTER_EMAIL".into(), app.email.clone().into());
-    match refresh(data_root, author) {
+    match refresh(data_root) {
         Ok(path) => {
             #[cfg(windows)]
             let path = crate::sandbox::plain(&path);
@@ -86,14 +93,35 @@ pub(crate) fn apply(
     }
 }
 
-/// Writes `author` (or the app) into the configuration file, unless it already says so,
-/// and returns the file's path. Settings calls it when the author is saved, so a cleared
-/// identity doesn't wait for the next command to leave the file.
-pub(crate) fn refresh(data_root: &Path, author: Option<&GitIdentity>) -> std::io::Result<PathBuf> {
-    write_config(
-        &config_dir(data_root),
-        &config_text(author.unwrap_or(&app_identity())),
-    )
+/// Writes the author saved in `data_root`'s settings file (or the app) into the
+/// configuration file, unless it already says so, and returns the file's path. Settings
+/// calls it when the author is saved, so a cleared identity doesn't wait for the next
+/// command to leave the file.
+pub(crate) fn refresh(data_root: &Path) -> std::io::Result<PathBuf> {
+    refresh_from(data_root, || crate::settings::saved_git_author(data_root))
+}
+
+/// [`refresh`], with the saved author read by `saved`. The author is read again after each
+/// write, and the file written again if it changed meanwhile: then a process that read
+/// the settings just before the user saved them can't leave the old author behind, since
+/// whoever saved them refreshes the file afterwards. If it keeps changing, the app's
+/// identity is written, which never puts a name where the user didn't ask for one.
+fn refresh_from(
+    data_root: &Path,
+    saved: impl Fn() -> Option<GitIdentity>,
+) -> std::io::Result<PathBuf> {
+    let dir = config_dir(data_root);
+    let app = app_identity();
+    let mut author = saved();
+    for _ in 0..REFRESH_TRIES {
+        let path = write_config(&dir, &config_text(author.as_ref().unwrap_or(&app)))?;
+        let now = saved();
+        if now == author {
+            return Ok(path);
+        }
+        author = now;
+    }
+    write_config(&dir, &config_text(&app))
 }
 
 /// The configuration file: whatever the command's own `~/.gitconfig` says (`~` is the
@@ -267,11 +295,22 @@ mod tests {
         env.get(OsStr::new(k)).cloned()
     }
 
+    /// Saves `author` as Settings would, in `root`'s settings file.
+    fn save(root: &Path, author: Option<&GitIdentity>) {
+        let doc = serde_json::json!({ "native_tools": { "git_author": author } });
+        std::fs::write(
+            root.join(crate::settings::FILE_NAME),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn the_app_commits_and_the_chosen_author_authors_from_the_apps_own_file() {
         let (root, ws) = scratch();
+        save(&root, Some(&ada()));
         let mut env = BTreeMap::new();
-        let grant = apply(&mut env, &root, Some(&ada()));
+        let grant = apply(&mut env, &root);
         assert_eq!(grant, Some(root.join(CONFIG_DIR)));
         let app = app_identity();
         assert_eq!(get(&env, "GIT_COMMITTER_NAME"), Some(app.name.into()));
@@ -291,8 +330,9 @@ mod tests {
         assert_eq!(names(&ws), [HOME_DIR]);
         assert!(names(&ws.join(HOME_DIR)).is_empty());
         // Without a choice, the app is the author too.
+        save(&root, None);
         let mut env = BTreeMap::new();
-        apply(&mut env, &root, None);
+        apply(&mut env, &root);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
             text.contains(&format!("email = \"{}\"", product().git_email)),
@@ -305,17 +345,46 @@ mod tests {
     #[test]
     fn a_cleared_author_leaves_the_file_when_settings_saves_it() {
         let (root, _) = scratch();
-        let file = refresh(&root, Some(&ada())).unwrap();
+        save(&root, Some(&ada()));
+        let file = refresh(&root).unwrap();
         assert!(std::fs::read_to_string(&file)
             .unwrap()
             .contains("ada@example.com"));
         // Settings refreshes the file when the author is cleared, before any command runs.
-        refresh(&root, None).unwrap();
+        save(&root, None);
+        refresh(&root).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
             !text.contains("ada@example.com") && !text.contains("Lovelace"),
             "{text}"
         );
+        assert_eq!(names(&root.join(CONFIG_DIR)), [CONFIG_FILE]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_author_cleared_while_a_command_starts_isnt_written_back() {
+        let (root, _) = scratch();
+        let file = root.join(CONFIG_DIR).join(CONFIG_FILE);
+        let text = || std::fs::read_to_string(&file).unwrap();
+        // A command read the author just before the user turned it off: it writes the old
+        // one, then finds it cleared and writes the app's.
+        let reads = std::cell::Cell::new(0);
+        let saved = || {
+            reads.set(reads.get() + 1);
+            (reads.get() == 1).then(ada)
+        };
+        refresh_from(&root, saved).unwrap();
+        assert!(!text().contains("ada@example.com"), "{}", text());
+        assert_eq!(reads.get(), 3);
+        // An author that never settles: the app's identity, not the last one read.
+        let flips = std::cell::Cell::new(false);
+        let saved = || {
+            flips.set(!flips.get());
+            flips.get().then(ada)
+        };
+        refresh_from(&root, saved).unwrap();
+        assert!(!text().contains("ada@example.com"), "{}", text());
         assert_eq!(names(&root.join(CONFIG_DIR)), [CONFIG_FILE]);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -358,7 +427,7 @@ mod tests {
         std::fs::create_dir(&file).unwrap();
         assert!(write_config(&dir, &text).is_err());
         let mut env = BTreeMap::new();
-        assert_eq!(apply(&mut env, &root, None), None);
+        assert_eq!(apply(&mut env, &root), None);
         assert!(get(&env, "GIT_CONFIG_GLOBAL").is_none());
         assert!(get(&env, "GIT_COMMITTER_NAME").is_some());
         assert_eq!(names(&dir), [CONFIG_FILE]);
@@ -400,7 +469,8 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// A command's environment as `prepare` makes it: `HOME` is the workspace's `.home`.
+    /// A command's environment as `prepare` makes it, with `author` saved in Settings:
+    /// `HOME` is the workspace's `.home`.
     fn command_env(
         root: &Path,
         ws: &Path,
@@ -411,7 +481,8 @@ mod tests {
         let home = crate::sandbox::plain(&home);
         let mut env = BTreeMap::new();
         env.insert(OsString::from("HOME"), home.into_os_string());
-        apply(&mut env, root, author);
+        save(root, author);
+        apply(&mut env, root);
         env
     }
 

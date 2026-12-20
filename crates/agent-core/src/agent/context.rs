@@ -237,7 +237,8 @@ const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits ne
     identity (`-c user.name=…`, `--author`, `git config user.…`) unless the user asks for \
     one. `git config --global` can't keep settings here: use `git config --file \
     ~/.gitconfig`. Commits can't be signed here: if a repository requires signing, tell the \
-    user rather than turning it off.";
+    user rather than turning it off. If a commit still fails with \"Author identity \
+    unknown\", git is older than 2.32: tell the user.";
 
 /// Allowed domains listed in the system prompt; the rest are counted.
 const PROMPT_DOMAINS: usize = 30;
@@ -1547,7 +1548,9 @@ mod tests {
         // Commits work without an identity, sandboxed or not; models don't invent one.
         for prompt in [&open, &confined] {
             assert!(
-                prompt.contains("commits need no setup") && !prompt.contains("ask;"),
+                prompt.contains("commits need no setup")
+                    && prompt.contains("older than 2.32")
+                    && !prompt.contains("ask;"),
                 "{prompt}"
             );
         }
