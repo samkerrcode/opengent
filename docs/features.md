@@ -76,6 +76,11 @@ the reply shows an "older messages trimmed" notice. Token usage is shown when th
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
 
+The dot beside a model in the picker shows whether it answers: red after a reply to it failed,
+green again as soon as the model starts its next reply (the first text, thinking or tool call),
+red again if that reply then fails. Opening the picker also checks that each provider's server
+is reachable.
+
 A reply cut off by a token limit ends with *Response was cut off: the model reached its
 output limit or the server's context window*. Local servers report both the same way, so a
 cut-off reply on a local model often means the server serves a smaller context than the
@@ -1448,7 +1453,8 @@ error, or a refusal — the agent's fallback model answers instead.
 
 **How it works.** The switch happens at most once per reply, and the reply is labeled with
 the model that produced it. History is sized for the smaller of the two models' context
-windows.
+windows. In the model picker, the default model's dot then turns red and the fallback's turns
+green once it answers.
 
 **Limits.** No switch after the first model has produced output, since that would duplicate
 text.
