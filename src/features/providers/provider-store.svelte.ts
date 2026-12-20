@@ -133,7 +133,10 @@ class ProviderStore {
       failed one marks the model offline until a later run answers. Server may be up while the
       model is stopped. */
   markHealth(providerId: string, model: string, ok: boolean) {
-    this.health = { ...this.health, [`${providerId}\u0000${model}`]: ok };
+    const key = `${providerId}\u0000${model}`;
+    // A run marks its model on first output and again on completion: skip the no-op copy.
+    if (this.health[key] === ok) return;
+    this.health = { ...this.health, [key]: ok };
   }
 }
 

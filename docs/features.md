@@ -78,8 +78,8 @@ tables, blockquotes and code blocks.
 
 The dot beside a model in the picker shows whether it answers: red after a reply to it failed,
 green again as soon as the model starts its next reply (the first text, thinking or tool call),
-red again if that reply then fails. Opening the picker also checks that each provider's server
-is reachable.
+red again if that reply then fails. Stopping a reply doesn't turn it red. Opening the picker
+also checks that each provider's server is reachable.
 
 A reply cut off by a token limit ends with *Response was cut off: the model reached its
 output limit or the server's context window*. Local servers report both the same way, so a
