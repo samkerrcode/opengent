@@ -59,6 +59,10 @@ under *Unreleased*.
   timeout; it now takes a fraction of a second (#164). The network relay for sandboxed
   commands no longer searches either.
 
+- **Commands**: On Windows, when the network relay for a sandboxed command can't be put in
+  its job or resumed, its suspended process is now ended instead of left behind for the rest
+  of the session (#165).
+
 ### Security
 
 - **Tools**: On Windows, commands can no longer change git's hooks or configuration in the
