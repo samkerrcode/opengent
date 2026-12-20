@@ -397,20 +397,28 @@ const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
-/// Runs `pwd` in the granted folder `@Videos`. Works the same in bash and PowerShell.
-const PWD_IN_FOLDER_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"pwd\",\"workdir\":\"@Videos\"}"}}]},"finish_reason":null}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
-    "\n\ndata: [DONE]\n\n"
-);
-/// Writes a file whose content names a granted folder: only commands are checked.
-const WRITE_ALIAS_CALL: &str = concat!(
-    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_w","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"notes.txt\",\"content\":\"see @Videos\"}"}}]},"finish_reason":null}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
-    "\n\ndata: [DONE]\n\n"
-);
+/// A model response that calls `calls` (name, arguments) in one step.
+fn tool_calls_sse(calls: &[(&str, serde_json::Value)]) -> &'static str {
+    let calls: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            serde_json::json!({
+                "index": i, "id": format!("call_{i}"), "type": "function",
+                "function": { "name": name, "arguments": arguments.to_string() },
+            })
+        })
+        .collect();
+    let delta = serde_json::json!({ "choices": [{
+        "index": 0, "delta": { "tool_calls": calls }, "finish_reason": null,
+    }] });
+    let sse = format!(
+        "data: {delta}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+    );
+    Box::leak(sse.into_boxed_str())
+}
+
 /// Names a granted folder as `@Videos` inside the command, which the shell can't use.
 const ALIAS_IN_COMMAND_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"find @Videos -iname '*name*'\"}"}}]},"finish_reason":null}]}"#,
@@ -1257,11 +1265,13 @@ async fn a_granted_folder_named_inside_a_command_is_refused_before_approval() {
     let _ = std::fs::remove_dir_all(&outside);
 }
 
-/// A refused call sent again unchanged runs as written (`@Videos` may mean something else
-/// there); a command in the folder sees host paths only as `@Videos`; and file content that
-/// names a folder isn't checked (#247).
+/// A refused call sent again unchanged in a later step runs as written (`@Videos` may mean
+/// something else there), though not when repeated in the same response; command results
+/// show host paths only as `@Videos`, `$WORKSPACE` and `[app data]`, and nothing the model
+/// is sent names them; a command in a read-only folder writes through `WORKSPACE`; and file
+/// content that names a folder isn't checked (#247).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_command_runs_when_sent_again_and_its_output_hides_host_paths() {
+async fn a_refused_command_runs_when_sent_again_and_no_host_path_reaches_the_model() {
     let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
     enable_native(&h);
     h.services.settings.set_unsandboxed_commands(true).unwrap();
@@ -1284,13 +1294,35 @@ async fn a_refused_command_runs_when_sent_again_and_its_output_hides_host_paths(
     db.call(move |c| store_config(c, scope, config))
         .await
         .unwrap();
-    let (model, _requests) = scripted(
+    let find = || {
+        (
+            "run_command",
+            serde_json::json!({ "command": "find @Videos -name x" }),
+        )
+    };
+    let write_out = if cfg!(windows) {
+        "Set-Content -Path \"$env:WORKSPACE/out.txt\" -Value hi"
+    } else {
+        "echo hi > \"$WORKSPACE/out.txt\""
+    };
+    let in_videos = |command: &str| {
+        (
+            "run_command",
+            serde_json::json!({ "command": command, "workdir": "@Videos" }),
+        )
+    };
+    let (model, requests) = scripted(
         &h,
         vec![
-            ALIAS_IN_COMMAND_CALL,
-            ALIAS_IN_COMMAND_CALL,
-            PWD_IN_FOLDER_CALL,
-            WRITE_ALIAS_CALL,
+            tool_calls_sse(&[find(), find()]),
+            tool_calls_sse(&[find()]),
+            tool_calls_sse(&[in_videos("pwd")]),
+            tool_calls_sse(&[in_videos(write_out)]),
+            tool_calls_sse(&[in_videos("git config --global --show-origin --list")]),
+            tool_calls_sse(&[(
+                "write_file",
+                serde_json::json!({ "path": "notes.txt", "content": "see @Videos" }),
+            )]),
             DONE_TEXT,
         ],
     )
@@ -1306,26 +1338,47 @@ async fn a_refused_command_runs_when_sent_again_and_its_output_hides_host_paths(
     .unwrap();
     sink.wait().await;
     let results = tool_results(&db, chat.id).await;
-    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(results.len(), 7, "{results:?}");
     let text = |i: usize| results[i].0.to_string();
+    // Both copies in the first response are refused; the next step's runs.
+    for i in [0, 1] {
+        assert!(
+            results[i].1 && text(i).contains("Not run: `@Videos`"),
+            "{}",
+            text(i)
+        );
+    }
     assert!(
-        results[0].1 && text(0).contains("Not run: `@Videos`"),
+        !text(2).contains("Not run") && text(2).contains("Exit code:"),
         "{}",
-        text(0)
+        text(2)
     );
-    assert!(!text(1).contains("Not run"), "the retry ran: {}", text(1));
-    assert!(text(1).contains("Exit code:"), "{}", text(1));
-    let pwd = text(2);
-    assert!(!results[2].1 && pwd.contains("@Videos"), "{pwd}");
-    // The grant's parent folder has a unique name: any host path to it would show it.
-    let parent = outside.file_name().unwrap().to_str().unwrap();
-    assert!(!pwd.contains(parent), "host path shown: {pwd}");
-    assert!(!results[3].1, "{}", text(3));
+    assert!(!results[3].1 && text(3).contains("@Videos"), "{}", text(3));
+    assert!(!results[4].1, "{}", text(4));
     let ws = h.services.native.workspace_path(chat.id);
+    assert!(ws.join("out.txt").is_file(), "{}", text(4));
+    if has_git() {
+        assert!(text(5).contains("[app data]"), "{}", text(5));
+    }
+    assert!(!results[6].1, "{}", text(6));
     assert_eq!(
         std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
         "see @Videos"
     );
+    // Nothing the model was sent names where the folder, the workspace or the app's data
+    // are: the grant's parent and the data root both have unique names.
+    let grant_parent = outside.file_name().unwrap().to_str().unwrap().to_owned();
+    let data_root = h.root.file_name().unwrap().to_str().unwrap().to_owned();
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 7);
+    for request in &requests {
+        for name in [&grant_parent, &data_root] {
+            assert!(
+                !request.contains(name.as_str()),
+                "{name} reached the model: {request}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&outside);
 }
 

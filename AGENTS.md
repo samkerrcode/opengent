@@ -122,9 +122,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   call with an error before approval is asked. The built-in host refuses a `run_command` with invalid
   arguments (`command::parse`) or whose text names a granted folder as `@name` (#247: the shell can't use
   it; `workdir` can), once per run for the same command + `workdir` (`command::AliasRefusals`), so the
-  model can still mean something else by it. `run_command`'s output passes `command::PathScrub`
-  (granted folders → `@name`, workspace → `$WORKSPACE`, which commands get as an env var): the model is
-  never told where roots are on disk.
+  model can still mean something else by it — but not by repeating it in the same response: the
+  coordinator refuses an identical call again within a step (`CallEnd::Refused`; refusals are capped like
+  results). `run_command`'s whole result (output, sandbox notes, timeouts, sandbox errors) passes
+  `command::PathScrub`, built once per run with the roots (`Prepared::scrub`): granted folders → `@name`,
+  workspace → `$WORKSPACE` (also a command env var), the rest of the data root → `[app data]`. It is
+  redaction, not a boundary (SECURITY.md lists it out of scope); add any new command diagnostic inside
+  `command::format`, never after it.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
 - `src-tauri/src/isolation` – webview hardening for isolated (model-authored) frames. Every webview window must be

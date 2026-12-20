@@ -159,6 +159,8 @@ struct Inner {
 /// A run's workspace, once made: its roots and where each attachment was placed.
 struct Prepared {
     roots: Arc<Roots>,
+    /// How commands' results show the roots' host paths; built once, with the roots.
+    scrub: Arc<command::PathScrub>,
     /// Workspace-relative `inputs/…` path of each placed attachment, by attachment id.
     inputs: Arc<InputPaths>,
 }
@@ -186,11 +188,22 @@ impl Inner {
             folders: self.folders.clone(),
         });
         let inputs = Arc::new(inputs);
+        let scrub = Arc::new(command::PathScrub::new(&roots, self.native.data_root()));
         *guard = Some(Prepared {
             roots: roots.clone(),
+            scrub,
             inputs: inputs.clone(),
         });
         Ok((roots, inputs))
+    }
+
+    /// The scrub built with `roots`, or one built now for roots that weren't prepared here.
+    fn scrub(&self, roots: &Roots) -> Arc<command::PathScrub> {
+        let guard = self.prepared.lock().expect("roots lock");
+        match guard.as_ref() {
+            Some(p) if std::ptr::eq(p.roots.as_ref(), roots) => p.scrub.clone(),
+            _ => Arc::new(command::PathScrub::new(roots, self.native.data_root())),
+        }
     }
 
     fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
@@ -623,7 +636,7 @@ fn run_command(
     let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));
     let report = proxy.map(|p| runtime.block_on(p.stop()));
     // The model is never told where the workspace and granted folders are on disk.
-    let scrub = command::PathScrub::new(roots);
+    let scrub = inner.scrub(roots);
     let ran = ran.map_err(|e| scrub.apply(&e))?;
     command::format(&ran, req.timeout, report.as_ref(), &scrub)
 }

@@ -242,7 +242,8 @@ fn commands_in_folders() -> String {
         " To run a command in a granted folder, set `workdir` to `@name` (or `@name/sub`) and \
          use paths relative to it: the shell doesn't understand `@name`. Command output shows \
          paths in granted folders as `@name/…` and in the workspace as `{ws}/…`; write a \
-         read-only folder's output to `{ws}`."
+         read-only folder's output there (`\"{ws}/out.txt\"`). The file tools take workspace \
+         paths without it: `report.csv`, not `{ws}/report.csv`."
     )
 }
 
@@ -1541,6 +1542,11 @@ mod tests {
                 "{p}"
             );
             assert!(!p.contains("real path"), "invites probing: {p}");
+            let ws = crate::native::command::WORKSPACE_REF;
+            assert!(
+                p.contains(&format!("`report.csv`, not `{ws}/report.csv`")),
+                "file tools need the plain workspace path: {p}"
+            );
             let none = tools_prompt(&[], Some(&brief(Vec::new(), Some(sandboxed))), false);
             assert!(!none.contains("set `workdir`"), "no folders: {none}");
         }

@@ -60,6 +60,10 @@ matter:
 - Unencrypted local chat data. It relies on OS account isolation and disk encryption;
   per-chat encryption is a planned feature.
 - Attacks that need an already-compromised user account or a malicious local administrator.
+- Host paths in a `run_command` result. The app replaces the workspace, granted folder and
+  data folder paths it recognizes ([docs/features.md](docs/features.md#commands)), but that is
+  redaction, not a boundary: a command can print a path in a form it doesn't recognize.
+  A built-in file tool's own messages showing a host path stay in scope (*Native tools* above).
 - What the macOS sandbox allows by design: reading system locations (`/System`, `/Library`,
   `/Applications`, `/usr`, `/opt`, `/etc` and the like, except the data folders
   [listed in docs/features.md](docs/features.md#the-macos-sandbox)), hardware and OS facts,

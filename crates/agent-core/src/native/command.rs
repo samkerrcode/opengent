@@ -157,7 +157,7 @@ fn alias_refusal(command: &str, workdir: Option<&str>, folders: &[Root]) -> Opti
     if !command.contains('@') {
         return None;
     }
-    let (folder, rest) = command.match_indices('@').find_map(|(at, _)| {
+    let (folder, quoted, rest) = command.match_indices('@').find_map(|(at, _)| {
         let before = command[..at].chars().next_back();
         if before.is_some_and(|c| c.is_alphanumeric() || "_-.$@{\\/".contains(c)) {
             return None;
@@ -173,31 +173,23 @@ fn alias_refusal(command: &str, workdir: Option<&str>, folders: &[Root]) -> Opti
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphanumeric() || "_-.@".contains(c));
-            (!continues).then_some((f, after))
+            let quoted = before.is_some_and(|c| "'\"`".contains(c));
+            (!continues).then_some((f, quoted, after))
         })
     })?;
     let name = folder.alias.as_deref().unwrap_or_default();
     let fix = match workdir.map(|w| w.trim_end_matches(['/', '\\'])) {
-        Some(w) if w == format!("@{name}") => {
-            // The path the model meant, relative to where it already runs.
-            let sub = rest
-                .strip_prefix(['/', '\\'])
-                .and_then(|r| {
-                    r.split(|c: char| c.is_whitespace() || "'\";|&)".contains(c))
-                        .next()
-                })
-                .filter(|r| !r.is_empty());
-            match sub {
-                Some(sub) => format!(
-                    "the command already runs in `@{name}`: write paths relative to it, such \
-                     as `{sub}` for `@{name}/{sub}`"
-                ),
-                None => format!(
-                    "the command already runs in `@{name}`: write `.` for it, and paths \
-                     relative to it for what's inside"
-                ),
-            }
-        }
+        Some(w) if w == format!("@{name}") => match relative_example(quoted, rest) {
+            Some(sub) => format!(
+                "the command already runs in `@{name}`: write paths relative to it, such as \
+                 `{sub}` for `@{name}/{sub}`, and `.` for the folder itself"
+            ),
+            None => format!(
+                "the command already runs in `@{name}`: remove the `@{name}/` prefix and keep \
+                 the rest of the path and its quoting as they are, and write `.` for the \
+                 folder itself"
+            ),
+        },
         Some(w) => format!(
             "`workdir` (`{w}`) is where the command runs; to work in the granted folder, set \
              `workdir` to `@{name}` (or `@{name}/sub`) and use paths relative to it"
@@ -212,7 +204,7 @@ fn alias_refusal(command: &str, workdir: Option<&str>, folders: &[Root]) -> Opti
     } else {
         format!(
             " `@{name}` is read-only: write any output to the workspace, through \
-             `{WORKSPACE_REF}` (such as `{WORKSPACE_REF}/out.txt`)."
+             `{WORKSPACE_REF}` (such as `\"{WORKSPACE_REF}/out.txt\"`)."
         )
     };
     Some(format!(
@@ -223,12 +215,35 @@ fn alias_refusal(command: &str, workdir: Option<&str>, folders: &[Root]) -> Opti
     ))
 }
 
-/// Host paths in a command's output, as the model addresses them: a granted folder as
-/// `@name`, the workspace as [`WORKSPACE_REF`]. The model is never told where they are on
-/// disk, and a command's output (`pwd`, error messages, `git rev-parse`) would otherwise
-/// show it. Best effort: a command can still encode what it prints. Matched without regard
-/// to ASCII case (in every form the command may see on Windows), longest first, and only
-/// where the path ends: `/x/Videos2` is left alone for `/x/Videos`.
+/// How the app's data folder (outside the workspace) is shown in a command's result.
+pub(crate) const APP_DATA_REF: &str = "[app data]";
+
+/// The path after `@name/` in a command, as an example of what to write instead, when it
+/// can be read without parsing the shell: not quoted, and ending plainly at whitespace or
+/// an operator (no escape, quote or variable in it). `None` otherwise.
+fn relative_example(quoted: bool, rest: &str) -> Option<&str> {
+    if quoted {
+        return None;
+    }
+    let path = rest.strip_prefix(['/', '\\'])?;
+    let end = path
+        .find(|c: char| c.is_whitespace() || ";|&)<>".contains(c))
+        .unwrap_or(path.len());
+    let sub = &path[..end];
+    let plain =
+        !sub.is_empty() && !sub.contains(['\'', '"', '`', '$', '(']) && !sub.ends_with('\\');
+    plain.then_some(sub)
+}
+
+/// Host paths in a command's result, as the model addresses them: a granted folder as
+/// `@name`, the workspace as [`WORKSPACE_REF`], and the rest of the app's data folder (git's
+/// settings for commands are there) as [`APP_DATA_REF`]. The model is never told where they
+/// are on disk, and a command's output (`pwd`, error messages, `git rev-parse`) or the
+/// sandbox's notes would otherwise show it. Redaction, not a boundary: a path printed in a
+/// form not listed here (encoded, escaped, cut by the output limit) gets through.
+/// Matched without regard to ASCII case (in every form a command may see on Windows),
+/// longest first, and only where the path ends: `/x/Videos2` and `/x/Videos.bak` are left
+/// alone for `/x/Videos`, but a sentence's full stop ends it.
 #[derive(Debug, Default)]
 pub(crate) struct PathScrub {
     /// (ASCII-lowercased host path, replacement), longest first.
@@ -236,56 +251,83 @@ pub(crate) struct PathScrub {
 }
 
 impl PathScrub {
-    pub(crate) fn new(roots: &Roots) -> Self {
-        let mut rules = Vec::new();
-        let named = std::iter::once((&roots.workspace.path, WORKSPACE_REF.to_owned())).chain(
+    /// `data_root` is canonicalized here too (the run's roots already are), so this does
+    /// I/O: build it once per run, off the async runtime.
+    pub(crate) fn new(roots: &Roots, data_root: &std::path::Path) -> Self {
+        let mut named: Vec<(PathBuf, String)> =
+            vec![(roots.workspace.path.clone(), WORKSPACE_REF.to_owned())];
+        named.extend(
             roots
                 .folders
                 .iter()
-                .filter_map(|f| Some((&f.path, format!("@{}", f.alias.as_ref()?)))),
+                .filter_map(|f| Some((f.path.clone(), format!("@{}", f.alias.as_ref()?)))),
         );
+        named.push((data_root.to_path_buf(), APP_DATA_REF.to_owned()));
+        if let Ok(canonical) = std::fs::canonicalize(data_root) {
+            named.push((canonical, APP_DATA_REF.to_owned()));
+        }
+        let mut rules = Vec::new();
         for (path, to) in named {
             // A drive or filesystem root would replace every separator.
             if path.parent().is_none() {
                 continue;
             }
-            for form in path_forms(path) {
+            for form in path_forms(&path) {
                 rules.push((form.to_ascii_lowercase(), to.clone()));
             }
         }
         // Longest first, and equal forms side by side so `dedup_by` drops the repeats.
-        rules.sort_by_key(|(from, _)| (std::cmp::Reverse(from.len()), from.clone()));
+        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         rules.dedup_by(|a, b| a.0 == b.0);
         Self { rules }
     }
 
     pub(crate) fn apply(&self, text: &str) -> String {
+        // Every rule holds a separator; most output has none of these paths.
+        if self.rules.is_empty() || !text.contains(['/', '\\']) {
+            return text.to_owned();
+        }
         let mut out = text.to_owned();
+        // ASCII lowercasing keeps every byte offset, so matches in `lower` index `out` too.
+        // Replacements are ASCII, so both are rebuilt side by side, never re-lowercased.
+        let mut lower = out.to_ascii_lowercase();
         for (pattern, to) in &self.rules {
-            // ASCII lowercasing keeps every byte offset, so matches index `out` too.
-            let lower = out.to_ascii_lowercase();
             if !lower.contains(pattern.as_str()) {
                 continue;
             }
-            let mut next = String::with_capacity(out.len());
+            let (mut next, mut next_lower) = (String::new(), String::new());
             let (mut copied, mut from) = (0, 0);
             while let Some(found) = lower[from..].find(pattern.as_str()) {
                 let (start, end) = (from + found, from + found + pattern.len());
-                let ends = !out[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-                if ends {
+                if path_ends(&out[end..]) {
                     next.push_str(&out[copied..start]);
                     next.push_str(to);
+                    next_lower.push_str(&lower[copied..start]);
+                    next_lower.push_str(&to.to_ascii_lowercase());
                     copied = end;
                 }
                 from = end;
             }
+            if copied == 0 {
+                continue;
+            }
             next.push_str(&out[copied..]);
-            out = next;
+            next_lower.push_str(&lower[copied..]);
+            (out, lower) = (next, next_lower);
         }
         out
+    }
+}
+
+/// Whether a path matched just before `rest` ends there: `rest` doesn't go on with a name
+/// character, or with a `.` that starts an extension (`.bak`, `.mp4`).
+fn path_ends(rest: &str) -> bool {
+    let name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('.') => !chars.next().is_some_and(name),
+        Some(c) => !name(c),
+        None => true,
     }
 }
 
@@ -297,6 +339,8 @@ fn path_forms(path: &std::path::Path) -> Vec<String> {
     {
         let plain = crate::sandbox::plain(path).display().to_string();
         forms.push(plain.replace('\\', "/"));
+        // As JSON or a debug string writes it.
+        forms.push(plain.replace('\\', "\\\\"));
         forms.push(plain);
     }
     // macOS: `/tmp`, `/var` and `/etc` are links into `/private`.
@@ -436,11 +480,20 @@ pub(crate) fn format(
     network: Option<&Report>,
     scrub: &PathScrub,
 ) -> PathResult<String> {
+    // The whole result: output, the sandbox's notes (which can name a repository's files)
+    // and the app's own, so no source of text is left out by a later change.
+    describe(ran, timeout, network)
+        .map(|text| scrub.apply(&text))
+        .map_err(|text| scrub.apply(&text))
+}
+
+/// [`format`] before host paths are replaced.
+fn describe(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResult<String> {
     let o = &ran.outcome;
     let output = if o.output.trim().is_empty() {
         "(no output)".to_owned()
     } else {
-        scrub.apply(o.output.trim_end())
+        o.output.trim_end().to_owned()
     };
     let mut notes = String::new();
     if o.incomplete {
@@ -595,7 +648,8 @@ mod tests {
         // Only a read-only folder gets the note on where output goes.
         let ro = refusal("ls @Videos").unwrap();
         assert!(
-            ro.contains("`@Videos` is read-only") && ro.contains(&format!("`{WORKSPACE_REF}/")),
+            ro.contains("`@Videos` is read-only")
+                && ro.contains(&format!("`\"{WORKSPACE_REF}/out.txt\"`")),
             "{ro}"
         );
         assert!(!refusal("ls @my-repo").unwrap().contains("read-only"));
@@ -612,6 +666,7 @@ mod tests {
     #[test]
     fn a_command_already_in_the_folder_is_told_the_relative_path() {
         let folders = [folder("Videos", "/x/Videos", true)];
+        let generic = "remove the `@Videos/` prefix and keep the rest of the path and its quoting";
         for (cmd, workdir, hint) in [
             (
                 "ls @Videos/clips",
@@ -619,23 +674,30 @@ mod tests {
                 "such as `clips` for `@Videos/clips`",
             ),
             (
-                "ls '@Videos/a b'",
-                "@Videos/",
-                "such as `a` for `@Videos/a`",
-            ),
-            (
                 "cat @Videos/x.txt|wc",
                 "@Videos",
                 "`x.txt` for `@Videos/x.txt`",
             ),
-            ("find @Videos", "@Videos", "write `.` for it"),
+            (
+                r"ls @Videos\a\b.mp4",
+                "@Videos/",
+                r"`a\b.mp4` for `@Videos/a\b.mp4`",
+            ),
+            // Quoted, escaped or variable paths aren't parsed: the rule, not an example.
+            ("ls '@Videos/Family Holiday'", "@Videos", generic),
+            ("ls \"@Videos/Family Holiday/a.mp4\"", "@Videos", generic),
+            (r"ls @Videos/Family\ Holiday", "@Videos", generic),
+            ("ls @Videos/$NAME", "@Videos", generic),
+            ("find @Videos", "@Videos", generic),
         ] {
             let e = alias_refusal(cmd, Some(workdir), &folders).unwrap();
             assert!(
                 e.contains("already runs in `@Videos`") && e.contains(hint),
                 "{e}"
             );
+            assert!(e.contains("`.` for the folder itself"), "{e}");
             assert!(!e.contains("set `workdir`"), "circular: {e}");
+            assert!(!e.contains("`Family`"), "a quoted name cut short: {e}");
         }
     }
 
@@ -655,23 +717,26 @@ mod tests {
         assert!(refusals.check(&req("ls", None), &folders).is_none());
     }
 
-    #[test]
-    fn host_paths_in_output_are_shown_as_the_model_addresses_them() {
-        // A Unix-style test path as this platform writes it.
-        let host = |p: &str| {
-            if cfg!(windows) {
-                format!(r"C:{}", p.replace('/', "\\"))
-            } else {
-                p.to_owned()
-            }
-        };
-        let canonical = |p: &str| {
-            if cfg!(windows) {
-                format!(r"\\?\{}", host(p))
-            } else {
-                host(p)
-            }
-        };
+    // A Unix-style test path as this platform writes it.
+    fn host(p: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:{}", p.replace('/', "\\"))
+        } else {
+            p.to_owned()
+        }
+    }
+
+    fn canonical(p: &str) -> String {
+        if cfg!(windows) {
+            format!(r"\\?\{}", host(p))
+        } else {
+            host(p)
+        }
+    }
+
+    /// The workspace `/data/ws/c1` in the app's data folder `/data`, and the granted folders
+    /// `@Videos` and `@projects`.
+    fn test_scrub() -> PathScrub {
         let roots = Roots {
             workspace: Root {
                 alias: None,
@@ -680,11 +745,15 @@ mod tests {
             },
             folders: vec![
                 folder("Videos", &canonical("/Users/Sam/Videos"), false),
-                // A folder that holds the workspace: the longer path wins.
-                folder("data", &canonical("/data"), false),
+                folder("projects", &canonical("/projects"), false),
             ],
         };
-        let scrub = PathScrub::new(&roots);
+        PathScrub::new(&roots, std::path::Path::new(&canonical("/data")))
+    }
+
+    #[test]
+    fn host_paths_in_output_are_shown_as_the_model_addresses_them() {
+        let scrub = test_scrub();
         let sep = std::path::MAIN_SEPARATOR;
         for (raw, want) in [
             (host("/Users/Sam/Videos"), "@Videos".to_owned()),
@@ -697,32 +766,106 @@ mod tests {
                 "'@Videos'.".to_owned(),
             ),
             (
+                format!("in {}. Next", host("/Users/Sam/Videos")),
+                "in @Videos. Next".to_owned(),
+            ),
+            (
                 host("/data/ws/c1/.home"),
                 format!("{WORKSPACE_REF}{sep}.home"),
             ),
             (host("/data/ws/c1"), WORKSPACE_REF.to_owned()),
-            (host("/data/other"), format!("@data{sep}other")),
+            // The rest of the data folder, such as commands' git settings.
             (
-                format!("{} {}", host("/Users/Sam/Videos2"), host("/data/ws/c12")),
-                format!("{} @data{sep}ws{sep}c12", host("/Users/Sam/Videos2")),
+                format!("file:{}\tuser.name=x", host("/data/command-git/gitconfig")),
+                format!("file:{APP_DATA_REF}{sep}command-git{sep}gitconfig\tuser.name=x"),
             ),
+            (
+                host("/data/ws/c12"),
+                format!("{APP_DATA_REF}{sep}ws{sep}c12"),
+            ),
+            (host("/projects/app"), format!("@projects{sep}app")),
+            // Siblings that only start the same way are someone else's paths.
+            (host("/Users/Sam/Videos2"), host("/Users/Sam/Videos2")),
+            (host("/Users/Sam/Videos-old"), host("/Users/Sam/Videos-old")),
+            (host("/Users/Sam/Videos.bak"), host("/Users/Sam/Videos.bak")),
+            (host("/Users/Sam/Videos.mp4"), host("/Users/Sam/Videos.mp4")),
             ("nothing here".to_owned(), "nothing here".to_owned()),
         ] {
             assert_eq!(scrub.apply(&raw), want, "{raw}");
         }
-        if cfg!(windows) {
-            assert_eq!(scrub.apply(r"\\?\C:\Users\Sam\Videos\a"), r"@Videos\a");
-            assert_eq!(scrub.apply("C:/Users/Sam/Videos/a"), "@Videos/a");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_windows_form_of_a_path_is_replaced() {
+        let scrub = test_scrub();
+        for (raw, want) in [
+            (r"\\?\C:\Users\Sam\Videos\a", r"@Videos\a"),
+            ("C:/Users/Sam/Videos/a", "@Videos/a"),
+            (
+                r#"{"p":"C:\\Users\\Sam\\Videos\\a"}"#,
+                r#"{"p":"@Videos\\a"}"#,
+            ),
+        ] {
+            assert_eq!(scrub.apply(raw), want, "{raw}");
         }
-        // Command output is scrubbed; the app's own notes stay as they are.
-        let text = super::format(
-            &ran(Exit::Code(0), &host("/Users/Sam/Videos/a.mp4")),
-            Duration::from_secs(1),
-            None,
-            &scrub,
-        )
-        .unwrap();
-        assert!(text.ends_with(&format!("@Videos{sep}a.mp4")), "{text}");
+        // A share: its verbatim and plain forms.
+        let share = Roots {
+            workspace: Root {
+                alias: None,
+                path: r"\\?\C:\data\ws".into(),
+                writable: true,
+            },
+            folders: vec![folder("Team", r"\\?\UNC\server\share\Team", false)],
+        };
+        let scrub = PathScrub::new(&share, std::path::Path::new(r"C:\data"));
+        assert_eq!(scrub.apply(r"\\server\share\Team\x"), r"@Team\x");
+        assert_eq!(scrub.apply(r"\\?\UNC\server\share\Team\x"), r"@Team\x");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_private_folder_is_also_replaced_by_its_link() {
+        let roots = Roots {
+            workspace: Root {
+                alias: None,
+                path: "/private/var/ws".into(),
+                writable: true,
+            },
+            folders: vec![folder("t", "/private/tmp/t", false)],
+        };
+        let scrub = PathScrub::new(&roots, std::path::Path::new("/nonexistent/data"));
+        assert_eq!(scrub.apply("/tmp/t/a /private/tmp/t/b"), "@t/a @t/b");
+        assert_eq!(scrub.apply("/var/ws/x"), format!("{WORKSPACE_REF}/x"));
+    }
+
+    /// The whole result is scrubbed: output, the sandbox's notes (Windows' notes on moved git
+    /// files name them by path), and a timeout's output so far.
+    #[test]
+    fn every_part_of_a_command_result_is_scrubbed() {
+        let scrub = test_scrub();
+        let sep = std::path::MAIN_SEPARATOR;
+        let t = Duration::from_secs(1);
+        let mut noted = ran(Exit::Code(0), &host("/Users/Sam/Videos/a.mp4"));
+        noted.outcome.notes = vec![format!(
+            "Moved aside {} while the command ran",
+            host("/projects/repo/.git/config")
+        )];
+        let text = super::format(&noted, t, None, &scrub).unwrap();
+        assert!(text.contains(&format!("@Videos{sep}a.mp4")), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Moved aside @projects{sep}repo{sep}.git{sep}config"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&host("/Users")) && !text.contains(&host("/projects")),
+            "{text}"
+        );
+        let timed_out = ran(Exit::TimedOut, &host("/data/ws/c1/out.log"));
+        let e = super::format(&timed_out, t, None, &scrub).unwrap_err();
+        assert!(e.contains(&format!("{WORKSPACE_REF}{sep}out.log")), "{e}");
     }
 
     #[test]
