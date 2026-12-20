@@ -46,6 +46,8 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
+#[cfg(windows)]
+pub(crate) use exec::plain;
 pub use exec::{shell_launch, CommandOutcome, Exit, Limits, Pause, ShellDirs};
 
 /// What the confined processes may reach on the network.

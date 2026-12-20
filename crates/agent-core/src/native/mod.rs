@@ -13,6 +13,7 @@
 pub(crate) mod command;
 pub(crate) mod files;
 mod folders;
+pub mod git;
 mod host;
 mod location;
 pub mod network;

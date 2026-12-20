@@ -71,6 +71,60 @@ pub struct NativeToolsSettings {
     pub allowed_domains: Vec<String>,
     /// Domains no command may reach, whatever any list says; never asked about.
     pub blocked_domains: Vec<String>,
+    /// Who commands' git commits are authored by where a repository doesn't set its own
+    /// (`native::git`); `None` = the app itself. The user's choice: set only in Settings.
+    pub git_author: Option<GitIdentity>,
+}
+
+/// A git name and email, as `user.name` / `user.email` would hold them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+/// Longest name and email a git identity may have, in characters.
+const MAX_GIT_NAME: usize = 100;
+const MAX_GIT_EMAIL: usize = 254;
+
+impl GitIdentity {
+    /// Both values trimmed; what `validate` checks.
+    fn normalize(&mut self) {
+        for v in [&mut self.name, &mut self.email] {
+            let trimmed = v.trim();
+            if trimmed.len() != v.len() {
+                *v = trimmed.to_owned();
+            }
+        }
+    }
+
+    /// Both values present, without control characters (they'd break the config file git
+    /// reads them from) or angle brackets (git can't put them in a commit), and the email
+    /// without spaces and with an `@`.
+    pub fn validate(&self) -> Result<()> {
+        let invalid = |m: &str| Err(Error::InvalidInput(m.into()));
+        for (what, v, max) in [
+            ("name", &self.name, MAX_GIT_NAME),
+            ("email", &self.email, MAX_GIT_EMAIL),
+        ] {
+            if v.trim().is_empty() {
+                return invalid(&format!("the git {what} is empty"));
+            }
+            if v.chars().count() > max {
+                return invalid(&format!("the git {what} is longer than {max} characters"));
+            }
+            if v.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+                return invalid(&format!(
+                    "the git {what} can't contain `<`, `>` or control characters"
+                ));
+            }
+        }
+        if self.email.chars().any(char::is_whitespace) || !self.email.contains('@') {
+            return invalid("the git email must be an address like name@example.com");
+        }
+        Ok(())
+    }
 }
 
 impl Default for NativeToolsSettings {
@@ -84,6 +138,7 @@ impl Default for NativeToolsSettings {
             network: CommandNetwork::default(),
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
+            git_author: None,
         }
     }
 }
@@ -290,10 +345,16 @@ impl Validate for NativeToolsSettings {
                 )));
             }
         }
+        if let Some(author) = &self.git_author {
+            author.validate()?;
+        }
         Ok(())
     }
 
     fn normalize(&mut self) -> Result<()> {
+        if let Some(author) = &mut self.git_author {
+            author.normalize();
+        }
         for (what, list) in [
             ("allowed", &mut self.allowed_domains),
             ("blocked", &mut self.blocked_domains),
@@ -661,7 +722,8 @@ mod tests {
             "allow_name_lookups": false,
             "network": "ask",
             "allowed_domains": [],
-            "blocked_domains": []
+            "blocked_domains": [],
+            "git_author": null
         });
         expected["artifacts"] =
             json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
@@ -839,6 +901,54 @@ mod tests {
                 .allowed_domains,
             ["api.github.com"]
         );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn git_author_is_off_by_default_stored_trimmed_and_checked() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        assert_eq!(store.get().native_tools.git_author, None, "the app's own");
+        let next = store
+            .update(&json!({ "native_tools": { "git_author": {
+                "name": "  Ada Lovelace ", "email": "ada@example.com\t"
+            } } }))
+            .unwrap();
+        let ada = GitIdentity {
+            name: "Ada Lovelace".into(),
+            email: "ada@example.com".into(),
+        };
+        assert_eq!(next.native_tools.git_author.as_ref(), Some(&ada));
+        assert_eq!(
+            SettingsStore::load(&root).unwrap().get().native_tools,
+            next.native_tools,
+            "persisted"
+        );
+        for (name, email) in [
+            ("", "ada@example.com"),
+            ("Ada", " "),
+            ("Ada\n[core]", "ada@example.com"),
+            ("Ada <x@y.z>", "ada@example.com"),
+            ("Ada", "ada@example.com>"),
+            ("Ada", "ada example.com"),
+            ("Ada", "ada at example.com"),
+            (&"a".repeat(MAX_GIT_NAME + 1), "ada@example.com"),
+        ] {
+            let e = store
+                .update(
+                    &json!({ "native_tools": { "git_author": { "name": name, "email": email } } }),
+                )
+                .unwrap_err();
+            assert!(matches!(e, Error::InvalidInput(_)), "{name:?} {email:?}");
+        }
+        assert!(store
+            .update(&json!({ "native_tools": { "git_author": { "name": "Ada" } } }))
+            .is_err());
+        assert_eq!(store.get().native_tools.git_author.as_ref(), Some(&ada));
+        let cleared = store
+            .update(&json!({ "native_tools": { "git_author": null } }))
+            .unwrap();
+        assert_eq!(cleared.native_tools.git_author, None);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

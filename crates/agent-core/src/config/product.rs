@@ -15,6 +15,9 @@ pub struct ProductInfo {
     pub identifier: &'static str,
     pub version: &'static str,
     pub description: &'static str,
+    /// The committer address of commits made by commands (`native::git`), with
+    /// `display_name` as the name. Never a real person's address.
+    pub git_email: &'static str,
 }
 
 const PRODUCT: ProductInfo = ProductInfo {
@@ -24,6 +27,7 @@ const PRODUCT: ProductInfo = ProductInfo {
     identifier: env!("PRODUCT_IDENTIFIER"),
     version: env!("PRODUCT_VERSION"),
     description: env!("PRODUCT_DESCRIPTION"),
+    git_email: env!("PRODUCT_GIT_EMAIL"),
 };
 
 pub const fn product() -> &'static ProductInfo {
@@ -41,5 +45,6 @@ mod tests {
         assert!(p.data_dir_name.starts_with('.'));
         assert!(p.identifier.contains('.'));
         assert_eq!(p.version.split('.').count(), 3);
+        assert!(p.git_email.contains('@'));
     }
 }

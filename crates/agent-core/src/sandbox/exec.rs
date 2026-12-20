@@ -356,7 +356,7 @@ fn ps_module_path(program_files: &Path, system_root: &Path) -> OsString {
 /// → `\\s\x`): `cmd.exe` refuses a verbatim working directory, and many programs mishandle
 /// one in `HOME` or `TEMP`.
 #[cfg(windows)]
-pub(super) fn plain(path: &std::path::Path) -> PathBuf {
+pub(crate) fn plain(path: &std::path::Path) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path.to_path_buf();
     };

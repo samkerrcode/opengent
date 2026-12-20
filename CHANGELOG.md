@@ -14,6 +14,14 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Added
+
+- **Commands**: Git commits made by commands no longer fail with *Author identity unknown*.
+  They are committed by OpenGent, so you can tell them apart in `git log`, and authored by
+  the repository's own identity, OpenGent, or a name and email you choose under *Settings →
+  Native tools → Commands → Git commits* (**Use my git settings** fills them in from your own
+  git configuration).
+
 ### Changed
 
 - **Tools**: When the model addresses a workspace folder or file as if it were a granted

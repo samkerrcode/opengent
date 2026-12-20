@@ -28,7 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
-| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in. Their git commits need no setup and are marked as the app's |
 | | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code |
@@ -642,6 +642,33 @@ too, so background processes and servers don't keep running. The permission and 
 switch are checked at every call, in Rust. The [command line](#command-line-opengent) runs
 commands under the same stored switch and permissions, and can't turn the switch on.
 
+**Git commits.** Commands see none of your git settings, so the app gives git an identity,
+and commits work without the model setting one. Every commit a command makes (and every
+rebase, merge or tag) is *committed* by OpenGent (`opengent@noreply.invalid`, an address
+that can never reach anyone), so you can tell it apart: `git log --format='%an / %cn'`
+shows both names, and GitHub shows *authored by … committed by …*. Its *author* is the
+`user.name` and `user.email` the repository's own configuration sets, if it sets them;
+otherwise OpenGent, or you, if you choose:
+
+1. In *Settings → Native tools → Commands → Git commits*, turn on **Author commits as me**.
+2. Enter a name and email, or click **Use my git settings** to fill them in from your own
+   git settings (`user.name` and `user.email`; the app runs `git config --global` itself,
+   outside any sandbox, and reads only those two values).
+3. Click **Save**. It applies from the next command, in every chat and agent, schedules and
+   the command line included. Turn the switch off to go back to OpenGent.
+
+The app writes the author into a `.gitconfig` file in the root of the chat's workspace
+before each command and points git at it as the command's global settings (with
+`GIT_CONFIG_GLOBAL`; the committer is set with `GIT_COMMITTER_NAME` and
+`GIT_COMMITTER_EMAIL`). Settings the command keeps in `~/.gitconfig` (its `.home`) are still
+read, but `git config --global` writes to the workspace's file, which is written again before
+the next command, so its changes don't last; models can use `git config --file
+~/.gitconfig` instead. Models are told not to set another identity unless you ask: an
+identity given for one commit (`git -c user.name=…`, `--author`) still becomes its author,
+but never its committer. Because the file is in the workspace, **a command can read the name
+and email you save** and pass them to the model, and so to its provider; nothing is shared
+until you save them.
+
 #### The macOS sandbox
 
 On macOS every command runs under Seatbelt, the sandbox built into the macOS kernel (the
@@ -714,10 +741,8 @@ folder), so a prepared copy can't be swapped in. Everything else git needs works
 `git worktree add` and `prune`, and `git push -u` or `git branch -u` (they save tracking
 settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
 named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
-limit, so a command can clone or set up a repository there. Commits need an identity
-(`-c user.name=… -c user.email=…`), since a command can't see your own git settings; models
-are told this, and to ask you for the name and email rather than make one up. This applies on
-Windows too.
+limit, so a command can clone or set up a repository there. Commits work without setting an
+identity (see *Git commits* under [Commands](#commands)). This applies on Windows too.
 
 #### The Windows sandbox
 
@@ -864,6 +889,14 @@ the next command. Other differences from macOS:
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
 | Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` (Windows PowerShell 5.1) on Windows |
+
+Commits can't be signed: your GPG and SSH keys and their agents are out of a command's
+reach. In a repository that requires signing (`commit.gpgsign`), a command's commit fails,
+and models are told to tell you rather than turn signing off. Identities your own git
+settings choose per repository (with `includeIf`) aren't seen: commands get the one name and
+email you saved, unless the repository's own configuration sets them. If a command puts
+something the app can't replace where the workspace's `.gitconfig` goes (a folder), git has
+no identity in that chat until it's removed.
 
 On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
 script before it runs. On a computer where application control (WDAC or AppLocker) puts

@@ -24,7 +24,7 @@ use crate::mcp::{McpManager, PermissionScope, ScopePolicies, ScopedServerView, S
 use crate::providers::ToolSpec;
 use crate::sandbox::proxy::{Proxy, SystemUpstream};
 use crate::sandbox::Network;
-use crate::settings::{Settings, SettingsStore};
+use crate::settings::{NativeToolsSettings, Settings, SettingsStore};
 use crate::storage::{self, AttachmentMeta, AttachmentStore, Db};
 
 /// What the system prompt says about the built-in tools.
@@ -538,12 +538,8 @@ impl BuiltinHost {
                     Group::Native if tool == RUN_COMMAND => {
                         let roots = roots.expect("native calls have roots");
                         let settings = host.settings.get().native_tools;
-                        let network = inner.native.commands_network(&settings);
-                        let allow = settings.allow_unsandboxed_commands;
-                        run_command(
-                            &inner, &roots, &arguments, allow, network, &cancel, &runtime,
-                        )
-                        .map(Ran::Text)
+                        run_command(&inner, &roots, &arguments, &settings, &cancel, &runtime)
+                            .map(Ran::Text)
                     }
                     Group::Native => {
                         let roots = roots.expect("native calls have roots");
@@ -574,23 +570,24 @@ impl BuiltinHost {
     }
 }
 
-/// Runs one `run_command` call through the sandbox launch path; `allow_unsandboxed` is the
-/// user's opt-in, read at dispatch. A confined command gets a proxy of its own when
-/// commands may use the network and `network` (`NativeTools::commands_network`: this
-/// computer's sandbox can hold it to the proxy, on the user's terms); the proxy stops with
-/// the command.
+/// Runs one `run_command` call through the sandbox launch path, under `settings` as read at
+/// dispatch: the user's opt-in to unsandboxed commands and their choice of git author. A
+/// confined command gets a proxy of its own when commands may use the network
+/// (`NativeTools::commands_network`: this computer's sandbox can hold it to the proxy, on
+/// the user's terms); the proxy stops with the command.
 fn run_command(
     inner: &Inner,
     roots: &Roots,
     arguments: &Value,
-    allow_unsandboxed: bool,
-    network: bool,
+    settings: &NativeToolsSettings,
     cancel: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
-    let (launch, mut policy) =
-        command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
+    let data_root = inner.native.data_root().to_path_buf();
+    let author = settings.git_author.as_ref();
+    let (launch, mut policy) = command::prepare(roots, &req, data_root, author)?;
+    let network = inner.native.commands_network(settings);
     let mut limits = command::limits(&req, inner.result_cap);
     let sandbox = inner.native.sandbox();
     let gate = (sandbox.enforced() && network)
@@ -610,6 +607,7 @@ fn run_command(
         policy.local_ports = local_ports;
         limits.pause = Some(proxy.pause());
     }
+    let allow_unsandboxed = settings.allow_unsandboxed_commands;
     let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));
     let report = proxy.map(|p| runtime.block_on(p.stop()));
     command::format(&ran?, req.timeout, report.as_ref())
