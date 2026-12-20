@@ -613,15 +613,18 @@ async fn search_finds_text_past_an_attachments_excerpt() {
     );
 }
 
-/// An agent saved before `search_files` existed has no entry for it: it takes the agent's
-/// `read_file` permission, so a scheduled run searches without waiting for an approval,
-/// unless the agent's New tools is Off or it can't read files.
+/// An agent saved before `search_files` existed has no entry for it: it takes the stricter of
+/// the agent's `read_file` and `list_files` permissions, so a scheduled run searches without
+/// waiting for an approval, unless the agent's New tools is Off or it can't read or list files.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
     let h = harness();
     enable_native(&h);
     let db = h.services.db.clone();
-    let agent_chat = |default_model: ModelRef, new_tools: ToolPolicy, read_file: ToolPolicy| {
+    let agent_chat = |default_model: ModelRef,
+                      new_tools: ToolPolicy,
+                      read_file: ToolPolicy,
+                      list_files: ToolPolicy| {
         let db = db.clone();
         async move {
             db.call(move |c| {
@@ -640,7 +643,7 @@ async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
                             default_policy: Some(new_tools),
                             policies: [
                                 ("read_file".to_owned(), read_file),
-                                ("list_files".to_owned(), ToolPolicy::AlwaysAllow),
+                                ("list_files".to_owned(), list_files),
                                 ("preview_data".to_owned(), ToolPolicy::AlwaysAllow),
                                 ("write_file".to_owned(), ToolPolicy::Ask),
                                 ("edit_file".to_owned(), ToolPolicy::Ask),
@@ -664,7 +667,8 @@ async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
     };
 
     let (model, _) = scripted(&h, vec![SEARCH_CALL, DONE_TEXT]).await;
-    let chat = agent_chat(model.clone(), ToolPolicy::Ask, ToolPolicy::AlwaysAllow).await;
+    let allow = ToolPolicy::AlwaysAllow;
+    let chat = agent_chat(model.clone(), ToolPolicy::Ask, allow, allow).await;
     let sink = Collector::default();
     launch(&h.services, unattended(chat, model), sink.clone(), |_| {})
         .await
@@ -675,12 +679,13 @@ async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
     let (content, is_error) = tool_result(&db, chat).await;
     assert!(!is_error, "{content}");
 
-    for (new_tools, read_file) in [
-        (ToolPolicy::Block, ToolPolicy::AlwaysAllow),
-        (ToolPolicy::Ask, ToolPolicy::Block),
+    for (new_tools, read_file, list_files) in [
+        (ToolPolicy::Block, allow, allow),
+        (ToolPolicy::Ask, ToolPolicy::Block, allow),
+        (ToolPolicy::Ask, allow, ToolPolicy::Block),
     ] {
         let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
-        let chat = agent_chat(model.clone(), new_tools, read_file).await;
+        let chat = agent_chat(model.clone(), new_tools, read_file, list_files).await;
         let sink = Collector::default();
         launch(&h.services, unattended(chat, model), sink.clone(), |_| {})
             .await
@@ -689,8 +694,8 @@ async fn an_agent_saved_before_search_existed_searches_as_it_reads() {
         let offered = offered_tools(&requests.await.unwrap()[0]);
         assert!(
             !offered.iter().any(|t| t == "search_files")
-                && offered.iter().any(|t| t == "list_files"),
-            "New tools {new_tools:?}, read_file {read_file:?}: {offered:?}"
+                && offered.iter().any(|t| t == "preview_data"),
+            "New tools {new_tools:?}, read {read_file:?}, list {list_files:?}: {offered:?}"
         );
     }
 }

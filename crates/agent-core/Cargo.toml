@@ -62,15 +62,18 @@ base64 = "0.22.1"
 # Local-time schedule math (weekday/time-of-day recurrences across DST). Already in the
 # lockfile via rmcp; `clock` adds the OS time-zone lookup.
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
-# `search_files`: the pattern engine (linear time, so model-written patterns can't blow up).
-# Already in the lockfile via Tauri; `unicode-case`/`unicode-perl` for case-insensitive
-# matching and `\w`, `\d`, `\b` beyond ASCII.
-regex = { version = "=1.13.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+# `search_files`: the pattern engine `regex` is built on (already in the lockfile through it),
+# used directly for its span search: a long line is searched a window at a time, each window
+# seeing the bytes around it for `$` and `\b`. Linear time, so model-written patterns can't
+# blow up; `unicode` for `\p{..}` classes and case-insensitive matching beyond ASCII (the app
+# already builds these tables through Tauri). `regex-syntax` for `escape` (literal patterns).
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "dfa-onepass", "perf", "unicode"] }
+regex-syntax = { version = "=0.8.11", default-features = false, features = ["std"] }
 # `search_files`: git's ignore language (`ignore::gitignore` only, never `ignore::Walk`: the
 # walk, containment and budgets stay first-party) and globs with braces and `**` (`globset`,
-# which `ignore` builds on).
+# which `ignore` builds on, with its default features).
 ignore = "=0.4.35"
-globset = { version = "=0.4.22", default-features = false }
+globset = "=0.4.22"
 
 [target.'cfg(unix)'.dependencies]
 # Native file tools: `O_NONBLOCK` so opening a FIFO can't hang a tool worker that holds the

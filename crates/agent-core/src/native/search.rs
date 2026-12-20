@@ -3,7 +3,8 @@
 //! under a folder is found by this module's own walk, which never follows symlinks or
 //! reparse points, skips hidden entries (`.git` included) and, unless asked, what
 //! `.gitignore` files inside the workspace or folder exclude, and opens each file through
-//! `open_read`'s re-checks. Matching is line by line on the linear-time `regex` engine.
+//! `open_read`'s re-checks. Matching is line by line on the linear-time `regex-automata` engine,
+//! a long line a window at a time so that time and cancellation are checked within it.
 //!
 //! Every call is bounded (`Limits`): results, output, directory entries, bytes and time. Hitting
 //! a bound makes the search *incomplete*, and the result's first line says so: history keeps
@@ -19,13 +20,14 @@ use std::time::{Duration, Instant};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
-use regex::{Regex, RegexBuilder};
+use regex_automata::meta::Regex;
+use regex_automata::util::syntax;
+use regex_automata::Input;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::files::{check_cancel, size_text, ToolDef, MAX_READ_BYTES};
 use super::paths::{display_of, is_git_name, open_read, Access, PathResult, Resolved, Root, Roots};
-use crate::config::is_link_or_reparse;
 use crate::domain::ToolAccess;
 
 pub(crate) const SEARCH_FILES: &str = "search_files";
@@ -38,14 +40,15 @@ const MAX_CONTEXT_LINES: u64 = 5;
 const LINE_CHARS: usize = 500;
 /// Longest `pattern` or `glob`, in characters.
 const MAX_PATTERN_CHARS: usize = 1_024;
-/// Compiled size of a pattern (`RegexBuilder::size_limit`), and of its lazy DFA's cache.
+/// Compiled size of a pattern (its NFA and one-pass DFA), and of its lazy DFA's cache.
 const REGEX_SIZE: usize = 2 * 1024 * 1024;
 /// Bytes at the start of a file checked for a NUL (binary).
 const SNIFF_BYTES: usize = 8 * 1024;
-/// A `.gitignore` larger than this isn't read: its rules don't apply.
-const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
-/// Lines between cancellation and time checks while a file is scanned.
+/// A `.gitignore` larger than this isn't read: its rules don't apply. Real ones are a few KB.
+const MAX_IGNORE_FILE_BYTES: u64 = 64 * 1024;
+/// Lines, or bytes, between cancellation and time checks while a file is scanned.
 const CHECK_EVERY: u64 = 256;
+const CHECK_BYTES: u64 = 1024 * 1024;
 /// Characters kept for the summary lines when the body's budget is set.
 const HEADER_RESERVE: usize = 500;
 
@@ -61,6 +64,14 @@ pub(crate) struct Limits {
     /// Directory entries read.
     pub entries: usize,
     pub time: Duration,
+    /// Bytes of a line one search looks at: a longer line is searched in windows this long,
+    /// with time and cancellation checked between them. A match costs at most linear time,
+    /// but some patterns cost far more per byte than others (a lazy DFA that keeps
+    /// rebuilding), up to seconds for a 16 MB line.
+    pub window: usize,
+    /// How far consecutive windows overlap: a match longer than this that crosses a
+    /// window's end can be missed. Less than `window`.
+    pub overlap: usize,
 }
 
 impl Limits {
@@ -70,6 +81,8 @@ impl Limits {
         bytes: 64 * 1024 * 1024,
         entries: 25_000,
         time: Duration::from_secs(5),
+        window: 1024 * 1024,
+        overlap: 64 * 1024,
     };
 }
 
@@ -173,6 +186,9 @@ impl NameGlob {
                 "`glob` is longer than {MAX_PATTERN_CHARS} characters"
             ));
         }
+        // A `/` anywhere, a leading `./` or `/` too, makes it a path under `path`: `./*.rs`
+        // is the files at the top, `*.rs` those at any depth.
+        let by_path = text.contains('/');
         let mut glob = text
             .trim_start_matches("./")
             .trim_start_matches('/')
@@ -190,10 +206,7 @@ impl NameGlob {
             .build()
             .map_err(|e| format!("`glob` isn't valid: {e}"))?
             .compile_matcher();
-        Ok(Self {
-            matcher,
-            by_path: glob.contains('/'),
-        })
+        Ok(Self { matcher, by_path })
     }
 
     fn matches(&self, rel: &str, name: &str) -> bool {
@@ -262,8 +275,9 @@ fn parse(args: &Value) -> PathResult<Query> {
     })
 }
 
-/// A literal pattern goes through `regex::escape` into the same engine (which has literal
-/// fast paths), so there is one code path. Size limits bound what a model's pattern costs.
+/// A literal pattern goes through `regex_syntax::escape` into the same engine (which has
+/// literal fast paths), so there is one code path. Size limits bound what a model's pattern
+/// costs to build and hold; `Limits::window` bounds what one search of it costs.
 fn compile(pattern: &str, regex: bool, case_sensitive: bool) -> PathResult<Regex> {
     let chars = pattern.chars().count();
     if chars > MAX_PATTERN_CHARS {
@@ -279,22 +293,79 @@ fn compile(pattern: &str, regex: bool, case_sensitive: bool) -> PathResult<Regex
     let source = if regex {
         Cow::Borrowed(pattern)
     } else {
-        Cow::Owned(regex::escape(pattern))
+        Cow::Owned(regex_syntax::escape(pattern))
     };
-    RegexBuilder::new(&source)
-        .case_insensitive(!case_sensitive)
-        .size_limit(REGEX_SIZE)
-        .dfa_size_limit(REGEX_SIZE)
-        .build()
-        .map_err(|e| match e {
-            regex::Error::CompiledTooBig(_) => {
-                "`pattern` is too complex to search with; use fewer or smaller repetitions".into()
-            }
-            e => format!(
+    Regex::builder()
+        .syntax(syntax::Config::new().case_insensitive(!case_sensitive))
+        .configure(
+            Regex::config()
+                .nfa_size_limit(Some(REGEX_SIZE))
+                .onepass_size_limit(Some(REGEX_SIZE))
+                .dfa_size_limit(Some(REGEX_SIZE))
+                .hybrid_cache_capacity(REGEX_SIZE),
+        )
+        .build(&source)
+        .map_err(|e| match e.syntax_error() {
+            Some(e) => format!(
                 "`pattern` isn't a valid regular expression: {e}\nSet `regex` to false to \
                  search for the text as written."
             ),
+            None if e.size_limit().is_some() => {
+                "`pattern` is too complex to search with; use fewer or smaller repetitions".into()
+            }
+            None => format!("`pattern` can't be searched with: {e}"),
         })
+}
+
+/// What looking for a match in one line came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// A match, as a byte range of the line.
+    Hit(usize, usize),
+    None,
+    /// `more` said to stop before the whole line was searched.
+    Stopped,
+}
+
+/// A match of `re` in `line`, searching at most `window` bytes at a time and asking `more`
+/// before each window of a longer line. The windows overlap by `overlap` bytes, and each one
+/// sees the rest of the line for look-around (`^`, `$`, `\b`), so whatever a window finds is
+/// a match of the whole line; a match longer than `overlap` that crosses a window's end can
+/// be missed. It may not be the line's leftmost match: only whether, and roughly where.
+fn find(
+    re: &Regex,
+    line: &str,
+    window: usize,
+    overlap: usize,
+    mut more: impl FnMut() -> PathResult<bool>,
+) -> PathResult<Found> {
+    let hit = |m: regex_automata::Match| Found::Hit(m.start(), m.end());
+    if line.len() <= window {
+        return Ok(re.search(&Input::new(line)).map_or(Found::None, hit));
+    }
+    // A char boundary at or before `at` (one is at most 3 bytes back).
+    let floor = |mut at: usize| {
+        while !line.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let mut start = 0;
+    loop {
+        if !more()? {
+            return Ok(Found::Stopped);
+        }
+        let end = floor((start + window).min(line.len()));
+        if let Some(m) = re.search(&Input::new(line).span(start..end)) {
+            return Ok(hit(m));
+        }
+        if end == line.len() {
+            return Ok(Found::None);
+        }
+        // Always forward, if need be without overlap (a window barely longer than it).
+        let next = floor(end - overlap.min(end));
+        start = if next > start { next } else { end };
+    }
 }
 
 /// Why a search ended before it was complete.
@@ -314,6 +385,8 @@ struct Skipped {
     not_utf8: usize,
     oversized: usize,
     unreadable: usize,
+    /// Windows: cloud files not on this computer (opening one would download it).
+    online_only: usize,
     hidden: usize,
     ignored: usize,
     links: usize,
@@ -392,6 +465,8 @@ struct Search<'a> {
     stop: Option<Stop>,
     /// A folder's entries weren't all read: the entry budget ran out.
     exhausted: bool,
+    /// A match was found that didn't fit in the output.
+    dropped: bool,
     skipped: Skipped,
 }
 
@@ -422,6 +497,7 @@ impl<'a> Search<'a> {
             single: false,
             stop: None,
             exhausted: false,
+            dropped: false,
             skipped: Skipped::default(),
         }
     }
@@ -567,7 +643,7 @@ impl<'a> Search<'a> {
                 self.skipped.unreadable += 1;
                 continue;
             };
-            if is_link_or_reparse(&meta) {
+            if is_link(&meta) {
                 self.skipped.links += 1;
                 continue;
             }
@@ -592,6 +668,18 @@ impl<'a> Search<'a> {
                 if !glob.matches(&rel_path(&start.path, &path), &name.to_string_lossy()) {
                     continue;
                 }
+            }
+            if self.query.pattern.is_none() {
+                // Listed from the entry, not opened: make sure it is this folder's.
+                match listed_len(&entry, &path) {
+                    Some(len) => self.list(&display_of(self.root, &path), len),
+                    None => self.skipped.unreadable += 1,
+                }
+                continue;
+            }
+            if online_only(&meta) {
+                self.skipped.online_only += 1;
+                continue;
             }
             self.file(&path, meta.len())?;
         }
@@ -622,13 +710,15 @@ impl<'a> Search<'a> {
                 Err(_) => self.skipped.unreadable += 1,
             }
         }
-        // What was listed must still be a folder inside the root: one swapped for a link
-        // after it was checked would have listed somewhere else.
-        if !std::fs::canonicalize(dir).is_ok_and(|c| c.starts_with(&self.root.path)) {
+        // What was listed must still be this folder, reached through no link: one swapped
+        // for a link after it was checked would have listed somewhere else. (`dir` is built
+        // from the canonical root and entry names, so it is its own canonical form.) Files'
+        // contents are re-checked by `open_read`, listed files by `listed_len`.
+        if !std::fs::canonicalize(dir).is_ok_and(|c| c == dir && c.starts_with(&self.root.path)) {
             self.skipped.unreadable += 1;
             return Ok(None);
         }
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_cached_key(|e| e.file_name());
         let ignore = if self.query.include_ignored {
             None
         } else {
@@ -641,12 +731,17 @@ impl<'a> Search<'a> {
         }))
     }
 
-    /// The rules of `dir/.gitignore`, read through the same checks as any file in the root.
-    /// Case is ignored, as git does by default on macOS and Windows.
-    fn load_ignore(&self, dir: &Path) -> Option<Gitignore> {
+    /// The rules of `dir/.gitignore`, read through the same checks as any file in the root
+    /// and counted in the bytes read. Case is ignored, as git does by default on macOS and
+    /// Windows.
+    fn load_ignore(&mut self, dir: &Path) -> Option<Gitignore> {
         let path = dir.join(".gitignore");
         let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || is_link_or_reparse(&meta) || meta.len() > MAX_IGNORE_FILE_BYTES {
+        if !meta.is_file()
+            || is_link(&meta)
+            || online_only(&meta)
+            || meta.len() > MAX_IGNORE_FILE_BYTES.min(self.bytes_left)
+        {
             return None;
         }
         let r = Resolved {
@@ -660,6 +755,7 @@ impl<'a> Search<'a> {
             .take(MAX_IGNORE_FILE_BYTES)
             .read_to_end(&mut bytes)
             .ok()?;
+        self.bytes_left = self.bytes_left.saturating_sub(bytes.len() as u64);
         let text = String::from_utf8_lossy(&bytes);
         let mut rules = GitignoreBuilder::new(dir);
         rules.case_insensitive(true).ok()?;
@@ -670,13 +766,9 @@ impl<'a> Search<'a> {
         rules.build().ok().filter(|r| !r.is_empty())
     }
 
-    /// A file the walk reached (past the glob).
+    /// A file the walk reached (past the glob) to search.
     fn file(&mut self, path: &Path, len: u64) -> PathResult<()> {
         let display = display_of(self.root, path);
-        if self.query.pattern.is_none() {
-            self.list(&display, len);
-            return Ok(());
-        }
         if len > self.limits.file_bytes {
             self.skipped.oversized += 1;
             return Ok(());
@@ -747,12 +839,19 @@ impl<'a> Search<'a> {
         let mut buf = Vec::new();
         // Lines read, matching lines found, the last line shown, context lines still due.
         let (mut n, mut found, mut shown, mut after) = (0u64, 0usize, 0u64, 0usize);
-        let mut read = 0u64;
+        // Bytes read, and where the last time check was.
+        let (mut read, mut checked) = (0u64, 0u64);
+        // The time limit stopped the search inside this file.
+        let mut cut = false;
+        let (cancel, started, time) = (self.cancel, self.started, self.limits.time);
+        let more = || check_cancel(cancel).map(|()| started.elapsed() < time);
         let outcome = loop {
-            if n % CHECK_EVERY == 0 {
-                check_cancel(self.cancel)?;
-                if self.out_of_time() {
+            // From the second line: the walk checked just before it opened the file.
+            if n > 0 && (n % CHECK_EVERY == 0 || read - checked >= CHECK_BYTES) {
+                checked = read;
+                if !more()? {
                     self.stop = Some(Stop::Time);
+                    cut = true;
                     break Scan::Searched;
                 }
             }
@@ -770,7 +869,15 @@ impl<'a> Search<'a> {
                 break Scan::NotUtf8;
             };
             let line = text.trim_end_matches(['\n', '\r']);
-            let hit = regex.find(line).map(|m| (m.start(), m.end()));
+            let hit = match find(regex, line, self.limits.window, self.limits.overlap, more)? {
+                Found::Hit(start, end) => Some((start, end)),
+                Found::None => None,
+                Found::Stopped => {
+                    self.stop = Some(Stop::Time);
+                    cut = true;
+                    break Scan::Searched;
+                }
+            };
             if mode != Mode::Content {
                 if hit.is_some() {
                     if self.hits >= max {
@@ -810,9 +917,19 @@ impl<'a> Search<'a> {
                     for (m, t) in before.drain(..) {
                         lines.push(format!("{m}- {}", clip(&t, None)));
                     }
+                    let separated = lines.first().is_some_and(|l| l == "--");
                     lines.push(format!("{n}: {}", clip(line, Some(span))));
-                    if !block.add_all(&lines, self.room()) {
+                    // Without its context if that's what doesn't fit: a match shown beats none.
+                    let hit_line = &lines[lines.len() - 1];
+                    let alone: &[&str] = if separated {
+                        &["--", hit_line]
+                    } else {
+                        &[hit_line]
+                    };
+                    let room = self.room();
+                    if !block.add_all(&lines, room) && !block.add_all(alone, room) {
                         self.stop = Some(Stop::Output);
+                        self.dropped = true;
                         break Scan::Searched;
                     }
                     found += 1;
@@ -840,6 +957,10 @@ impl<'a> Search<'a> {
         if !matches!(outcome, Scan::Searched) {
             return Ok(outcome);
         }
+        if cut && found == 0 {
+            // Stopped before anything was found: not a file searched.
+            return Ok(Scan::Searched);
+        }
         self.files += 1;
         if found > 0 {
             let added = match mode {
@@ -848,11 +969,18 @@ impl<'a> Search<'a> {
                     true
                 }
                 Mode::Files => self.push_line(&r.display),
+                // A count the time limit cut short says so.
+                Mode::Count if cut => self.push_line(&format!(
+                    "{}: at least {found} (stopped in this file)",
+                    r.display
+                )),
                 Mode::Count => self.push_line(&format!("{}: {found}", r.display)),
             };
             if added {
                 self.hits += 1;
                 self.lines += found;
+            } else {
+                self.dropped = true;
             }
         }
         Ok(Scan::Searched)
@@ -903,6 +1031,9 @@ impl<'a> Search<'a> {
             }
         } else if self.hits == 0 {
             match reason {
+                _ if self.dropped => {
+                    "Matches were found, but even the first doesn't fit in the output.".to_owned()
+                }
                 _ if self.single => format!("No matches in `{shown}`."),
                 _ if self.files == 0 && self.query.glob.is_some() => {
                     "No text files matching `glob` were searched.".to_owned()
@@ -975,6 +1106,7 @@ impl<'a> Search<'a> {
                 format!("over {}", size_text(self.limits.file_bytes)),
             ),
             part(s.unreadable, "unreadable".into()),
+            part(s.online_only, "online-only".into()),
         ]
         .into_iter()
         .flatten()
@@ -1038,6 +1170,59 @@ fn rel_path(base: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Whether the walk treats an entry as a link and doesn't follow it. On Windows that is a
+/// name-surrogate reparse point (a symbolic link or junction: what std reports as a symlink);
+/// other reparse points, such as OneDrive's files and folders, are walked like any other entry,
+/// under the same containment checks (`open_read`, `open_dir`).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Windows: a cloud file whose contents aren't on this computer: reading it would download it.
+fn online_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        online_only_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, `FILE_ATTRIBUTE_RECALL_ON_OPEN` or
+/// `FILE_ATTRIBUTE_OFFLINE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn online_only_attributes(attributes: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    attributes & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// The size of a file a glob-only search lists, from `path` itself and not the folder
+/// listing it came from: `None` unless it is still a file there (on Unix, the same one the
+/// listing named), so a folder swapped for a link while it was listed shows nothing of
+/// what the link reached.
+fn listed_len(entry: &DirEntry, path: &Path) -> Option<u64> {
+    let now = std::fs::symlink_metadata(path).ok()?;
+    if !now.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirEntryExt, MetadataExt};
+        if now.ino() != entry.ino() {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = entry;
+    Some(now.len())
+}
+
 fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -1094,6 +1279,218 @@ mod tests {
 
     fn first_line(out: &str) -> &str {
         out.lines().next().unwrap_or_default()
+    }
+
+    /// Windows' search of a long line finds what a whole-line search does, sees the line's
+    /// real ends and word boundaries at a window's edge, and stops when told to.
+    #[test]
+    fn long_lines_are_searched_in_windows_that_see_the_whole_line() {
+        let re = |p: &str| compile(p, true, true).unwrap();
+        let go = || Ok(true);
+        let line = format!("{}needle{}", "a ".repeat(500), " b".repeat(500));
+        let at = line.find("needle").unwrap();
+        // Windows of 64 bytes overlapping by 16: the match is found wherever it falls.
+        for (window, overlap) in [(64, 16), (100, 30), (7, 6), (5000, 100)] {
+            assert_eq!(
+                find(&re("needle"), &line, window, overlap, go).unwrap(),
+                Found::Hit(at, at + 6),
+                "{window}/{overlap}"
+            );
+            assert_eq!(
+                find(&re("absent"), &line, window, overlap, go).unwrap(),
+                Found::None
+            );
+            // `$` and `\b` at a window's end are the line's, not the window's.
+            assert_eq!(
+                find(&re("a$"), &line, window, overlap, go).unwrap(),
+                Found::None
+            );
+            assert_eq!(
+                find(&re(r"b$"), &line, window, overlap, go).unwrap(),
+                Found::Hit(line.len() - 1, line.len())
+            );
+            assert_eq!(
+                find(&re(r"nee\b"), &line, window, overlap, go).unwrap(),
+                Found::None
+            );
+        }
+        // Multi-byte characters across window edges.
+        let wide = format!("{}ü needle", "éü".repeat(300));
+        let at = wide.find("needle").unwrap();
+        assert_eq!(
+            find(&re("needle"), &wide, 33, 9, go).unwrap(),
+            Found::Hit(at, at + 6)
+        );
+        // Asked before each window of a long line, never for a short one.
+        let mut asked = 0;
+        let stop = || {
+            asked += 1;
+            Ok(asked < 3)
+        };
+        assert_eq!(
+            find(&re("absent"), &line, 64, 16, stop).unwrap(),
+            Found::Stopped
+        );
+        assert_eq!(asked, 3);
+        let never = || -> PathResult<bool> { panic!("a short line needs no check") };
+        assert_eq!(
+            find(&re("needle"), "needle", 64, 16, never).unwrap(),
+            Found::Hit(0, 6)
+        );
+    }
+
+    /// A pattern that is slow on every byte, against one multi-megabyte line: the time limit
+    /// still holds, because the line is searched a window at a time.
+    #[test]
+    fn time_limit_holds_inside_one_long_line() {
+        let t = tree();
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let line: String = (0..4 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x % 4) as u8) as char
+            })
+            .collect();
+        write(&t, "ws/min.js", format!("{line}\n"));
+        let mut limits = Limits::DEFAULT;
+        limits.time = Duration::from_millis(200);
+        limits.window = 32 * 1024;
+        limits.overlap = 1024;
+        let started = Instant::now();
+        let out = limited(
+            &t,
+            json!({ "pattern": r"\w*a\w{20}\s", "regex": true, "path": "min.js" }),
+            limits,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(first_line(&out).contains("stopped after 0.2 s"), "{out}");
+    }
+
+    #[test]
+    fn a_count_cut_short_says_so_and_a_match_that_doesnt_fit_isnt_reported_as_none() {
+        let t = tree();
+        // A match on line 1, then a line long enough to need windows, with no time left.
+        write(
+            &t,
+            "ws/c.txt",
+            format!("needle\n{}\nneedle\n", "a".repeat(10_000)),
+        );
+        let mut limits = Limits::DEFAULT;
+        limits.time = Duration::ZERO;
+        limits.window = 1024;
+        limits.overlap = 64;
+        let out = limited(
+            &t,
+            json!({ "pattern": "needle", "path": "c.txt", "output_mode": "count" }),
+            limits,
+        );
+        assert!(
+            out.contains("c.txt: at least 1 (stopped in this file)"),
+            "{out}"
+        );
+        assert!(first_line(&out).contains("Incomplete"), "{out}");
+
+        // Context lines that don't fit are dropped before the match is.
+        let ctx = "c".repeat(120);
+        write(
+            &t,
+            "ws/d.txt",
+            format!("{ctx}\n{ctx}\n{ctx}\nneedle here\n"),
+        );
+        let out = run(
+            &t.roots,
+            &json!({ "pattern": "needle", "path": "d.txt", "context_lines": 3 }),
+            0,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(out.contains("4: needle here"), "{out}");
+        assert!(!out.contains("1- "), "{out}");
+        // A match line that can't fit at all: found, not "no matches".
+        write(&t, "ws/e.txt", format!("needle {}\n", "z".repeat(400)));
+        let out = run(
+            &t.roots,
+            &json!({ "pattern": "needle", "path": "e.txt" }),
+            0,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(
+            first_line(&out).starts_with("Matches were found, but even the first doesn't fit"),
+            "{out}"
+        );
+        assert!(first_line(&out).contains("output limit reached"), "{out}");
+    }
+
+    #[test]
+    fn globs_starting_with_dot_slash_are_paths_and_unicode_classes_work() {
+        let t = tree();
+        write(&t, "ws/top.rs", "fn main() {}\n");
+        write(&t, "ws/sub/deep.rs", "fn deep() {}\n");
+        let out = search(&t, json!({ "glob": "./*.rs" })).unwrap();
+        assert!(out.contains("top.rs") && !out.contains("deep.rs"), "{out}");
+        let out = search(&t, json!({ "glob": "*.rs" })).unwrap();
+        assert!(out.contains("top.rs") && out.contains("deep.rs"), "{out}");
+        write(&t, "ws/greek.txt", "αβγ\nabc\n");
+        let out = search(
+            &t,
+            json!({ "pattern": r"\p{Greek}+", "regex": true, "path": "greek.txt" }),
+        )
+        .unwrap();
+        assert!(out.contains("1: αβγ") && !out.contains("2: abc"), "{out}");
+    }
+
+    #[test]
+    fn an_oversized_gitignore_is_not_read() {
+        let t = tree();
+        write(&t, "ws/hit.txt", "needle\n");
+        let pad = "# padding\n".repeat(7_000);
+        write(&t, "ws/.gitignore", format!("hit.txt\n{pad}"));
+        let out = search(&t, json!({ "pattern": "needle" })).unwrap();
+        assert!(out.contains("hit.txt"), "{out}");
+        write(&t, "ws/.gitignore", "hit.txt\n");
+        let out = search(&t, json!({ "pattern": "needle" })).unwrap();
+        assert!(!out.contains("hit.txt\n1:"), "{out}");
+    }
+
+    #[test]
+    fn online_only_files_are_told_by_their_attributes() {
+        assert!(online_only_attributes(0x40_0000 | 0x400));
+        assert!(online_only_attributes(0x4_0000));
+        assert!(online_only_attributes(0x1000));
+        // A OneDrive file that is on this computer: a reparse point, but searched.
+        assert!(!online_only_attributes(0x400 | 0x20));
+    }
+
+    /// A listed file must be the one the folder listing named.
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_file_is_checked_against_its_path() {
+        let t = tree();
+        write(&t, "ws/a.txt", "a");
+        write(&t, "ws/b.txt", "bbbb");
+        let dir = t.base.join("ws");
+        let entry = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| e.file_name() == "a.txt")
+            .unwrap();
+        let path = dir.join("a.txt");
+        assert_eq!(listed_len(&entry, &path), Some(1));
+        std::fs::rename(dir.join("b.txt"), &path).unwrap();
+        assert_eq!(
+            listed_len(&entry, &path),
+            None,
+            "another file under its name"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(listed_len(&entry, &path), None);
     }
 
     #[test]

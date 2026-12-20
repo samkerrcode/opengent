@@ -15,8 +15,9 @@ use crate::domain::ToolAccess;
 
 /// Lines `read_file` returns when no `limit` is given (and at most).
 pub(crate) const DEFAULT_READ_LINES: usize = 2_000;
-/// The tool that reads files, whose permission `search_files` follows (`super::policy_fallback`).
+/// The tools whose permissions `search_files` follows (`super::policy_fallback`).
 pub(crate) const READ_FILE: &str = "read_file";
+pub(crate) const LIST_FILES: &str = "list_files";
 /// Files `read_file` and `edit_file` will open (and `search_files` searches).
 pub(crate) const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest file `write_file` writes and `edit_file` edits.
@@ -60,7 +61,7 @@ pub(crate) const TOOLS: [ToolDef; 5] = [
         },
     },
     ToolDef {
-        name: "list_files",
+        name: LIST_FILES,
         title: "List files",
         description: "List files and folders in the chat workspace (the default) or a granted \
             folder. At the workspace root, granted folders are listed as `@name/`. Symlinks are \
@@ -146,7 +147,7 @@ pub(crate) fn run(
     match tool {
         READ_FILE => read_file(roots, args, result_cap, cancel),
         super::search::SEARCH_FILES => super::search::run(roots, args, result_cap, cancel),
-        "list_files" => list_files(roots, args, cancel),
+        LIST_FILES => list_files(roots, args, cancel),
         "preview_data" => preview_data(roots, args),
         "write_file" => write_file(roots, args, cancel),
         "edit_file" => edit_file(roots, args, cancel),

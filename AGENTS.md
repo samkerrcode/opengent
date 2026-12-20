@@ -38,9 +38,14 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   first-party CSV/JSON table reader. `native::search` (`search_files`, read-only) has its own walker (never
   `list_files`' `walk`, never `ignore::Walk`): no links followed, hidden and `.git` entries skipped, `.gitignore`
   read only inside the root (`ignore::gitignore` + `globset` for matching only), each file opened through
-  `open_read`; bounded by `Limits` (results, output, entries, bytes, time), summary line first. Where it has no
-  permission of its own it takes `read_file`'s at the same level (`native::policy_fallback`, mirrored by
-  `policyFallback`/`globalPolicy`/`toolPolicy` in the UI); an agent whose *New tools* is Off keeps it off.
+  `open_read`, each folder re-checked to be its own canonical path; bounded by `Limits` (results, output,
+  entries, bytes, time, and `window`: a long line is searched in overlapping windows with `regex-automata`'s
+  span search, which sees the whole line for look-around, so time and cancellation are checked inside it),
+  summary line first. Windows: only name-surrogate reparse points (std's `is_symlink`) are links; online-only
+  cloud files are skipped. Where it has no permission of its own it takes the stricter of `read_file`'s and
+  `list_files`' (`native::policy_fallback`, pinned with the UI's `policyFallback` by
+  `src/features/native/policy-fallback.json`): in Settings and agents in place of the default, in a chat only
+  to tighten Settings' value; an agent whose *New tools* is Off keeps it off.
   `native::git` gives `run_command`'s git an identity (#185): committer = the app (`GIT_COMMITTER_*`), author =
   `settings.native_tools.git_author` or the app, written to `<data root>/command-git/gitconfig` (`GIT_CONFIG_GLOBAL`,
   which `[include]`s the command's `~/.gitconfig` first). Never set the author through `GIT_AUTHOR_*`: it would

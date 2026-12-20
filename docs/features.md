@@ -514,8 +514,9 @@ also grant folders from your disk, read-only or read-write.
 1. Turn on **Enable native tools** in *Settings → Native tools*. Under *Tool permissions*,
    *Default permission* (*Allow* or *Ask*, default *Allow*) applies to each tool without its
    own setting, and each tool can be set to *Allow*, *Ask* or *Disable* (● marks a tool's own
-   setting; click it, or *Reset all*, to follow the default again). *Search files* follows
-   *Read file* until you give it a setting of its own (marked *as read_file*). These are the
+   setting; click it, or *Reset all*, to follow the default again). *Search files* takes the
+   stricter of *Read file* and *List files* until you give it a setting of its own (marked
+   *as read_file, list_files* once either has one). These are the
    defaults for every chat and agent: a chat or agent can choose *Allow* or *Ask* for itself,
    but a tool disabled here stays off everywhere.
 2. In a chat, open ⚒ **Tools**: *Native tools* is listed first. Turn it off for the chat,
@@ -628,21 +629,30 @@ report I attached" works past that point too.
   `.env` files) and anything `.gitignore` files exclude are left out unless the model names
   them as the path; the model can also include git-ignored files explicitly. Only
   `.gitignore` files inside the workspace or the granted folder count: none above a granted
-  folder, and no global excludes file. Symlinks and Windows junctions are never followed.
-  Binary files, files that aren't UTF-8 (including UTF-16, which Windows PowerShell 5.1
-  writes by default) and files over 16 MiB are skipped; named directly, they get the same
-  error as with `read_file`.
+  folder, and no global excludes file. Symlinks and Windows junctions are never followed;
+  OneDrive folders are searched, but files kept only online are skipped rather than
+  downloaded. Binary files, files that aren't UTF-8 (including UTF-16, which Windows
+  PowerShell 5.1 writes by default) and files over 16 MiB are skipped; named directly, they
+  get the same error as with `read_file`.
 - **Results** start with a summary line that says how much was found and whether the search
   was complete. When a limit stopped it, the summary names the limit and how to narrow the
   search. Skipped and left-out entries are counted on the next line.
 
-**Permissions.** `search_files` reads only what `read_file` can, from the same folders. So
-where it has no permission of its own, it takes *Read file*'s at the same level: in
-Settings, in a chat's ⚒ Tools menu, and in an agent. Setting *Read file* to *Ask* or *Disable*
-does the same for searching, and an agent saved before this tool existed searches the way it
-reads files, also on a schedule, where nobody is there to approve a call. An agent whose *New
-tools* is *Off* doesn't get it until you turn it on. Give *Search files* a permission of its
-own to set it apart. A tool disabled in Settings stays off everywhere, as always.
+**Permissions.** `search_files` reads file contents as `read_file` does and shows file names
+and sizes as `list_files` does, from the same folders. So where it has no permission of its
+own, it takes the stricter of theirs:
+
+- **In Settings**, the stricter of *Read file* and *List files*: setting either to *Ask* or
+  *Disable* does the same for searching.
+- **In a chat's ⚒ Tools menu**, their choices for the chat can only make searching stricter
+  than in Settings: allowing reading in a chat doesn't allow searching there if Settings asks.
+- **In an agent**, the stricter of the agent's own *Read file* and *List files* permissions,
+  so an agent saved before this tool existed searches the way it reads and lists files, also
+  on a schedule, where nobody is there to approve a call. An agent whose *New tools* is *Off*
+  doesn't get it until you turn it on.
+
+Give *Search files* a permission of its own to set it apart. A tool disabled in Settings stays
+off everywhere, as always.
 
 **Limits.**
 
@@ -655,10 +665,14 @@ own to set it apart. A tool disabled in Settings stays off everywhere, as always
 | Per call | 25,000 folder entries read, 64 MiB of files read, 5 seconds |
 | File size | 16 MiB, as for `read_file` |
 
-Matching is one line at a time: a pattern can't span lines. Only the first 8 KiB of a file
-are checked for binary content, so a mostly-text file with a NUL byte further on can show a
-few matches before the search reaches it. PDF text isn't searched. A search doesn't cover
-granted folders unless the model names one, and it searches one file or folder per call.
+Matching is one line at a time: a pattern can't span lines. A line longer than 1 MiB (minified
+code, for instance) is searched 1 MiB at a time, so the time limit holds inside it; there, a
+match longer than 64 KiB can be missed. Only the first 8 KiB of a file are checked for binary
+content, so a mostly-text file with a NUL byte further on can show a few matches before the
+search reaches it. A `.gitignore` file over 64 KiB is ignored. Results come in the same order
+every time for a complete search; when the folder-entry limit stops one, which entries were
+read depends on the file system. PDF text isn't searched. A search doesn't cover granted
+folders unless the model names one, and it searches one file or folder per call.
 
 ### Commands
 
@@ -1573,9 +1587,9 @@ prompt that covers operating rules and the handling of untrusted tool output. An
 sees the connections you gave it, and tools disabled in Connections stay disabled.
 
 **Limits.** An agent can't auto-allow tools a server adds later; each *Allow* is an explicit
-choice. One exception: *Search files*, which reads only what *Read file* can, takes the
-agent's *Read file* permission until it has its own — unless the agent's *New tools* is *Off*
-(see [Searching files](#searching-files)). Turning a connection off and on again in an agent
+choice. One exception: *Search files*, which reads and lists only what *Read file* and *List
+files* can, takes the stricter of the agent's permissions for those two until it has its own
+— unless the agent's *New tools* is *Off* (see [Searching files](#searching-files)). Turning a connection off and on again in an agent
 re-copies the defaults. Image attachments follow the default model's capabilities. Deleting
 an agent deletes its schedules and stops its running chats; the chats themselves remain as
 plain chats.

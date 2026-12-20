@@ -15,6 +15,22 @@ pub enum ToolPolicy {
     Block,
 }
 
+impl ToolPolicy {
+    /// The one that lets less through: Block over Ask over Allow.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |p: Self| match p {
+            Self::AlwaysAllow => 0,
+            Self::Ask => 1,
+            Self::Block => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// What a tool may do, from the server's MCP annotation hints (built-ins declare their own).
 /// Untrusted metadata: shown to the user to inform permission choices, never used to grant
 /// anything.

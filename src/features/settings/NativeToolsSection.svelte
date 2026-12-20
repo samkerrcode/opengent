@@ -285,8 +285,8 @@
               <UnsandboxedBadge />
             {/if}
           {/if}
-          {#if !own && follows}
-            <span class="hint" title="Without a permission of its own, this tool uses {follows}'s: it reads the same files">as {follows}</span>
+          {#if !own && follows.some((f) => native.tool_policies[f])}
+            <span class="hint" title="Without a permission of its own, this tool takes the stricter of {follows.join(' and ')}: it reads contents and shows names as they do">as {follows.join(", ")}</span>
           {/if}
           <ToolAccessBadge access={t.access} />
           {#if own}
