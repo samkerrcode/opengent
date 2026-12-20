@@ -4,6 +4,11 @@
   // the frame and revokes the token. Source shows the page as inert text. Where isolation
   // isn't confirmed, only Source is offered.
   //
+  // Export… saves the stored page as an .html file through the native save dialog (Rust reads
+  // the page and owns the path). It runs nothing, so it's offered whether or not canvases can
+  // run here. Until the user ticks "Don't show this again", a notice first says the saved file
+  // runs outside the app's sandbox.
+  //
   // Maximize lays the same card over the chat pane (sidebar still visible) with CSS alone:
   // the frame is never moved or re-created, so a running canvas keeps its state. A
   // placeholder holds the card's height in the transcript meanwhile, so nothing below jumps.
@@ -11,7 +16,9 @@
   // chat pane it covers (Safari 15.6 has no `inert`).
   import { tick } from "svelte";
   import { containFocus } from "$lib/focus-trap";
+  import { commands, describeError } from "$lib/ipc/commands";
   import { nav } from "$lib/state/nav.svelte";
+  import { settingsStore } from "$features/settings/settings-store.svelte";
   import type { ArtifactRef } from "../artifacts";
   import { artifactStore } from "../artifact-store.svelte";
   import { CANVAS_FRAME } from "./frame";
@@ -28,6 +35,14 @@
   let slotHeight = $state<number | null>(null);
   let card = $state<HTMLElement | null>(null);
   let sizeButton = $state<HTMLButtonElement | null>(null);
+  let exportButton = $state<HTMLButtonElement | null>(null);
+  let notice = $state<HTMLElement | null>(null);
+  let noticeButton = $state<HTMLButtonElement | null>(null);
+  /** The notice before an export is open. */
+  let confirming = $state(false);
+  let dontWarnAgain = $state(false);
+  let exporting = $state(false);
+  let exportError = $state<string | null>(null);
   // The chat pane the maximized card covers: its containing block.
   const contain = containFocus(
     () => card?.closest("main") ?? null,
@@ -78,6 +93,48 @@
     error = await canvasRunner.start(chatId, ref.id);
   }
 
+  async function exportClicked() {
+    if (exporting) return;
+    exportError = null;
+    if (confirming) {
+      noticeButton?.focus();
+      return;
+    }
+    // Shown until turned off, including while settings haven't loaded.
+    if (settingsStore.settings?.artifacts.warn_before_canvas_export ?? true) {
+      dontWarnAgain = false;
+      confirming = true;
+      await tick();
+      noticeButton?.focus();
+      return;
+    }
+    await exportCanvas();
+  }
+
+  function closeNotice() {
+    confirming = false;
+    exportButton?.focus();
+  }
+
+  async function confirmExport() {
+    const remember = dontWarnAgain;
+    closeNotice();
+    // Best effort: if it isn't stored, the notice just shows again next time.
+    if (remember) await settingsStore.update({ artifacts: { warn_before_canvas_export: false } }).catch(() => {});
+    await exportCanvas();
+  }
+
+  async function exportCanvas() {
+    exporting = true;
+    try {
+      await commands.exportCanvas(chatId, ref.id);
+    } catch (e) {
+      exportError = describeError(e);
+    } finally {
+      exporting = false;
+    }
+  }
+
   async function setMaximized(on: boolean, refocus = true) {
     if (on === maximized) return;
     slotHeight = on ? (card?.offsetHeight ?? null) : null;
@@ -91,6 +148,12 @@
   // Escape restores only when nothing else claimed it (menus, the composer's stop) and the key
   // came from the card or from nowhere in particular, not from a control in another part of the app.
   function onkeydown(e: KeyboardEvent) {
+    // Escape in the export notice closes it (and the card stays maximized).
+    if (confirming && e.key === "Escape" && !e.defaultPrevented && notice?.contains(e.target as Node | null)) {
+      e.preventDefault();
+      closeNotice();
+      return;
+    }
     if (!maximized || e.key !== "Escape" || nav.modal || e.defaultPrevented) return;
     const target = e.target as Node | null;
     const fromCard = target === document.body || target === document.documentElement || !!card?.contains(target);
@@ -111,6 +174,18 @@
       <button type="button" role="tab" aria-selected={tab === "preview"} onclick={() => (tab = "preview")}>Preview</button>
       <button type="button" role="tab" aria-selected={tab === "source"} onclick={() => (tab = "source")}>Source</button>
     </div>
+    <!-- While exporting it stays enabled (aria-disabled, the click is ignored) to keep focus. -->
+    <button
+      type="button"
+      class="btn-sm btn-ghost"
+      bind:this={exportButton}
+      aria-disabled={exporting ? "true" : undefined}
+      aria-expanded={confirming}
+      title="Save the page as an HTML file"
+      onclick={exportClicked}
+    >
+      Export…
+    </button>
     {#if running || isolation.kind !== "unavailable"}
       <!-- While starting it stays enabled (aria-disabled, the click is ignored) to keep focus. -->
       <button
@@ -142,8 +217,29 @@
     {/if}
   </div>
 
+  {#if confirming}
+    <div class="notice" role="group" aria-label="Before you export" bind:this={notice}>
+      <p>
+        <strong>The saved page runs outside the app's sandbox.</strong> Opened in a browser, it can do
+        what any website can: use the internet, load scripts from other sites, open windows and keep
+        data. Only open it if you trust what the page does.
+      </p>
+      <label class="check">
+        <input type="checkbox" bind:checked={dontWarnAgain} />
+        Don't show this again
+      </label>
+      <div class="actions">
+        <button type="button" class="btn-sm btn-primary" bind:this={noticeButton} onclick={confirmExport}>Export…</button>
+        <button type="button" class="btn-sm btn-ghost" onclick={closeNotice}>Cancel</button>
+      </div>
+    </div>
+  {/if}
+
   {#if error}
     <p class="note err" role="alert">Couldn't start the canvas: {error}</p>
+  {/if}
+  {#if exportError}
+    <p class="note err" role="alert">Couldn't export the canvas: {exportError}</p>
   {/if}
 
   <!-- Hidden, not removed, while Source is open: a running canvas keeps its state. -->
@@ -296,6 +392,35 @@
   }
   .err {
     color: var(--danger);
+  }
+  .notice {
+    flex: none;
+    display: grid;
+    gap: 8px;
+    padding: 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .notice p {
+    margin: 0;
+    color: var(--fg-muted);
+  }
+  .notice strong {
+    color: var(--fg);
+    font-weight: 600;
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--fg-muted);
+  }
+  .check input {
+    margin: 0;
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
   }
   .frame {
     height: 420px;

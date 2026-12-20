@@ -133,6 +133,9 @@ pub struct ArtifactSettings {
     /// Per-tool policies, the defaults for every chat and agent; `Block` is a ceiling.
     #[ts(type = "Record<string, ToolPolicy>")]
     pub tool_policies: BTreeMap<String, ToolPolicy>,
+    /// Explain, before a canvas is exported, that the saved file runs outside the app's
+    /// sandbox. On until the user ticks "Don't show this again".
+    pub warn_before_canvas_export: bool,
 }
 
 impl Default for ArtifactSettings {
@@ -141,6 +144,7 @@ impl Default for ArtifactSettings {
             enabled: true,
             default_policy: ToolPolicy::AlwaysAllow,
             tool_policies: BTreeMap::new(),
+            warn_before_canvas_export: true,
         }
     }
 }
@@ -663,8 +667,12 @@ mod tests {
             "allowed_domains": [],
             "blocked_domains": []
         });
-        expected["artifacts"] =
-            json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
+        expected["artifacts"] = json!({
+            "enabled": true,
+            "default_policy": "always_allow",
+            "tool_policies": {},
+            "warn_before_canvas_export": true
+        });
         assert_eq!(on_disk, expected);
         assert_eq!(SettingsStore::load(&root).unwrap().get(), store.get());
         assert!(store.update(&json!({ "general": { "nope": 1 } })).is_err());
@@ -1027,6 +1035,26 @@ mod tests {
         assert!(apply_patch(
             &base,
             &json!({ "artifacts": { "default_policy": "block" } })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_canvas_export_notice_is_on_until_turned_off() {
+        let base = Settings::default();
+        assert!(base.artifacts.warn_before_canvas_export);
+        let (old, _) =
+            decode::<Settings>(br#"{"version":1,"artifacts":{"enabled":true}}"#).unwrap();
+        assert!(old.artifacts.warn_before_canvas_export);
+        let next = apply_patch(
+            &base,
+            &json!({ "artifacts": { "warn_before_canvas_export": false } }),
+        )
+        .unwrap();
+        assert!(!next.artifacts.warn_before_canvas_export);
+        assert!(apply_patch(
+            &base,
+            &json!({ "artifacts": { "warn_before_canvas_export": "no" } })
         )
         .is_err());
     }

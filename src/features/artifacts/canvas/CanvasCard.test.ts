@@ -6,9 +6,14 @@ const mintCanvasToken = vi.fn();
 const revokeCanvasToken = vi.fn();
 const getIsolationStatus = vi.fn();
 const getArtifact = vi.fn();
+const exportCanvas = vi.fn();
+const updateSettings = vi.fn();
 vi.mock("$lib/ipc/commands", () => ({
   commands: {
     mintCanvasToken: (chatId: string, id: string) => mintCanvasToken(chatId, id),
+    exportCanvas: (...args: unknown[]) => exportCanvas(...args),
+    updateSettings: (patch: unknown) => updateSettings(patch),
+    getSettings: async () => settingsStore.settings,
     revokeCanvasToken: (token: string) => revokeCanvasToken(token),
     getIsolationStatus: () => getIsolationStatus(),
     getArtifact: (chatId: string, id: string) => getArtifact(chatId, id),
@@ -17,6 +22,7 @@ vi.mock("$lib/ipc/commands", () => ({
 }));
 vi.mock("$features/mcp/mcp-store.svelte", () => ({ mcpStore: { load: vi.fn() } }));
 
+import { settingsStore } from "$features/settings/settings-store.svelte";
 import CanvasCard from "./CanvasCard.svelte";
 import { isolationStore } from "./isolation.svelte";
 import { canvasRunner } from "./runner.svelte";
@@ -62,6 +68,124 @@ describe("CanvasCard", () => {
     }));
     getIsolationStatus.mockReset().mockResolvedValue({ enforced: true, reason: null });
     await isolationStore.refresh();
+    exportCanvas.mockReset().mockResolvedValue(true);
+    updateSettings.mockReset().mockImplementation(async (patch: { artifacts?: object }) => {
+      const current = settingsStore.settings as unknown as { artifacts: object };
+      return { ...current, artifacts: { ...current.artifacts, ...patch.artifacts } };
+    });
+    settingsStore.settings = null;
+  });
+
+  const withExportWarning = (on: boolean) => {
+    settingsStore.settings = {
+      artifacts: { enabled: true, default_policy: "always_allow", tool_policies: {}, warn_before_canvas_export: on },
+    } as never;
+  };
+  const notice = (target: HTMLElement) => target.querySelector<HTMLElement>('[aria-label="Before you export"]');
+  const noticeButton = (target: HTMLElement, label: string) =>
+    [...(notice(target)?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === label);
+
+  it("offers Export… whether or not canvases can run here", async () => {
+    getIsolationStatus.mockResolvedValue({ enforced: false, reason: "WebRTC could not be turned off" });
+    await isolationStore.refresh();
+    const { target, view } = card();
+    await settle();
+    expect(button(target, "Run preview")).toBeUndefined();
+    expect(button(target, "Export…")).toBeDefined();
+    unmount(view);
+  });
+
+  it("explains the export runs outside the sandbox before exporting; Cancel exports nothing", async () => {
+    withExportWarning(true);
+    const { target, view } = card();
+    await settle();
+    const exportButton = button(target, "Export…")!;
+    exportButton.click();
+    await settle();
+    expect(notice(target)?.textContent).toContain("outside the app's sandbox");
+    expect(document.activeElement).toBe(noticeButton(target, "Export…"));
+    expect(exportCanvas).not.toHaveBeenCalled();
+
+    noticeButton(target, "Cancel")!.click();
+    await settle();
+    expect(notice(target)).toBeNull();
+    expect(exportCanvas).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(exportButton);
+    unmount(view);
+  });
+
+  it("shows the notice while settings are still loading", async () => {
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    expect(notice(target)).not.toBeNull();
+    expect(exportCanvas).not.toHaveBeenCalled();
+    unmount(view);
+  });
+
+  it("exports by chat and artifact id only, never the page or a path", async () => {
+    withExportWarning(true);
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    noticeButton(target, "Export…")!.click();
+    await settle();
+    expect(exportCanvas).toHaveBeenCalledTimes(1);
+    expect(exportCanvas.mock.calls[0]).toEqual(["c1", "a"]);
+    expect(notice(target)).toBeNull();
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(mintCanvasToken).not.toHaveBeenCalled();
+    unmount(view);
+  });
+
+  it("stops showing the notice once told not to", async () => {
+    withExportWarning(true);
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    notice(target)!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    noticeButton(target, "Export…")!.click();
+    await settle();
+    expect(updateSettings).toHaveBeenCalledWith({ artifacts: { warn_before_canvas_export: false } });
+    expect(exportCanvas).toHaveBeenCalledTimes(1);
+
+    button(target, "Export…")!.click();
+    await settle();
+    expect(notice(target)).toBeNull();
+    expect(exportCanvas).toHaveBeenCalledTimes(2);
+    unmount(view);
+  });
+
+  it("says why an export failed, and nothing when the dialog was cancelled", async () => {
+    withExportWarning(false);
+    exportCanvas.mockResolvedValueOnce(false).mockRejectedValueOnce("the disk is full");
+    const { target, view } = card();
+    button(target, "Export…")!.click();
+    await settle();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    button(target, "Export…")!.click();
+    await settle();
+    expect(target.querySelector('[role="alert"]')?.textContent).toContain("Couldn't export the canvas: the disk is full");
+    unmount(view);
+  });
+
+  it("closes the notice on Escape without restoring a maximized card", async () => {
+    withExportWarning(true);
+    const { target, view } = card();
+    button(target, "Run preview")!.click();
+    await settle();
+    button(target, "Maximize canvas")!.click();
+    await settle();
+    button(target, "Export…")!.click();
+    await settle();
+    noticeButton(target, "Cancel")!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    await settle();
+    expect(notice(target)).toBeNull();
+    expect(target.querySelector("section")!.classList.contains("maximized")).toBe(true);
+    expect(exportCanvas).not.toHaveBeenCalled();
+    unmount(view);
   });
 
   it("runs nothing until Run preview, then loads an allow-scripts frame", async () => {

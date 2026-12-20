@@ -31,7 +31,7 @@ Each feature is described the same way:
 | | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
 | | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
-| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code |
+| | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code and **Export…** to save it as an HTML file |
 | | [Connections](#connections) | MCP servers over stdio or Streamable HTTP, with OAuth sign-in or client credentials |
 | | [Tool permissions](#tool-permissions) | *Allow* / *Ask* / *Disable* per tool, enforced in Rust |
 | | [Scopes](#permission-scopes) | Defaults per connection, overrides per chat, own set per agent |
@@ -1153,6 +1153,12 @@ when you start it. For a picture of data the model uses a [chart](#charts) inste
    canvas stops any other one that is running, and leaving the chat stops it too.
 5. **Source** shows the page's code, highlighted and selectable. It is shown as text and
    never run. A running canvas keeps running while you read its source.
+6. **Export…** saves the page as an `.html` file, to keep it after the chat is gone, share
+   it or put it on a website. The first time, the card explains that the saved page runs
+   outside the app's sandbox when you open it in a browser; click **Export…** there to go
+   on, or tick **Don't show this again** first (*Settings → Artifacts → Warn before
+   exporting a canvas* turns it back on). Then pick where to save it; the name starts as the
+   canvas title. Export works even where canvases can't run.
 
 **How it works.** The model calls the built-in `show_canvas` tool with a title and the
 page. The app checks the size and stores the page with the chat; it is deleted with the
@@ -1184,6 +1190,13 @@ reloading it after three times in a minute; restart the app then. In
 the [command line](#command-line-opengent) a canvas is reported as a `[canvas]` line with
 its title; the page itself is never printed.
 
+Exporting runs nothing: the app reads the page from the chat and writes it exactly as the
+model wrote it to the place you chose in the system's save dialog, which asks before
+replacing a file. Characters a file name can't have are replaced, and long titles are
+shortened. Opened in a browser, the saved file is an ordinary web page: it can use the
+internet, load scripts and other files from any site, open windows and keep data, like any
+website, and none of the protections above apply. Only open pages you trust.
+
 **Limits.**
 
 | Limit | Value |
@@ -1199,7 +1212,8 @@ Dialogs (`alert`, `confirm`, `prompt`), forms, opening links and downloads don't
 the clipboard may not. One canvas runs at a time. Pages longer than 200,000 characters, or
 so dense with tags that highlighting would hold up the app, are shown in Source without
 highlighting. Models that don't support tool calls can't make
-canvases.
+canvases. An exported page that doesn't declare its character set (`<meta charset="utf-8">`)
+may show accented letters and symbols wrongly in a browser; the app saves it unchanged.
 
 ### Connections
 
@@ -1581,7 +1595,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
-| **Artifacts** | **Let models show charts and canvases**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |
+| **Artifacts** | **Let models show charts and canvases**, **Warn before exporting a canvas**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 
