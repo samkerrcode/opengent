@@ -23,7 +23,8 @@ function Start-Launch([string]$hdir, [string]$script, [hashtable]$extra = @{}, [
   foreach ($a in $argv) { $si.ArgumentList.Add($a) }
   $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
   $si.WorkingDirectory = $hdir
-  $si.Environment.Clear()
+  $extra = $extra.Clone(); $inherit = $extra.ContainsKey('__inherit'); $extra.Remove('__inherit')
+  if (-not $inherit) { $si.Environment.Clear() }
   foreach ($n in $pass) { $v = [Environment]::GetEnvironmentVariable($n); if ($v) { $si.Environment[$n] = $v } }
   $si.Environment['PSModulePath'] = $modulePath
   $si.Environment['HOME'] = $hdir; $si.Environment['USERPROFILE'] = $hdir
@@ -65,20 +66,32 @@ function Show-Modules {
 function Invoke-Suite([string]$tag) {
   Remove-Item -Recurse -Force $Root -ErrorAction SilentlyContinue
   "### $tag"
-  Measure-Case 'cmd.exe /c exit 0, fresh home'                  'fresh' 'exit 0' -Cmd
-  Measure-Case 'ps: prelude only (`$null = 1), fresh home'       'fresh' '$null = 1'
-  Measure-Case 'ps: prelude only, same home'                     'same'  '$null = 1'
-  Measure-Case 'ps: Write-Output, fresh home'                    'fresh' 'Write-Output hi'
-  Measure-Case 'ps: Write-Output, same home (1st cold)'          'same'  'Write-Output hi'
-  Measure-Case 'ps: Get-ChildItem Env:, fresh home'              'fresh' 'Get-ChildItem Env: | ForEach-Object { $_.Name } | Out-Null'
-  Measure-Case 'ps: unknown command, fresh home'                 'fresh' 'no-such-command-xyz'
-  Measure-Case 'ps: unknown command, same home'                  'same'  'no-such-command-xyz'
-  Measure-Case 'ps: Write-Output, fresh home, x4 parallel'       'fresh' 'Write-Output hi' 4
-  Measure-Case 'ps: Write-Output, same homes, x4 parallel'       'samep' 'Write-Output hi' 4
-  Measure-Case 'ps: prelude only, fresh home, x4 parallel'       'fresh' '$null = 1' 4
-  $shared = New-Home 'shared'
-  Measure-Case 'ps: Write-Output, fresh home, shared PSModuleAnalysisCachePath' 'fresh' 'Write-Output hi' 1 @{ PSModuleAnalysisCachePath = "$shared\cache" }
-  Measure-Case 'ps: Write-Output, only system32 modules on PSModulePath' 'fresh' 'Write-Output hi' 1 @{ PSModulePath = "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Modules" }
+  $imp = 'Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management; '
+  Measure-Case 'A minimal env: Write-Output'                      'fresh' 'Write-Output hi'
+  Measure-Case 'B inherited env: Write-Output'                    'fresh' 'Write-Output hi' 1 @{ __inherit = 1 }
+  Measure-Case 'C module-qualified Utility\Write-Output'           'fresh' 'Microsoft.PowerShell.Utility\Write-Output hi'
+  Measure-Case 'D Import-Module Utility; Write-Output'            'fresh' 'Import-Module Microsoft.PowerShell.Utility; Write-Output hi'
+  Measure-Case 'E import Utility+Management; Get-ChildItem Env:'  'fresh' ($imp + 'Get-ChildItem Env: | ForEach-Object { $_.Name } | Out-Null')
+  Measure-Case 'F import both; Get-Content missing; Write-Error'  'fresh' ($imp + 'Get-Content missing.txt; Write-Warning w; Write-Host h; Write-Error boom')
+  Measure-Case 'G import both; native exe on PATH (where.exe)'    'fresh' ($imp + 'where.exe where | Out-Null')
+  Measure-Case 'H no import; native exe on PATH (where.exe)'      'fresh' 'where.exe where | Out-Null'
+  Measure-Case 'I import both; unknown command'                   'fresh' ($imp + 'no-such-command-xyz')
+  Measure-Case 'J ProgramFiles -> empty dir: Write-Output'        'fresh' 'Write-Output hi' 1 @{ ProgramFiles = (New-Home 'empty-pf') }
+  Measure-Case 'K import both, x4 parallel'                       'fresh' ($imp + 'Write-Output hi') 4
+}
+
+function Show-Discovery {
+  "### runtime PSModulePath and CommandDiscovery trace for Write-Output"
+  $h = New-Home 'trace'
+  $r = Start-Launch $h ('"PSModulePath=$env:PSModulePath"; Trace-Command -Name CommandDiscovery -Expression { Write-Output hi } -FilePath "' + $h + '\trace.txt" | Out-Null')
+  $t = Wait-Launch $r
+  "took ${t}s"
+  $r.Out.Result.Trim()
+  $lines = Get-Content "$h\trace.txt"
+  "trace: $($lines.Count) lines; under Program Files: $(@($lines | Select-String 'Program Files').Count)"
+  $lines | Select-Object -First 25
+  '...'
+  $lines | Select-Object -Last 10
 }
 
 "PowerShell 5.1 at $ps; $([Environment]::ProcessorCount) logical CPUs"
@@ -86,8 +99,8 @@ Show-Modules
 $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
 if ($mp) { "Defender real-time protection: $($mp.RealTimeProtectionEnabled); AM running mode: $($mp.AMRunningMode)" }
 
-Invoke-Suite 'as the runner comes'
-Invoke-Suite 'second pass (everything warm)'
+Invoke-Suite 'bisect'
+Show-Discovery
 
 if ($mp -and $mp.RealTimeProtectionEnabled -and $env:GITHUB_ACTIONS) {
   # Measuring Defender's share only (finding 4): never on a developer machine.
