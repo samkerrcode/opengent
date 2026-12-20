@@ -18,6 +18,7 @@ fn main() {
         "identifier",
         "version",
         "description",
+        "gitEmail",
     ] {
         let value = json_string_field(&raw, key)
             .unwrap_or_else(|| panic!("product.json is missing string field `{key}`"));

@@ -18,7 +18,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 
 ## Layout
 
-- `product.json` – single source of product identity (display name, slug, data dir, bundle id, version).
+- `product.json` – single source of product identity (display name, slug, data dir, bundle id, version, and
+  `gitEmail`, the committer address of commands' commits — never a real person's).
   `scripts/product.mjs` generates `src/lib/generated/product.ts` and `src-tauri/tauri.product.conf.json`;
   `crates/agent-core/build.rs` exposes the same fields to Rust as `PRODUCT_*` env vars.
 - `crates/agent-core` – UI-independent runtime (config, domain, agent loop, providers, storage, secrets, http, mcp,
@@ -35,6 +36,16 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
   first-party CSV/JSON table reader.
+  `native::git` gives `run_command`'s git an identity (#185): committer = the app (`GIT_COMMITTER_*`), author =
+  `settings.native_tools.git_author` or the app, written to `<data root>/command-git/gitconfig` (`GIT_CONFIG_GLOBAL`,
+  which `[include]`s the command's `~/.gitconfig` first). Never set the author through `GIT_AUTHOR_*`: it would
+  outrank a repository's own `user.*`. The author is read from `settings.json` at write time
+  (`settings::saved_git_author`), never a loaded `SettingsStore` (the CLI's copy is per run), and re-read after
+  each write (`refresh_from`), so a cleared author isn't written back; `update_settings` calls
+  `NativeTools::refresh_git_identity` after saving it. The file is written by new temp file + rename, only by
+  the host; `command::prepare` grants `command-git/` read-only inside the denied data root (never write).
+  `git::read_user_identity` (Settings' *Use my git settings*) runs the user's git outside any sandbox and reads
+  only `user.name`/`user.email`.
 - `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
   `SandboxBackend` (`probe` → `Enforced`/`Unavailable`/`Failed`; `confine`, on a blocking thread, returns `Confined::Launch`
   (a rewritten `Launch`) or `Confined::Started` (a tree the backend spawned itself)), `Sandbox::run` (enforce, or run

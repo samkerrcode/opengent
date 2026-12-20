@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { describeError, type CommandNetwork, type SettingsPatch, type ToolPolicy } from "$lib/ipc/commands";
+  import {
+    describeError,
+    type CommandNetwork,
+    type GitIdentity,
+    type SettingsPatch,
+    type ToolPolicy,
+  } from "$lib/ipc/commands";
   import Switch from "$lib/components/Switch.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
   import ToolPolicySelect from "$features/mcp/ToolPolicySelect.svelte";
@@ -18,6 +24,8 @@
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
   import DomainList from "$features/native/DomainList.svelte";
   import NetworkAdvanced from "$features/native/NetworkAdvanced.svelte";
+  import GitAuthor from "$features/native/GitAuthor.svelte";
+  import { product } from "$lib/generated/product";
   import { isLocalEntry } from "$features/native/native";
   import { settingsStore } from "./settings-store.svelte";
   import { isMac } from "$lib/platform";
@@ -50,6 +58,11 @@
       setError(describeError(e));
     }
     await nativeStore.settingsChanged();
+  }
+
+  // Rust checks the name and email; GitAuthor shows its reason.
+  async function setGitAuthor(git_author: GitIdentity | null) {
+    await settingsStore.update({ native_tools: { git_author } });
   }
 
   const setPolicies = (tool_policies: Record<string, ToolPolicy>) =>
@@ -146,6 +159,13 @@
         />
       </SettingRow>
     {/if}
+    <SettingRow
+      label="Git commits"
+      description={`Commands see none of your git settings. By default their commits list ${product.displayName} (${product.gitEmail}) as committer, so you can tell them apart in git log, and as author unless the repository sets its own or you choose yours here. Commands can read what you enter, so it can reach the model provider. Commits can't be signed.`}
+      stacked
+    >
+      <GitAuthor author={native.git_author} onsave={setGitAuthor} />
+    </SettingRow>
     {#if sandbox.enforced}
       {#if sandbox.network_resolves_names}
         <SettingRow

@@ -14,6 +14,7 @@ import {
   type StoredMessage,
 } from "$lib/ipc/commands";
 import { applyRunEvent, emptyTurn, isTerminal, type AssistantTurn, type TurnSegment } from "$lib/state/run-reducer";
+import { RunHealth } from "$lib/state/model-health";
 import type { ToolCallStatus } from "$lib/ipc/commands";
 import { providerStore } from "$features/providers/provider-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
@@ -374,6 +375,7 @@ class ChatStore {
     }
 
     chat.activeRunId = "pending";
+    const health = new RunHealth(selection);
     try {
       const started = await commands.startRun(
         chat.summary.id,
@@ -387,17 +389,18 @@ class ChatStore {
             const item = assistantItem();
             if (!item) return;
             item.turn = applyRunEvent(item.turn, event);
+            // The dot turns green as soon as the model starts answering, not when it finishes.
+            const seen = health.observe(event);
+            if (seen) providerStore.markHealth(seen.providerId, seen.model, seen.ok);
             if (isTerminal(item.turn.phase)) {
               chat.activeRunId = null;
               chat.summary.updated_at = Date.now();
-              // A failed run may mean the model (or server) went away — refresh the dots.
-              // Cancelled runs say nothing about health, so they leave it unchanged.
-              if (item.turn.phase === "failed") {
-                providerStore.markHealth(selection.provider_id, selection.model, false);
-                void providerStore.checkHealth(selection.provider_id);
-              } else if (item.turn.phase === "completed") {
-                providerStore.markHealth(selection.provider_id, selection.model, true);
-              }
+              // The end mark goes to the model that answered (an agent's fallback after a switch).
+              // Cancellation adds no mark; any evidence from streamed output stands.
+              const end = health.finish(item.turn.phase);
+              if (end) providerStore.markHealth(end.providerId, end.model, end.ok);
+              // A failed run may mean the server went away too — refresh its dot.
+              if (item.turn.phase === "failed") void providerStore.checkHealth(health.answering.provider_id);
               // Rust already persisted the final state; pull it so the view matches the
               // database even if intermediate events were missed.
               void this.refresh(chat);

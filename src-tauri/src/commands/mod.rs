@@ -76,6 +76,14 @@ pub fn update_settings(
 ) -> Result<Settings, Error> {
     let settings = state.services.settings.update(&patch)?;
     crate::window::apply_theme(&app, settings.appearance.theme);
+    // A changed git author goes into commands' git settings now, so one the user cleared
+    // isn't kept there until the next command (which writes them again anyway). It's read
+    // back from the saved file, so a command that read the old author meanwhile can't win.
+    if patch.pointer("/native_tools/git_author").is_some() {
+        if let Err(e) = state.services.native.refresh_git_identity() {
+            tracing::warn!(error = %e, "couldn't update the commands' git settings");
+        }
+    }
     Ok(settings)
 }
 

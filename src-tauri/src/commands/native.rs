@@ -4,6 +4,7 @@
 
 use agent_core::domain::ChatId;
 use agent_core::mcp::PermissionScope;
+use agent_core::native::git::FoundGitIdentity;
 use agent_core::native::network;
 use agent_core::native::{
     config_for_chat, load_config as load, store_config as store, NativeFileLocation, NativeFolder,
@@ -78,6 +79,16 @@ pub async fn set_unsandboxed_commands(
         }
     }
     super::blocking(move || settings.set_unsandboxed_commands(allow)).await
+}
+
+/// The name and email in the user's own git settings, for Settings → Native tools →
+/// Commands to fill in; nothing is saved. Read by the host (`git config --global`), never
+/// in a sandbox, and only these two values.
+#[tauri::command]
+pub async fn read_git_identity() -> Result<FoundGitIdentity, Error> {
+    agent_core::native::git::read_user_identity()
+        .await
+        .map_err(Error::InvalidInput)
 }
 
 /// Lets sandboxed commands have network where the sandbox can't also stop them looking up

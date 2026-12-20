@@ -13,8 +13,10 @@ use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
 use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
-use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore};
-use agent_core::native::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID};
+use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore, PermissionScope};
+use agent_core::native::{
+    git, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID,
+};
 use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
@@ -398,6 +400,14 @@ const RUN_CALL: &str = concat!(
 #[cfg(any(target_os = "macos", windows))]
 const CONFINED_RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo hi > made.txt; cat ../../settings.json\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// Commits in a new repository in the workspace, setting no identity, and prints who the
+/// commit's author and committer are. Works the same in bash and PowerShell.
+const GIT_COMMIT_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_g","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"git init -q r; cd r; git config --global alias.kept was-kept; git config --global --get alias.kept; git commit -q --allow-empty -m x; git log -1 --format=A:%an:%ae:C:%cn:%ce\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -926,6 +936,148 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
         .workspace_path(chat.id)
         .join("made.txt")
         .is_file());
+}
+
+/// Commits made by a command need no identity: the app commits them, and authors them
+/// unless the user chose an author in Settings. Unsandboxed here, so it runs everywhere
+/// (and its `git config --global` isn't refused: nothing stops an unsandboxed command).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commands_commits_have_an_identity_without_setup() {
+    if !has_git() {
+        eprintln!("skipped: no git");
+        return;
+    }
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    let app = git::app_identity();
+    let committer = format!("C:{}:{}", app.name, app.email);
+    let out = commit_in_a_command(&h, None).await;
+    assert!(
+        out.contains(&format!("A:{}:{}:{committer}", app.name, app.email)),
+        "{out}"
+    );
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "git_author": { "name": "Ada Lovelace", "email": "ada@example.com" }
+        } }))
+        .unwrap();
+    let out = commit_in_a_command(&h, None).await;
+    assert!(
+        out.contains(&format!("A:Ada Lovelace:ada@example.com:{committer}")),
+        "{out}"
+    );
+    // Another process (the app, while this one is the command line) turns it off, and
+    // hasn't refreshed the file yet. This process's settings still hold the author (the
+    // updates `commit_in_a_command` makes change nothing, so they don't save that copy);
+    // its next command must not use it.
+    let app_settings = SettingsStore::load(&resolve_data_root(Some(&h.root)).unwrap()).unwrap();
+    app_settings
+        .update(&serde_json::json!({ "native_tools": { "git_author": null } }))
+        .unwrap();
+    assert!(h.services.settings.get().native_tools.git_author.is_some());
+    let out = commit_in_a_command(&h, None).await;
+    assert!(
+        out.contains(&format!("A:{}:{}:{committer}", app.name, app.email)),
+        "{out}"
+    );
+}
+
+/// macOS: the same in the sandbox.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_commands_commits_have_an_identity_on_macos() {
+    a_sandboxed_commands_commits_have_an_identity(None).await;
+}
+
+/// Windows: the same in a BaseContainer. Needs Windows 11 24H2 or later, so run by hand:
+/// `cargo test -p agent-core --test launcher -- --ignored sandboxed`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Windows 11 24H2 or later, and git"]
+async fn a_sandboxed_commands_commits_have_an_identity_on_windows() {
+    // Granted to the chat: the sandbox reads only the system drive's program folders.
+    let out = std::process::Command::new("where.exe")
+        .arg("git")
+        .output()
+        .expect("where.exe");
+    let found = String::from_utf8_lossy(&out.stdout);
+    let git = std::path::Path::new(found.lines().next().expect("git on PATH").trim())
+        .ancestors()
+        .find(|a| a.join(r"cmd\git.exe").is_file())
+        .expect("git's install folder")
+        .to_path_buf();
+    a_sandboxed_commands_commits_have_an_identity(Some(git)).await;
+}
+
+/// `read`: a folder to grant the chat read-only (where git is installed).
+#[cfg(any(target_os = "macos", windows))]
+async fn a_sandboxed_commands_commits_have_an_identity(read: Option<PathBuf>) {
+    let h = harness();
+    assert!(h.services.native.sandbox().enforced());
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "git_author": { "name": "Ada Lovelace", "email": "ada@example.com" }
+        } }))
+        .unwrap();
+    let app = git::app_identity();
+    let out = commit_in_a_command(&h, read).await;
+    assert!(
+        out.contains(&format!(
+            "A:Ada Lovelace:ada@example.com:C:{}:{}",
+            app.name, app.email
+        )),
+        "{out}"
+    );
+    // The command reads the app's git settings but can't change them.
+    assert!(!out.contains("was-kept"), "{out}");
+}
+
+fn has_git() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Runs `GIT_COMMIT_CALL` in a new chat (run_command allowed without asking, `read`
+/// granted read-only) and returns the command's result.
+async fn commit_in_a_command(h: &Harness, read: Option<PathBuf>) -> String {
+    enable_native(h);
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    if let Some(dir) = read {
+        let config = NativeToolsConfig {
+            folders: vec![h.services.native.validate_grant(&dir, &[]).unwrap()],
+            ..NativeToolsConfig::default()
+        };
+        let scope = PermissionScope::Chat(chat.id);
+        db.call(move |c| store_config(c, scope, config))
+            .await
+            .unwrap();
+    }
+    let (model, _requests) = scripted(h, vec![GIT_COMMIT_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "commit"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    let text = content.to_string();
+    assert!(!is_error && text.contains("Exit code: 0"), "{text}");
+    text
 }
 
 /// macOS: a command's request to a domain no list covers is put to the user while the

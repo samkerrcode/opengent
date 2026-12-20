@@ -57,6 +57,8 @@ import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
 import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
 import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSettings";
 import type { CommandNetwork } from "$lib/generated/bindings/CommandNetwork";
+import type { GitIdentity } from "$lib/generated/bindings/GitIdentity";
+import type { FoundGitIdentity } from "$lib/generated/bindings/FoundGitIdentity";
 import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
@@ -71,6 +73,8 @@ import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
   CommandNetwork,
+  FoundGitIdentity,
+  GitIdentity,
   NativeFileLocation,
   NativeFolder,
   NativeToolsSettings,
@@ -248,6 +252,8 @@ export const commands = {
   /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
   setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
   setNameLookups: (allow: boolean) => invoke<Settings>("set_name_lookups", { allow }),
+  /** The name and email in the user's own git settings, read by the host; nothing is saved. */
+  readGitIdentity: () => invoke<FoundGitIdentity>("read_git_identity"),
   listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
   /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
   addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),

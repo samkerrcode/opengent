@@ -13,6 +13,7 @@
 pub(crate) mod command;
 pub(crate) mod files;
 mod folders;
+pub mod git;
 mod host;
 mod location;
 pub mod network;
@@ -244,6 +245,13 @@ impl NativeTools {
 
     pub(crate) fn data_root(&self) -> &Path {
         &self.data_root
+    }
+
+    /// Rewrites commands' git settings with the author Settings saved last (none: the app),
+    /// so an identity the user cleared doesn't stay in the file until the next command.
+    /// Call it after the settings file is saved. Commands write it again before they start.
+    pub fn refresh_git_identity(&self) -> std::io::Result<()> {
+        git::refresh(&self.data_root).map(drop)
     }
 
     pub fn workspaces_dir(&self) -> &Path {

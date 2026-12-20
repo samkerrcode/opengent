@@ -71,6 +71,60 @@ pub struct NativeToolsSettings {
     pub allowed_domains: Vec<String>,
     /// Domains no command may reach, whatever any list says; never asked about.
     pub blocked_domains: Vec<String>,
+    /// Who commands' git commits are authored by where a repository doesn't set its own
+    /// (`native::git`); `None` = the app itself. The user's choice: set only in Settings.
+    pub git_author: Option<GitIdentity>,
+}
+
+/// A git name and email, as `user.name` / `user.email` would hold them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+/// Longest name and email a git identity may have, in characters.
+const MAX_GIT_NAME: usize = 100;
+const MAX_GIT_EMAIL: usize = 254;
+
+impl GitIdentity {
+    /// Both values trimmed; what `validate` checks.
+    fn normalize(&mut self) {
+        for v in [&mut self.name, &mut self.email] {
+            let trimmed = v.trim();
+            if trimmed.len() != v.len() {
+                *v = trimmed.to_owned();
+            }
+        }
+    }
+
+    /// Both values present, without control characters (they'd break the config file git
+    /// reads them from) or angle brackets (git can't put them in a commit), and the email
+    /// without spaces and with an `@`.
+    pub fn validate(&self) -> Result<()> {
+        let invalid = |m: &str| Err(Error::InvalidInput(m.into()));
+        for (what, v, max) in [
+            ("name", &self.name, MAX_GIT_NAME),
+            ("email", &self.email, MAX_GIT_EMAIL),
+        ] {
+            if v.trim().is_empty() {
+                return invalid(&format!("the git {what} is empty"));
+            }
+            if v.chars().count() > max {
+                return invalid(&format!("the git {what} is longer than {max} characters"));
+            }
+            if v.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+                return invalid(&format!(
+                    "the git {what} can't contain `<`, `>` or control characters"
+                ));
+            }
+        }
+        if self.email.chars().any(char::is_whitespace) || !self.email.contains('@') {
+            return invalid("the git email must be an address like name@example.com");
+        }
+        Ok(())
+    }
 }
 
 impl Default for NativeToolsSettings {
@@ -84,6 +138,7 @@ impl Default for NativeToolsSettings {
             network: CommandNetwork::default(),
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
+            git_author: None,
         }
     }
 }
@@ -294,10 +349,16 @@ impl Validate for NativeToolsSettings {
                 )));
             }
         }
+        if let Some(author) = &self.git_author {
+            author.validate()?;
+        }
         Ok(())
     }
 
     fn normalize(&mut self) -> Result<()> {
+        if let Some(author) = &mut self.git_author {
+            author.normalize();
+        }
         for (what, list) in [
             ("allowed", &mut self.allowed_domains),
             ("blocked", &mut self.blocked_domains),
@@ -459,6 +520,28 @@ impl SettingsStore {
         write_private(&tmp, &bytes)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+}
+
+/// The git author saved in the settings file at `data_root` now, rather than in a
+/// [`SettingsStore`] loaded earlier: the command line loads settings once per run, so its
+/// copy can still hold an author the user has since cleared in the app (`native::git`).
+/// `None` (the app's own identity) if none is saved or the file can't be read.
+pub(crate) fn saved_git_author(data_root: &Path) -> Option<GitIdentity> {
+    let bytes = match std::fs::read(data_root.join(FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't read the settings file for the git author");
+            return None;
+        }
+    };
+    match decode::<Settings>(&bytes) {
+        Ok((settings, _)) => settings.native_tools.git_author,
+        Err(e) => {
+            tracing::warn!(error = %e, "settings file is corrupt; commands commit as the app");
+            None
+        }
     }
 }
 
@@ -665,7 +748,8 @@ mod tests {
             "allow_name_lookups": false,
             "network": "ask",
             "allowed_domains": [],
-            "blocked_domains": []
+            "blocked_domains": [],
+            "git_author": null
         });
         expected["artifacts"] = json!({
             "enabled": true,
@@ -847,6 +931,83 @@ mod tests {
                 .allowed_domains,
             ["api.github.com"]
         );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn git_author_is_off_by_default_stored_trimmed_and_checked() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        assert_eq!(store.get().native_tools.git_author, None, "the app's own");
+        let next = store
+            .update(&json!({ "native_tools": { "git_author": {
+                "name": "  Ada Lovelace ", "email": "ada@example.com\t"
+            } } }))
+            .unwrap();
+        let ada = GitIdentity {
+            name: "Ada Lovelace".into(),
+            email: "ada@example.com".into(),
+        };
+        assert_eq!(next.native_tools.git_author.as_ref(), Some(&ada));
+        assert_eq!(
+            SettingsStore::load(&root).unwrap().get().native_tools,
+            next.native_tools,
+            "persisted"
+        );
+        for (name, email) in [
+            ("", "ada@example.com"),
+            ("Ada", " "),
+            ("Ada\n[core]", "ada@example.com"),
+            ("Ada <x@y.z>", "ada@example.com"),
+            ("Ada", "ada@example.com>"),
+            ("Ada", "ada example.com"),
+            ("Ada", "ada at example.com"),
+            (&"a".repeat(MAX_GIT_NAME + 1), "ada@example.com"),
+        ] {
+            let e = store
+                .update(
+                    &json!({ "native_tools": { "git_author": { "name": name, "email": email } } }),
+                )
+                .unwrap_err();
+            assert!(matches!(e, Error::InvalidInput(_)), "{name:?} {email:?}");
+        }
+        assert!(store
+            .update(&json!({ "native_tools": { "git_author": { "name": "Ada" } } }))
+            .is_err());
+        assert_eq!(store.get().native_tools.git_author.as_ref(), Some(&ada));
+        let cleared = store
+            .update(&json!({ "native_tools": { "git_author": null } }))
+            .unwrap();
+        assert_eq!(cleared.native_tools.git_author, None);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn the_saved_git_author_is_read_from_the_file_not_a_loaded_store() {
+        let (root, tmp) = root();
+        assert_eq!(saved_git_author(root.path()), None, "no file");
+        let app = SettingsStore::load(&root).unwrap();
+        app.update(&json!({ "native_tools": { "git_author": {
+            "name": "Ada", "email": "ada@example.com"
+        } } }))
+        .unwrap();
+        // The command line loaded its settings while the author was set.
+        let cli = SettingsStore::load_read_only(&root).unwrap();
+        app.update(&json!({ "native_tools": { "git_author": null } }))
+            .unwrap();
+        assert!(cli.get().native_tools.git_author.is_some(), "a stale copy");
+        assert_eq!(saved_git_author(root.path()), None, "the file says cleared");
+        app.update(&json!({ "native_tools": { "git_author": {
+            "name": "Ada", "email": "ada@example.com"
+        } } }))
+        .unwrap();
+        assert_eq!(
+            saved_git_author(root.path()).map(|a| a.email),
+            Some("ada@example.com".into())
+        );
+        // A file that can't be read gives the app's identity.
+        std::fs::write(root.path().join(FILE_NAME), "{ not json").unwrap();
+        assert_eq!(saved_git_author(root.path()), None);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
