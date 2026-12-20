@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { applyPatch } from "./settings-store.svelte";
 import type { Settings } from "$lib/ipc/commands";
 
-const NETWORK = { network: "ask" as const, allowed_domains: [] as string[], blocked_domains: [] as string[] };
+const NETWORK = { network: "ask" as const, allowed_domains: [] as string[], blocked_domains: [] as string[], git_author: null };
 
 describe("applyPatch", () => {
   // A second field in each section shows the merge keeps fields it isn't given.

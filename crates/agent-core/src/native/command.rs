@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::files::ToolDef;
 use super::paths::{Access, PathResult, Roots};
-use super::workspace;
+use super::{git, workspace};
 use crate::domain::ToolAccess;
 use crate::sandbox::proxy::{Refusal, Report};
 use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, ShellDirs};
@@ -131,8 +131,10 @@ fn whole_number(v: &Value) -> Option<u64> {
 }
 
 /// The launch and policy for `req`: the working directory resolves like every native path,
-/// `HOME` and the temporary directory are private folders in the workspace, and the policy
-/// covers the workspace and granted folders and denies the app's data root.
+/// `HOME` and the temporary directory are private folders in the workspace, git commits as
+/// `git::apply` says (with the author Settings saved last), and the policy covers the
+/// workspace and granted folders and denies the app's data root, except for reading the
+/// git settings `git::apply` wrote there.
 pub(crate) fn prepare(
     roots: &Roots,
     req: &Request,
@@ -150,14 +152,16 @@ pub(crate) fn prepare(
     };
     let (home, tmp) = workspace::command_dirs(&roots.workspace.path)
         .map_err(|e| format!("the command's home folder couldn't be prepared ({e})"))?;
-    let launch = shell_launch(&req.command, &ShellDirs { cwd, home, tmp }, |name| {
+    let mut launch = shell_launch(&req.command, &ShellDirs { cwd, home, tmp }, |name| {
         std::env::var_os(name)
     });
-    let policy = SandboxPolicy::for_run(
+    let git_settings = git::apply(&mut launch.env, &data_root);
+    let mut policy = SandboxPolicy::for_run(
         &roots.workspace.path,
         roots.folders.iter().map(|f| (f.path.clone(), f.writable)),
         vec![data_root],
     );
+    policy.read.extend(git_settings);
     Ok((launch, policy))
 }
 
@@ -356,12 +360,26 @@ mod tests {
             t.roots.workspace.path.join("sub")
         );
         assert_eq!(policy.read_write[0], t.roots.workspace.path);
-        assert_eq!(policy.deny, vec![data]);
+        assert_eq!(policy.deny, vec![data.clone()]);
         // HOME and the temp folder are private folders in the workspace.
         let home = launch.env.get(std::ffi::OsStr::new("HOME")).unwrap();
         assert!(canonical(home).starts_with(&t.roots.workspace.path));
         assert!(t.roots.workspace.path.join(".home").is_dir());
         assert!(t.roots.workspace.path.join(".tmp").is_dir());
+        // Git's settings for the command are the app's, in its data root: readable, not
+        // writable, and nothing is added to the workspace.
+        let git = launch
+            .env
+            .get(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"))
+            .unwrap();
+        let settings = std::fs::canonicalize(&data).unwrap().join(git::CONFIG_DIR);
+        assert_eq!(canonical(git), settings.join(git::CONFIG_FILE));
+        assert_eq!(policy.read.last(), Some(&data.join(git::CONFIG_DIR)));
+        assert!(!policy.read_write.iter().any(|p| p.starts_with(&data)));
+        assert!(!t.roots.workspace.path.join(".gitconfig").exists());
+        assert!(launch
+            .env
+            .contains_key(std::ffi::OsStr::new("GIT_COMMITTER_EMAIL")));
     }
 
     fn ran(exit: Exit, output: &str) -> Ran {

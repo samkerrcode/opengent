@@ -7,4 +7,9 @@
  * `identifier` are stable technical identities used for paths, keychain namespaces and
  * bundle IDs; changing them requires an explicit migration.
  */
-export type ProductInfo = { display_name: string, slug: string, data_dir_name: string, identifier: string, version: string, description: string, };
+export type ProductInfo = { display_name: string, slug: string, data_dir_name: string, identifier: string, version: string, description: string, 
+/**
+ * The committer address of commits made by commands (`native::git`), with
+ * `display_name` as the name. Never a real person's address.
+ */
+git_email: string, };

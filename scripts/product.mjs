@@ -15,6 +15,9 @@ const rules = {
   identifier: /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/,
   version: /^\d+\.\d+\.\d+$/,
   description: /^.{1,200}$/,
+  // An address with no spaces, quotes, angle brackets or control characters: git writes it
+  // into commits as is.
+  gitEmail: /^[!#-;=?-~]{1,64}@[a-zA-Z0-9.-]{1,190}$/,
   copyright: /^Copyright \(c\) [ -~]{1,200}$/,
 };
 for (const [key, rule] of Object.entries(rules)) {
@@ -51,6 +54,7 @@ writeFileSync(
         slug: product.slug,
         version: product.version,
         description: product.description,
+        gitEmail: product.gitEmail,
       },
       null,
       2,

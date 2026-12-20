@@ -21,6 +21,12 @@ under *Unreleased*.
   card explains that the saved page runs outside the app's sandbox when opened in a browser;
   *Settings → Artifacts → Warn before exporting a canvas* brings the notice back. Models are
   now asked to declare UTF-8 in canvases, so exported pages show their text correctly.
+- **Commands**: Git commits made by commands no longer fail with *Author identity unknown*.
+  By default they list OpenGent as committer, so you can tell them apart in `git log`, and
+  are authored by the repository's own identity, OpenGent, or a name and email you choose
+  under *Settings → Native tools → Commands → Git commits* (**Use my git settings** fills
+  them in from your own git configuration). The app keeps that identity in its own data
+  folder, which commands can read but not change; nothing is added to the workspace.
 
 ### Changed
 

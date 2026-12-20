@@ -28,7 +28,7 @@ Each feature is described the same way:
 | | [Reasoning continuity](#reasoning-continuity) | A model's reasoning carries across tool calls |
 | | [Environment context](#environment-context) | Models know your OS, time zone and when each message was sent |
 | [Tools](#tools-mcp-connections) | [Native tools & workspace](#native-tools--workspace) | Built-in file tools in a private per-chat workspace and folders you grant — no MCP server needed; cards show where a saved file is, with Reveal, Copy path and Copy cd command |
-| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in |
+| | [Commands](#commands) | `run_command` runs shell commands in the chat's workspace — in a sandbox on macOS and on Windows 11 24H2 or later; elsewhere, without one and only after you opt in. Their git commits need no setup and are marked as the app's |
 | | [Network for commands](#network-for-commands) | Sandboxed commands reach only the domains you allow, through the app's proxy; in a chat you're asked about any other domain while the command waits |
 | | [Charts](#charts) | Line, bar, area, scatter and pie charts in a reply, from values or a data file |
 | | [Canvases](#canvases) | Interactive pages a model writes, such as calculators and simulations; run in a sandbox only when you click **Run preview**, with **Source** to read the code and **Export…** to save it as an HTML file |
@@ -642,6 +642,40 @@ too, so background processes and servers don't keep running. The permission and 
 switch are checked at every call, in Rust. The [command line](#command-line-opengent) runs
 commands under the same stored switch and permissions, and can't turn the switch on.
 
+**Git commits.** Commands see none of your git settings, so the app gives git an identity,
+and commits work without the model setting one. By default, commits a command makes (and
+its rebases, merges and tags) list OpenGent as their *committer* (`opengent@noreply.invalid`,
+an address that can never reach anyone), so you can tell them apart: `git log --format='%an
+/ %cn'` shows both names, and GitHub shows *authored by … committed by …*. This is
+attribution, not proof of where a commit came from: like any git identity, a command can
+set another. Its *author* is the
+`user.name` and `user.email` the repository's own configuration sets, if it sets them;
+otherwise OpenGent, or you, if you choose:
+
+1. In *Settings → Native tools → Commands → Git commits*, turn on **Author commits as me**.
+2. Enter a name and email, or click **Use my git settings** to fill them in from your own
+   git settings (`user.name` and `user.email`; the app runs `git config --global` itself,
+   outside any sandbox, and reads only those two values).
+3. Click **Save**. It applies from the next command, in every chat and agent, schedules and
+   the command line included (a command-line run already under way picks it up too). Turn
+   the switch off to go back to OpenGent: your name and email are removed from the app's
+   git settings for commands at once, and no command started afterwards puts them back.
+
+The app keeps the author in one git settings file of its own, in its data folder
+(`command-git/gitconfig`), and points every command's git at it as its global settings
+(with `GIT_CONFIG_GLOBAL`; the committer is set with `GIT_COMMITTER_NAME` and
+`GIT_COMMITTER_EMAIL`). Nothing is added to the workspace, so a repository there can't
+commit the file and no file of yours is replaced. The sandbox lets commands read that file
+but not change it: `git config --global` fails with *Permission denied*, and models are told
+to use `git config --file ~/.gitconfig` instead (settings the command keeps in
+`~/.gitconfig`, its `.home`, are still read). A command run [without a
+sandbox](#commands) can change the file, like anything else of yours; the app writes it
+again before the next command. Models are told not to set another identity
+unless you ask: an identity given for one commit (`git -c user.name=…`, `--author`) still
+becomes its author, but never its committer. Because commands can read the file, **a command
+can read the name and email you save** and pass them to the model, and so to its provider;
+nothing is shared until you save them.
+
 #### The macOS sandbox
 
 On macOS every command runs under Seatbelt, the sandbox built into the macOS kernel (the
@@ -652,9 +686,9 @@ and allow only:
 
 | | Allowed |
 |---|---|
-| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted |
+| Read | System locations: `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/opt` (Homebrew), `/etc` and the time zone data — but not the data kept among them (see below); the workspace; the folders you granted; the app's [git settings for commands](#commands) |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except git's configuration and hooks (see below) |
-| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Never | The app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
 | Network | Only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers, no DNS. With network access *Off*, nothing |
 | Other | Starting programs it can read, user and group names (`whoami`), hardware and OS facts (CPU count, OS version), signalling its own processes; with network access, the system's certificate trust services and Homebrew's certificate bundles, for HTTPS |
 
@@ -714,10 +748,8 @@ folder), so a prepared copy can't be swapped in. Everything else git needs works
 `git worktree add` and `prune`, and `git push -u` or `git branch -u` (they save tracking
 settings in the configuration) — run those yourself. Inside a submodule, a branch can't be
 named `config`, `info`, `hooks`, `modules` or `worktrees`. The chat's workspace has no such
-limit, so a command can clone or set up a repository there. Commits need an identity
-(`-c user.name=… -c user.email=…`), since a command can't see your own git settings; models
-are told this, and to ask you for the name and email rather than make one up. This applies on
-Windows too.
+limit, so a command can clone or set up a repository there. Commits work without setting an
+identity (see *Git commits* under [Commands](#commands)). This applies on Windows too.
 
 #### The Windows sandbox
 
@@ -729,9 +761,9 @@ everything" and allow only:
 
 | | Allowed |
 |---|---|
-| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted |
+| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted; the app's [git settings for commands](#commands) |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except the configuration and hooks of the git repositories found there (see below) |
-| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace inside it |
+| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
 | Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
 | Other | No clipboard, no typing or clicking into other windows |
 
@@ -864,6 +896,14 @@ the next command. Other differences from macOS:
 | Time per command | 30 seconds by default; the model can ask for up to 10 minutes |
 | Output returned | Up to about 100 KB (less for models with small context windows): the start and the end, with how much was left out in between |
 | Shells | `/bin/bash -c` on macOS; `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command` (Windows PowerShell 5.1) on Windows |
+
+Commits can't be signed: your GPG and SSH keys and their agents are out of a command's
+reach. In a repository that requires signing (`commit.gpgsign`), a command's commit fails,
+and models are told to tell you rather than turn signing off. Identities your own git
+settings choose per repository (with `includeIf`) aren't seen: commands get the one name and
+email you saved, unless the repository's own configuration sets them. The identity needs
+git 2.32 or later, which reads `GIT_CONFIG_GLOBAL`; with an older git a commit still fails
+with *Author identity unknown*, and models are told to say so.
 
 On Windows, the command is passed to PowerShell base64-encoded and decoded by a short
 script before it runs. On a computer where application control (WDAC or AppLocker) puts
@@ -1545,7 +1585,9 @@ example `debug`) adds diagnostics on stderr; without it only warnings are shown.
 - **Configuration is read-only.** `providers.json`, `mcp.json` and `settings.json` are never
   written, so the command line can't undo a change made in the app meanwhile; servers,
   permissions and settings are edited in the app. App settings such as *Share environment
-  with models* apply to command-line runs.
+  with models* apply to command-line runs, as they were when the run started; the one
+  exception is the [git author](#commands), which every command reads afresh, so turning
+  it off in the app reaches a run already under way.
 - **MCP**: only the servers the run can use are connected, for at most 30 seconds; a server
   that isn't ready by then is left out with a warning. Nothing is connected when the model
   can't call tools. Server instructions the app hasn't accepted are left out.
@@ -1601,7 +1643,8 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 | **Providers** | Opens the [provider settings](#provider-settings) dialog |
 | **Connections** | Opens the [Connections](#connections) dialog |
 
-**How it works.** Changes apply as soon as you make them; there is no Save button. If a
+**How it works.** Changes apply as soon as you make them, except the name and email under
+*Native tools → Commands → Git commits*, which have their own **Save** button. If a
 change can't be saved, the control returns to its previous value and the reason is shown
 next to it. Preferences are kept in `settings.json` in the data folder and contain no
 secrets. If the file is missing the defaults are used;
@@ -1627,6 +1670,7 @@ network traffic is to the providers and MCP servers you configure.
 | Chat workspaces (native tools) | `~/.opengent/workspaces/<chat id>`, deleted with the chat |
 | Provider and connection settings | JSON files in `~/.opengent` (no secrets) |
 | App-wide preferences | `~/.opengent/settings.json` (no secrets) |
+| Commands' git settings (author name and email) | `~/.opengent/command-git/gitconfig` |
 | API keys, secret headers and variables, OAuth tokens and client secrets | OS credential store |
 
 **How it works.** With a local model (Ollama, LM Studio, vLLM, llama.cpp) nothing leaves
