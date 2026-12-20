@@ -627,8 +627,8 @@ report I attached" works past that point too.
   listed (with their sizes) and not opened, whatever their type: videos, images, archives.
   A text search can't look inside those files, so it lists the ones whose names contain the
   text instead (up to 20, with a count of the rest).
-- **What's searched**: the workspace unless the model names a file or folder. Folders are
-  read in name order. Hidden entries (names starting with `.`, including `.git` folders and
+- **What's searched**: the workspace and then every granted folder, unless the model names
+  one file or folder (`.` is the workspace alone). Folders are read in name order. Hidden entries (names starting with `.`, including `.git` folders and
   `.env` files) and anything `.gitignore` files exclude are left out unless the model names
   them as the path; the model can also include git-ignored files explicitly. Only
   `.gitignore` files inside the workspace or the granted folder count: none above a granted
@@ -680,9 +680,8 @@ search reaches it. A `.gitignore` file over 64 KiB is ignored; the ones read cou
 the 64 MiB, and when too little is left to read one, the search stops there rather than
 leave its rules out. Results come in the same order
 every time for a complete search; when the folder-entry limit stops one, which entries were
-read depends on the file system. PDF text isn't searched. A search doesn't cover granted
-folders unless the model names one (when a search of the workspace finds nothing, the result
-names the granted folders it could search instead), and it searches one file or folder per call.
+read depends on the file system. PDF text isn't searched. A search of everything shares one
+set of limits, so a large granted folder can use them up: naming a folder narrows the search.
 
 ### Commands
 

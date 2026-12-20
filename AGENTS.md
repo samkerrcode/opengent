@@ -35,8 +35,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
   only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
   (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
-  first-party CSV/JSON table reader. `native::search` (`search_files`, read-only) has its own walker (never
-  `list_files`' `walk`, never `ignore::Walk`): no links followed, hidden and `.git` entries skipped, `.gitignore`
+  first-party CSV/JSON table reader. `native::search` (`search_files`, read-only; no `path` = the workspace,
+  then each granted folder, under one `Limits`) has its own walker (never `list_files`' `walk`, never
+  `ignore::Walk`): no links followed, hidden and `.git` entries skipped, `.gitignore`
   read only inside the root (`ignore::gitignore` + `globset` for matching only), each file opened through
   `open_read`, each folder re-checked to be its own canonical path; bounded by `Limits` (results, output,
   entries, bytes, time, and `window`: a long line is searched in overlapping windows with `regex-automata`'s

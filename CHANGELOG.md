@@ -17,7 +17,8 @@ under *Unreleased*.
 ### Added
 
 - **Tools**: `search_files`, a read-only native tool that finds text in files, or files of any
-  type by name, in the chat's workspace and granted folders (#123). It works without commands,
+  type by name, in the chat's workspace and granted folders, all of them unless one is named
+  (#123). It works without commands,
   the same on macOS and Windows, skips hidden and git-ignored files unless named, lists files
   it can't read as text (videos, images) whose names match the text searched for, and says
   when a search was cut short (by results, output, files read, folder entries or time). A

@@ -101,7 +101,7 @@ pub(crate) const TOOL: ToolDef = ToolDef {
             "properties": {
                 "pattern": { "type": "string", "description": "Text to find: literal unless `regex`, any case unless `case_sensitive`." },
                 "glob": { "type": "string", "description": "Only these files: a name (`*report*`, `*.{mp4,mov}`) or, with `/`, a path under `path` (`src/**/*.rs`). Alone, lists them." },
-                "path": { "type": "string", "description": "File or folder; default the workspace root. Relative, or `@folder/...`." },
+                "path": { "type": "string", "description": "File or folder: relative, or `@folder/...`. Default: the workspace and every granted folder." },
                 "regex": { "type": "boolean", "description": "Rust regex syntax." },
                 "case_sensitive": { "type": "boolean" },
                 "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "count: matching lines per file." },
@@ -131,6 +131,9 @@ pub(crate) fn run_with(
     limits: Limits,
 ) -> PathResult<String> {
     let query = parse(args)?;
+    if query.path.trim().is_empty() && !roots.folders.is_empty() {
+        return everywhere(roots, &query, result_cap, cancel, limits);
+    }
     let r = roots.resolve(&query.path, Access::Read)?;
     let meta = std::fs::metadata(&r.path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("`{}` doesn't exist", r.display),
@@ -144,43 +147,40 @@ pub(crate) fn run_with(
     } else {
         return Err(format!("`{}` is not a file or folder", r.display));
     }
-    let mut out = search.render(&r.display);
-    let found = search.hits > 0 || search.named > 0 || search.dropped;
-    if let Some(note) = scope_note(roots, &query.path).filter(|_| !found) {
-        // Second, right under the summary: what a model that meant a granted folder needs.
-        let at = out.find('\n').unwrap_or(out.len());
-        out.insert_str(at, &format!("\n{note}"));
-    }
-    Ok(out)
+    Ok(search.render(&r.display))
 }
 
-/// Granted folders listed in a note when `path` was left out.
-const FOLDERS_NAMED: usize = 5;
-
-/// With `path` left out only the workspace is searched, which a model that has been told
-/// about a granted folder easily takes for "everywhere": when that found nothing, say so and
-/// name the folders.
-fn scope_note(roots: &Roots, path: &str) -> Option<String> {
-    if !path.trim().is_empty() || roots.folders.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = roots
-        .folders
-        .iter()
-        .filter_map(|f| f.alias.as_ref())
-        .take(FOLDERS_NAMED)
-        .map(|a| format!("`@{a}`"))
-        .collect();
-    let more = roots.folders.len().saturating_sub(names.len());
-    Some(format!(
-        "Only the workspace was searched: set `path` to search a granted folder ({}{}).",
-        names.join(", "),
-        if more > 0 {
-            format!(", and {more} more")
-        } else {
-            String::new()
+/// With `path` left out: the workspace, then each granted folder in turn, under one set of
+/// limits. Models told about a granted folder take "no `path`" for "everywhere I can read"
+/// and repeat empty searches of the workspace otherwise. A folder that can't be read (gone
+/// since it was granted) is counted as unreadable, not an error.
+fn everywhere(
+    roots: &Roots,
+    query: &Query,
+    result_cap: usize,
+    cancel: &CancellationToken,
+    limits: Limits,
+) -> PathResult<String> {
+    let mut search = Search::new(query, &roots.workspace, limits, result_cap, cancel);
+    let folders = roots.folders.iter().filter_map(|f| f.alias.as_ref());
+    let starts = std::iter::once(String::new()).chain(folders.map(|a| format!("@{a}")));
+    for start in starts {
+        if search.stop.is_some() {
+            break;
         }
-    ))
+        let Ok(r) = roots.resolve(&start, Access::Read) else {
+            search.skipped.unreadable += 1;
+            continue;
+        };
+        search.root = r.root;
+        if let Err(e) = search.walk(&r) {
+            if cancel.is_cancelled() {
+                return Err(e);
+            }
+            search.skipped.unreadable += 1;
+        }
+    }
+    Ok(search.render(""))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,12 +441,13 @@ impl Skipped {
     }
 }
 
-/// How a summary names the folder searched: the workspace's root as such.
+/// How a summary names the folder searched: the workspace's root as such, and everything
+/// (`""`, `path` left out with folders granted) as such.
 fn place(shown: &str) -> String {
-    if shown == "." {
-        "the workspace".to_owned()
-    } else {
-        format!("`{shown}`")
+    match shown {
+        "." => "the workspace".to_owned(),
+        "" => "the workspace or granted folders".to_owned(),
+        _ => format!("`{shown}`"),
     }
 }
 
@@ -1460,12 +1461,33 @@ mod tests {
     use super::super::paths::tests::{tree, Tree};
     use super::*;
 
+    /// The workspace unless `args` names a `path`: the fixture grants folders, which a
+    /// search without `path` would cover too (`everywhere`, tested on its own).
+    fn in_workspace(mut args: Value) -> Value {
+        if args.get("path").is_none() {
+            args["path"] = json!(".");
+        }
+        args
+    }
+
     fn search(t: &Tree, args: Value) -> PathResult<String> {
-        run(&t.roots, &args, 40_000, &CancellationToken::new())
+        run(
+            &t.roots,
+            &in_workspace(args),
+            40_000,
+            &CancellationToken::new(),
+        )
     }
 
     fn limited(t: &Tree, args: Value, limits: Limits) -> String {
-        run_with(&t.roots, &args, 40_000, &CancellationToken::new(), limits).unwrap()
+        run_with(
+            &t.roots,
+            &in_workspace(args),
+            40_000,
+            &CancellationToken::new(),
+            limits,
+        )
+        .unwrap()
     }
 
     fn write(t: &Tree, rel: &str, body: impl AsRef<[u8]>) {
@@ -1478,25 +1500,52 @@ mod tests {
         out.lines().next().unwrap_or_default()
     }
 
-    /// Left without `path`, a search covers only the workspace: when it finds nothing there,
-    /// the result says so and names the granted folders, right under the summary.
+    /// Left without `path`, a search covers the workspace and then every granted folder,
+    /// under one set of limits.
     #[test]
-    fn an_empty_default_search_names_the_granted_folders() {
+    fn without_a_path_the_workspace_and_every_granted_folder_are_searched() {
         let t = tree();
-        let note = "Only the workspace was searched: set `path` to search a granted folder \
-                    (`@ro`, `@rw`).";
-        let out = search(&t, json!({ "pattern": "absent" })).unwrap();
-        assert_eq!(out.lines().nth(1), Some(note), "{out}");
-        let out = search(&t, json!({ "glob": "*mxc*" })).unwrap();
-        assert_eq!(out.lines().nth(1), Some(note), "{out}");
-        // Not where something was found, nor where a folder was named.
-        write(&t, "ws/hit.txt", "absent no more\n");
-        let out = search(&t, json!({ "pattern": "absent" })).unwrap();
-        assert!(!out.contains("Only the workspace"), "{out}");
-        let out = search(&t, json!({ "pattern": "nothing", "path": "." })).unwrap();
-        assert!(!out.contains("Only the workspace"), "{out}");
-        let out = search(&t, json!({ "pattern": "nothing", "path": "@ro" })).unwrap();
-        assert!(!out.contains("Only the workspace"), "{out}");
+        write(&t, "ws/notes.txt", "seatbelt in the workspace\n");
+        write(
+            &t,
+            "ro/src/sandbox/seatbelt.rs",
+            "//! The macOS backend: Seatbelt\n",
+        );
+        write(&t, "rw/doc.md", "nothing here\n");
+        let default = |args: Value| run(&t.roots, &args, 40_000, &CancellationToken::new());
+        let out = default(json!({ "pattern": "seatbelt" })).unwrap();
+        assert!(
+            first_line(&out).starts_with("2 matching lines in 2 of "),
+            "{out}"
+        );
+        let ws = out.find("\nnotes.txt\n1: seatbelt").expect(&out);
+        let ro = out.find("\n@ro/src/sandbox/seatbelt.rs\n1: ").expect(&out);
+        assert!(ws < ro, "workspace first: {out}");
+        let out = default(json!({ "glob": "*seatbelt*" })).unwrap();
+        assert!(out.contains("@ro/src/sandbox/seatbelt.rs ("), "{out}");
+        // `.` is the workspace alone.
+        let out = default(json!({ "pattern": "seatbelt", "path": "." })).unwrap();
+        assert!(!out.contains("@ro/"), "{out}");
+        // Nothing anywhere: said so, as everywhere.
+        let out = default(json!({ "pattern": "x", "glob": "*.none" })).unwrap();
+        assert_eq!(
+            first_line(&out),
+            "No text files matching `glob` were searched.",
+            "{out}"
+        );
+        // One set of limits across all of them.
+        let mut limits = Limits::DEFAULT;
+        limits.time = Duration::ZERO;
+        let out = run_with(
+            &t.roots,
+            &json!({ "pattern": "seatbelt" }),
+            40_000,
+            &CancellationToken::new(),
+            limits,
+        )
+        .unwrap();
+        assert!(first_line(&out).contains("stopped after 0 s"), "{out}");
+        assert!(!out.contains("@ro/"), "{out}");
     }
 
     /// An empty workspace reads as such, not as files that weren't text.
