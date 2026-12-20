@@ -8,6 +8,7 @@ to cut one.
 - [Versioning](#versioning)
 - [License files in the installers](#license-files-in-the-installers)
 - [Cutting a release (maintainers)](#cutting-a-release-maintainers)
+- [After an `mxc-sdk` bump](#after-an-mxc-sdk-bump)
 
 ## Where releases live
 
@@ -239,12 +240,14 @@ maintainers only), download the assets and check:
 - [ ] Windows: both the `.exe` and the `.msi` install, launch and uninstall
 - [ ] Windows: on Windows 11 24H2 or later (after a `mxc-sdk` bump, and on each Windows 11
   feature update released since the last release), *Settings → Native tools → Sandbox*
-  shows *On* and `cargo test -p agent-core --lib sandbox::mxc -- --ignored` and
-  `cargo test -p agent-core --test launcher -- --ignored sandboxed` pass, with no
-  `sandbox.*` folders left in `%LOCALAPPDATA%\Packages` afterwards. On Windows 10, *Sandbox*
-  shows *Unavailable* with a reason and *Run commands without a sandbox* is offered. The
-  BaseContainer API is undocumented, so a Windows or SDK update can change what
-  `crates/agent-core/src/sandbox/mxc.rs` allows or breaks
+  shows *On* and `cargo test -p agent-core --lib sandbox::mxc -- --ignored --test-threads=1`
+  and `cargo test -p agent-core --test launcher -- --ignored sandboxed` pass, with no
+  `sandbox.*` folders left in `%LOCALAPPDATA%\Packages` afterwards. On a Windows 11 feature
+  update, also run the network checks in [After an `mxc-sdk` bump](#after-an-mxc-sdk-bump)
+  (steps 2 and 3). On Windows 10, *Sandbox* shows *Unavailable* with a reason and *Run
+  commands without a sandbox* is offered. The BaseContainer API is undocumented, so a
+  Windows or SDK update can change what `crates/agent-core/src/sandbox/mxc.rs` allows or
+  breaks
 - [ ] macOS and Windows: canvases. On the oldest supported macOS (12), on each macOS major
   version released since the last release, on Windows 11, and after any Tauri/wry bump, the
   [canvas isolation harness](../scripts/dev/isolation-harness/README.md) passes. Build it
@@ -287,3 +290,80 @@ automatically.
   (`gh release delete <tag> --yes`, keeping the tag) and re-run that job.
 - **A published release is broken** — don't touch the tag. Ship `X.Y.(Z+1)`; if needed, edit
   the bad release's notes to point at the fix.
+
+## After an `mxc-sdk` bump
+
+The Windows sandbox relies on behaviour that neither the SDK nor Windows documents:
+which tier a request runs in, and what a proxied command can reach. For a proxied command,
+MXC's proxy mode adds Windows' `privateNetworkClientServer` capability and emits no egress
+rules. A new SDK can change how that maps to firewall rules without failing any test that
+runs by default. So the PR that bumps `mxc-sdk` runs these checks on Windows 11 24H2 or
+later and records the results in its description.
+
+1. **The live sandbox tests.** Run them with nothing else using the sandbox:
+
+   ```powershell
+   cargo test -p agent-core --lib sandbox::mxc -- --ignored --test-threads=1
+   cargo test -p agent-core --test launcher -- --ignored sandboxed
+   ```
+
+   Both must pass, and no `sandbox.*` folders may be left in `%LOCALAPPDATA%\Packages`
+   afterwards. Run the first one with one thread: its tests share this process's relays, so
+   run in parallel, one test's check for leftover relays sees another test's. Among them,
+   `live_the_stand_in_relay_is_checked_like_a_real_one` checks that the early check
+   of a proxied command is equivalent to the final one. Before its relay has started, a
+   proxied command is checked with a stand-in relay port and profile, and the SDK must give
+   that request the same verdict as the request it is started with. If that test fails,
+   change the stand-in in `crates/agent-core/src/sandbox/mxc.rs` before merging. The final
+   check still keeps the command out of a weaker tier, but the early refusal would be wrong.
+2. **Local network, outgoing.** Pick a device on this computer's local network that
+   accepts TCP connections, such as a router's admin page or `nc -l 8000` on another
+   computer. Then run:
+
+   ```powershell
+   $env:OPENGENT_TEST_LAN_ADDR = "192.168.1.20:8000"   # the device's IP address and port
+   cargo test -p agent-core --lib live_commands_reach_the_network_through_the_proxy -- --ignored
+   ```
+
+   It must pass. The test first connects from this computer, and fails if it can't, which
+   would prove nothing. It then checks that a proxied command can't connect.
+3. **Incoming connections.** You need a second device on the same network, and Windows
+   must treat the network as *Private*: a *Public* profile blocks the connection anyway.
+   Run:
+
+   ```powershell
+   $env:OPENGENT_TEST_INBOUND_WAIT = "60"     # seconds each listener stays open for you
+   $env:OPENGENT_TEST_INBOUND_PORT = "47000"  # control on this port, the sandboxed one on the next
+   cargo test -p agent-core --lib live_proxied_commands_take_no_connections -- --ignored --nocapture
+   ```
+
+   - While the unsandboxed control listens on 47000, connect to it from the other device,
+     for example with `nc -vz <this computer> 47000`. It must connect. If it doesn't, the
+     network or Windows Firewall is stopping the device, so fix that and run the test again.
+   - When the sandboxed listener opens on 47001, connect to it the same way. Each listener
+     prints the addresses it accepted.
+   - The test itself checks that the sandboxed listener refuses this computer, on loopback
+     and on its own network address.
+   - The connection from the other device is the known limit
+     ([#167](https://github.com/samkerrcode/opengent/issues/167)). With `mxc-sdk` 1.0.1 on
+     Windows 11 26H2, the sandboxed listener accepts it, so the test fails on `ACCEPTED 0`
+     and its output lists the device.
+   - If the sandboxed listener now refuses the other device while the control still
+     connects, the limit is gone: update the module doc in `mxc.rs`, the Windows sandbox
+     limits in [features.md](features.md#the-windows-sandbox) and
+     [SECURITY.md](../SECURITY.md).
+   - If the sandboxed listener now accepts connections from this computer, the limit is
+     wider: don't merge.
+
+Record the results in the PR description, for example:
+
+```text
+mxc-sdk 1.0.1 → 1.0.2 on Windows 11 Pro 26H2, build 26300.10251
+- sandbox::mxc live tests: pass (stand-in check included); launcher sandboxed: pass; no folders left
+- LAN egress (OPENGENT_TEST_LAN_ADDR = a router on the LAN): refused
+- inbound from this computer (loopback, own address): refused
+- inbound from a second device: control connected; sandboxed accepted (known limit, #167)
+```
+
+Get the build from `winver`, or the `DisplayVersion`, `CurrentBuild` and `UBR` values under
+`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`.
