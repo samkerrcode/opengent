@@ -840,7 +840,17 @@ async fn execute_call<S: RunSink>(
     let result_cap = run_tools.result_cap;
     let host = run_tools.host.clone();
     let (server_id, tool_name) = (entry.server_id.clone(), entry.tool.clone());
-    match host.policy(&server_id, &tool_name) {
+    let policy = host.policy(&server_id, &tool_name);
+    if policy != ToolPolicy::Block {
+        if let Some(refusal) = host.refusal(&server_id, &tool_name, &parsed) {
+            return CallEnd::Emit {
+                content: serde_json::json!([{ "type": "text", "text": refusal }]),
+                is_error: true,
+                status: ToolCallStatus::Failed,
+            };
+        }
+    }
+    match policy {
         ToolPolicy::Block => {
             return CallEnd::Emit {
                 content: serde_json::json!([{ "type": "text", "text": DISABLED_TOOL_MSG }]),
@@ -1614,6 +1624,77 @@ mod tests {
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// Asks before every call, and refuses any whose arguments say `"refuse": true`.
+    struct RefusingHost {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ToolHost for RefusingHost {
+        fn policy(&self, _: &str, _: &str) -> ToolPolicy {
+            ToolPolicy::Ask
+        }
+        fn set_policy(&self, _: &str, _: &str, _: ToolPolicy) {}
+        fn refusal(&self, _: &str, _: &str, arguments: &Value) -> Option<String> {
+            (arguments["refuse"] == true).then(|| "Not run: use `workdir`.".into())
+        }
+        fn call(&self, _: &str, _: &str, _: Value, _: CancellationToken) -> ToolFuture {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { ToolOutput::text("ran", false) })
+        }
+    }
+
+    /// A call the host refuses ends with the refusal before the user is asked (#247).
+    #[tokio::test]
+    async fn a_refused_call_is_never_put_to_the_user() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = tool_tests::entry("fs", "run", "Run", &mut namer);
+        let host = Arc::new(RefusingHost {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut tools = Some(RunTools::new(
+            host.clone(),
+            vec![entry.clone()],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut emitter =
+            RunEmitter::new(tx, ChatId::new(), RunId::new(), EmitterConfig::default());
+        let call = ToolCallInfo {
+            id: "refused-call".into(),
+            name: entry.spec.name.clone(),
+            server: None,
+            tool: String::new(),
+            arguments: serde_json::json!({ "refuse": true }),
+        };
+        let end = execute_call(
+            &call,
+            &mut tools,
+            &approvals,
+            &mut Asking::none(),
+            &mut emitter,
+            &CancellationToken::new(),
+            &mut true,
+        )
+        .await;
+        let CallEnd::Emit {
+            content,
+            is_error,
+            status,
+        } = end
+        else {
+            panic!("aborted");
+        };
+        assert!(is_error && status == ToolCallStatus::Failed);
+        assert_eq!(content[0]["text"], "Not run: use `workdir`.");
+        assert!(approvals.lock().unwrap().is_empty());
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Asks two questions while it runs and returns the answers; gives up on the second

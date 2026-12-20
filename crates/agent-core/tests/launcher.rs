@@ -395,6 +395,13 @@ const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
 );
+/// Names a granted folder as `@Videos` inside the command, which the shell can't use.
+const ALIAS_IN_COMMAND_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"find @Videos -iname '*name*'\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
 /// Writes in the workspace, then tries to read the app's settings in the data root. Works
 /// the same in bash and PowerShell.
 #[cfg(any(target_os = "macos", windows))]
@@ -1161,6 +1168,67 @@ async fn a_sandboxed_commands_commits_have_an_identity_on_windows() {
         .expect("git's install folder")
         .to_path_buf();
     a_sandboxed_commands_commits_have_an_identity(Some(git)).await;
+}
+
+/// A command that names a granted folder as `@name` is refused with the fix (set
+/// `workdir`) before the user is asked to approve it, and the prompt says how commands reach
+/// granted folders (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_folder_named_inside_a_command_is_refused_before_approval() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
+    enable_native(&h);
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    // `run_command` asks first: a refusal that came after approval would leave the run
+    // waiting, and the timeout below would fail the test.
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "ask" }
+        } }))
+        .unwrap();
+    let outside = std::env::temp_dir().join(format!("opengent-grant-{}", uuid::Uuid::new_v4()));
+    let videos = outside.join("Videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let config = NativeToolsConfig {
+        folders: vec![h.services.native.validate_grant(&videos, &[]).unwrap()],
+        ..NativeToolsConfig::default()
+    };
+    assert_eq!(config.folders[0].name, "Videos");
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| store_config(c, scope, config))
+        .await
+        .unwrap();
+    let (model, requests) = scripted(&h, vec![ALIAS_IN_COMMAND_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        launch(
+            &h.services,
+            params(chat.id, Some(model), "find my video"),
+            sink.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        sink.wait().await;
+    })
+    .await
+    .expect("the run never waited for approval");
+    let requests = requests.await.unwrap();
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("- @Videos (read-only)") && system.contains("set `workdir` to `@name`"),
+        "{system}"
+    );
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    let text = content.to_string();
+    assert!(is_error, "{text}");
+    assert!(
+        text.contains("Not run: `@Videos`") && text.contains("set `workdir` to `@Videos`"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 /// `read`: a folder to grant the chat read-only (where git is installed).

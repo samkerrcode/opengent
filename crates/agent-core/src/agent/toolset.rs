@@ -113,6 +113,10 @@ impl ToolHost for CompositeHost {
         }
     }
 
+    fn refusal(&self, server_id: &str, tool: &str, arguments: &Value) -> Option<String> {
+        self.route(server_id)?.refusal(server_id, tool, arguments)
+    }
+
     fn call(
         &self,
         server_id: &str,

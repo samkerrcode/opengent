@@ -234,6 +234,11 @@ const SANDBOXED_COMMANDS: &str = "\n`run_command` runs shell commands in the wor
 const COMMANDS_VS_SEARCH: &str = " Search with search_files; use run_command for it only \
     when the results feed further processing (counting, sorting, combining).";
 
+/// How a command reaches a granted folder: the shell doesn't know `@name` (#247).
+const COMMANDS_IN_FOLDERS: &str = " To run a command in a granted folder, set `workdir` to \
+    `@name` (or `@name/sub`) and use paths relative to it: `@name` inside the command text \
+    means nothing to the shell, and the folder's real path isn't given.";
+
 /// How commands' git commits are attributed (`native::git`), sandboxed or not.
 const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits need no setup: \
     their author is the identity the user chose in Settings (or this app), unless the \
@@ -339,6 +344,9 @@ fn builtin_section(b: &NativeBrief) -> String {
     match b.commands {
         Some(true) => {
             s.push_str(SANDBOXED_COMMANDS);
+            if !b.folders.is_empty() {
+                s.push_str(COMMANDS_IN_FOLDERS);
+            }
             if b.search {
                 s.push_str(COMMANDS_VS_SEARCH);
             }
@@ -352,6 +360,9 @@ fn builtin_section(b: &NativeBrief) -> String {
                  apply to it. Keep commands to the workspace and granted folders unless the \
                  user asks otherwise, and prefer the file tools for reading and editing files.",
             );
+            if !b.folders.is_empty() {
+                s.push_str(COMMANDS_IN_FOLDERS);
+            }
             if b.search {
                 s.push_str(COMMANDS_VS_SEARCH);
             }
@@ -1498,6 +1509,34 @@ mod tests {
         assert!(plain.contains("- test (4 tools)") && !plain.contains("disabled"));
         assert!(!plain.contains("## Server instructions"));
         assert!(plain.contains("connected MCP servers") && !plain.contains("Native tools"));
+    }
+
+    /// How commands reach granted folders, wherever commands run and folders are granted
+    /// (#247).
+    #[test]
+    fn command_guidance_says_how_to_reach_granted_folders() {
+        let brief = |folders: Vec<(String, bool)>, commands| BuiltinBrief {
+            native: Some(NativeBrief {
+                folders,
+                commands,
+                ..NativeBrief::default()
+            }),
+            artifacts: None,
+        };
+        let videos = || vec![("Videos".to_owned(), false)];
+        for sandboxed in [true, false] {
+            let p = tools_prompt(&[], Some(&brief(videos(), Some(sandboxed))), false);
+            assert!(p.contains("- @Videos (read-only)"), "{p}");
+            assert!(
+                p.contains("set `workdir` to `@name` (or `@name/sub`)")
+                    && p.contains("means nothing to the shell"),
+                "{p}"
+            );
+            let none = tools_prompt(&[], Some(&brief(Vec::new(), Some(sandboxed))), false);
+            assert!(!none.contains("set `workdir`"), "no folders: {none}");
+        }
+        let no_commands = tools_prompt(&[], Some(&brief(videos(), None)), false);
+        assert!(!no_commands.contains("set `workdir`"), "{no_commands}");
     }
 
     /// Search guidance only where `search_files` is offered; the comparison with commands

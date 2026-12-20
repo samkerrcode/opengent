@@ -99,6 +99,12 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = ToolOutput> + Send>>;
 pub trait ToolHost: Send + Sync + 'static {
     fn policy(&self, server_id: &str, tool: &str) -> ToolPolicy;
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy);
+    /// Why this call can't work as written, checked before the user is asked to approve
+    /// it: the text is the call's error result and the call never runs. `None` (the
+    /// default) lets it go on to approval and `call`.
+    fn refusal(&self, _server_id: &str, _tool: &str, _arguments: &Value) -> Option<String> {
+        None
+    }
     fn call(
         &self,
         server_id: &str,

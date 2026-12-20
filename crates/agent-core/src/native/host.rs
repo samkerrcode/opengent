@@ -191,6 +191,11 @@ impl Inner {
         Ok((roots, inputs))
     }
 
+    /// The granted folders' names, without `@`.
+    fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.folders.iter().filter_map(|f| f.alias.as_deref())
+    }
+
     fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
         self.prepare(cancel).map(|(roots, _)| roots)
     }
@@ -589,6 +594,12 @@ fn run_command(
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
+    // Also checked before approval (`refusal`); here for any caller that skips it.
+    if let Some(refusal) =
+        command::alias_refusal(&req.command, req.workdir.as_deref(), inner.aliases())
+    {
+        return Err(refusal);
+    }
     let data_root = inner.native.data_root().to_path_buf();
     let (launch, mut policy) = command::prepare(roots, &req, data_root)?;
     let network = inner.native.commands_network(settings);
@@ -673,6 +684,17 @@ impl ToolHost for BuiltinHost {
 
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy) {
         self.mcp.grant(&self.scope, server_id, tool, policy);
+    }
+
+    /// `run_command` with a granted folder's `@name` in its text, before anyone is asked
+    /// to approve a command that can't work (#247).
+    fn refusal(&self, server_id: &str, tool: &str, arguments: &Value) -> Option<String> {
+        if Group::of(server_id) != Some(Group::Native) || tool != RUN_COMMAND {
+            return None;
+        }
+        let command = arguments.get("command")?.as_str()?;
+        let workdir = arguments.get("workdir").and_then(Value::as_str);
+        command::alias_refusal(command, workdir, self.inner.aliases())
     }
 
     fn call(

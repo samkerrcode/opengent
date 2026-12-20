@@ -46,14 +46,17 @@ const DESCRIPTION: &str = "Run a PowerShell command (Windows PowerShell 5.1, no 
     interactive prompts fail. Stops after 30 s unless `timeout_ms` says otherwise (at most 10 \
     minutes); the command and every process it started are stopped at the timeout and when \
     it finishes, so don't start servers or other background processes. `$HOME` and `$env:TEMP` \
-    are private folders in the workspace.";
+    are private folders in the workspace. Granted folders (`@name`) mean nothing inside the \
+    command: to work in one, set `workdir` to `@name` (or `@name/sub`) and use relative paths.";
 #[cfg(not(windows))]
 const DESCRIPTION: &str = "Run a bash command (`bash -c`) in the chat workspace, or in \
     `workdir`. Returns the exit code and stdout and stderr combined; long output keeps its \
     start and end. No input can be sent, so interactive prompts fail. Stops after 30 s unless \
     `timeout_ms` says otherwise (at most 10 minutes); the command and every process it started \
     are stopped at the timeout and when it finishes, so don't start servers or other \
-    background processes. `$HOME` and `$TMPDIR` are private folders in the workspace.";
+    background processes. `$HOME` and `$TMPDIR` are private folders in the workspace. Granted \
+    folders (`@name`) mean nothing inside the command: to work in one, set `workdir` to `@name` \
+    (or `@name/sub`) and use relative paths.";
 
 pub(crate) const TOOL: ToolDef = ToolDef {
     name: RUN_COMMAND,
@@ -73,7 +76,7 @@ pub(crate) const TOOL: ToolDef = ToolDef {
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Folder to run in (default: the workspace root). A relative path, or `@folder/...` for a granted folder."
+                    "description": "Folder to run in (default: the workspace root). A relative path, or `@name` / `@name/...` for a granted folder; set it to work in a granted folder, since `@name` inside `command` means nothing to the shell."
                 }
             },
             "required": ["command"]
@@ -117,6 +120,49 @@ pub(crate) fn parse(args: &Value) -> PathResult<Request> {
         timeout: Duration::from_millis(timeout_ms),
         workdir,
     })
+}
+
+/// The refusal for a command whose text names a granted folder as `@name` (#247): the shell
+/// sees only a word, so `find @Videos` fails, and a model rarely thinks of `workdir` after
+/// that. Refused before it runs (or is put to the user), naming the folder and how to reach
+/// it. A match is `@` at the start or after a character that can't be part of a word, path
+/// or variable (so `user@Videos` and `$@` aren't), then a granted name (any case), then the
+/// end, a separator or a character that can't continue the name.
+pub(crate) fn alias_refusal<'a>(
+    command: &str,
+    workdir: Option<&str>,
+    aliases: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let aliases: Vec<&str> = aliases.into_iter().collect();
+    let found = command.match_indices('@').find_map(|(at, _)| {
+        let before = command[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || "_-.$@{\\/".contains(c)) {
+            return None;
+        }
+        let rest = &command[at + 1..];
+        aliases.iter().copied().find(|a| {
+            rest.get(..a.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(a))
+                && !rest[a.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || "_-.@".contains(c))
+        })
+    })?;
+    let fix = match workdir {
+        Some(w) => format!(
+            "`workdir` (`{w}`) is where the command runs; to work in the granted folder, set \
+             `workdir` to `@{found}` (or `@{found}/sub`) and use paths relative to it"
+        ),
+        None => format!(
+            "to work in the granted folder, set `workdir` to `@{found}` (or `@{found}/sub`) and \
+             use paths relative to it, such as `.`"
+        ),
+    };
+    Some(format!(
+        "Not run: `@{found}` inside the command means nothing to the shell (only the file \
+         tools and `workdir` understand it); {fix}."
+    ))
 }
 
 /// A JSON number with no fractional part, however it is written: `45000`, `45000.0` and
@@ -333,6 +379,45 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn granted_folder_names_in_the_command_are_refused_with_the_fix() {
+        let aliases = ["Videos", "my-repo"];
+        let refusal = |cmd: &str| alias_refusal(cmd, None, aliases);
+        for cmd in [
+            "find @Videos -iname \"*name*\"",
+            "ls @Videos/clips",
+            "ls '@Videos'",
+            "cat \"@videos/a.txt\"",
+            "cd @Videos && ls",
+            "git -C @my-repo status",
+            "Get-ChildItem @Videos\\clips",
+            "ls @Videos;",
+        ] {
+            let e = refusal(cmd).unwrap_or_else(|| panic!("ran {cmd}"));
+            assert!(e.starts_with("Not run:"), "{e}");
+            assert!(e.contains("set `workdir` to `@"), "{e}");
+        }
+        assert!(refusal("find @videos").unwrap().contains("`@Videos`"));
+        for cmd in [
+            "find . -name '*name*'",
+            "git commit --author='a <me@Videos.example>'",
+            "echo $@",
+            "Invoke-Thing @args",
+            "ls @Videos2 @Videos_old @Videos.bak @Videos-x",
+            "ls @Pictures",
+            "echo user@Videos",
+            "ls ./@Videos",
+        ] {
+            assert_eq!(refusal(cmd), None, "{cmd}");
+        }
+        assert_eq!(alias_refusal("ls @Videos", None, []), None);
+        let with = alias_refusal("ls @Videos", Some("@Videos"), aliases).unwrap();
+        assert!(
+            with.contains("`workdir` (`@Videos`) is where the command runs"),
+            "{with}"
+        );
     }
 
     #[test]
