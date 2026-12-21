@@ -381,6 +381,25 @@ fn help_follows_any_command_and_options_are_reported_as_typed() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("--help"));
 }
 
+/// The version and usage header show the build's label (`0.5.0+dev` unless built from a
+/// release tag), not the plain version.
+#[test]
+fn version_prints_the_label() {
+    let r = root();
+    let p = product();
+    for args in [&["version"][..], &["--version"], &["-V"]] {
+        let o = r.run(args);
+        assert_eq!(code(&o), 0, "{args:?}: {}", stderr(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{} {}\n", p.slug, p.label)
+        );
+    }
+    let o = r.run(&["help"]);
+    assert!(String::from_utf8_lossy(&o.stdout)
+        .starts_with(&format!("{} {} — ", p.display_name, p.label)));
+}
+
 /// `opengent models | head -1`: the reader is gone before anything is written.
 #[test]
 fn a_closed_stdout_is_not_a_crash() {

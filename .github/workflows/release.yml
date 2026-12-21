@@ -59,7 +59,12 @@ jobs:
 
       - run: npm ci
 
+      # Only a tag build is a release: the app shows the tag (`0.5.0`, `0.5.1-rc.1`) as its
+      # version, and the build fails unless the tag matches product.json. A dry run is left
+      # empty, so it shows as unreleased (`0.5.0+dev`) like every other build.
       - name: Build bundles (unsigned)
+        env:
+          OPENGENT_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: npm run tauri:build -- --target ${{ matrix.target }}
 
       # `npm run build` (the build's beforeBuildCommand) replaces the dev placeholder with the

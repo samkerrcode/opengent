@@ -14,6 +14,13 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Platform**: builds that aren't a release (built from source, CI and test installers) no
+  longer show the last release's version. They show it as `0.5.0+dev`, marked *Unreleased*
+  in the sidebar, *Settings → About* (with the commit) and `opengent --version`, and a release
+  candidate shows its tag, such as `0.5.1-rc.1` (#245).
+
 ## 0.5.0 — 2026-12-20
 
 ### Added

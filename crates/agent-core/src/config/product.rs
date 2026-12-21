@@ -13,7 +13,15 @@ pub struct ProductInfo {
     pub slug: &'static str,
     pub data_dir_name: &'static str,
     pub identifier: &'static str,
+    /// `X.Y.Z` from `product.json`: the release being built, or between releases the last one.
+    /// What the bundle, the HTTP `User-Agent` and MCP `clientInfo` carry. Show `label` instead.
     pub version: &'static str,
+    /// The version as the app shows it. A release build (`release.yml` on a tag) shows its tag
+    /// without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`,
+    /// "built after `version`". Display only.
+    pub label: &'static str,
+    /// Whether this is a release build, made from a release tag.
+    pub released: bool,
     pub description: &'static str,
     /// The committer address of commits made by commands (`native::git`), with
     /// `display_name` as the name. Never a real person's address.
@@ -26,6 +34,8 @@ const PRODUCT: ProductInfo = ProductInfo {
     data_dir_name: env!("PRODUCT_DATA_DIR_NAME"),
     identifier: env!("PRODUCT_IDENTIFIER"),
     version: env!("PRODUCT_VERSION"),
+    label: env!("PRODUCT_LABEL"),
+    released: !env!("PRODUCT_RELEASED").is_empty(),
     description: env!("PRODUCT_DESCRIPTION"),
     git_email: env!("PRODUCT_GIT_EMAIL"),
 };
@@ -46,5 +56,19 @@ mod tests {
         assert!(p.identifier.contains('.'));
         assert_eq!(p.version.split('.').count(), 3);
         assert!(p.git_email.contains('@'));
+    }
+
+    #[test]
+    fn the_label_is_the_version_or_after_it() {
+        let p = product();
+        if p.released {
+            let rest = p
+                .label
+                .strip_prefix(p.version)
+                .expect("a release label starts with it");
+            assert!(rest.is_empty() || rest.starts_with('-'), "{}", p.label);
+        } else {
+            assert_eq!(p.label, format!("{}+dev", p.version));
+        }
     }
 }

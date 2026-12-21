@@ -6,6 +6,7 @@
   import { agentStore } from "$features/agents/agent-store.svelte";
   import { nav } from "$lib/state/nav.svelte";
   import { modKey } from "$lib/platform";
+  import { BUILD_COMMIT, unreleasedTitle, versionText } from "$lib/version";
 
   async function openChat(id: string) {
     nav.showChat();
@@ -18,6 +19,8 @@
   }
 
   let { appInfo }: { appInfo: AppInfo | null } = $props();
+
+  const unreleased = $derived(appInfo ? unreleasedTitle(appInfo.product, BUILD_COMMIT) : null);
 
   const groups = $derived.by(() => {
     const now = Date.now();
@@ -109,7 +112,9 @@
     </button>
     {#if appInfo}
       <div class="status" title={appInfo.data_root}>
-        v{appInfo.product.version} · {appInfo.secret_backend}
+        {versionText(appInfo.product)}
+        {#if unreleased}<span class="unreleased" title={unreleased}>Unreleased</span>{/if}
+        · {appInfo.secret_backend}
       </div>
     {/if}
   </footer>
@@ -310,6 +315,17 @@
     font-size: 11.5px;
     color: var(--fg-faint);
     padding: 0 var(--space-2);
+  }
+  .unreleased {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    border: 1px solid var(--warning-border);
+    border-radius: var(--radius-sm);
+    padding: 0 4px;
+    color: var(--warning);
+    white-space: nowrap;
   }
   @media (prefers-reduced-motion: reduce) {
     .dot {

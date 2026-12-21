@@ -21,7 +21,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `product.json` – single source of product identity (display name, slug, data dir, bundle id, version, and
   `gitEmail`, the committer address of commands' commits — never a real person's).
   `scripts/product.mjs` generates `src/lib/generated/product.ts` and `src-tauri/tauri.product.conf.json`;
-  `crates/agent-core/build.rs` exposes the same fields to Rust as `PRODUCT_*` env vars.
+  `crates/agent-core/build.rs` exposes the same fields to Rust as `PRODUCT_*` env vars, plus the shown version
+  (`ProductInfo::label`/`released`, #245): the tag in `OPENGENT_RELEASE_TAG` (set only by `release.yml` on a tag
+  push; must match `version`, `config/release.rs`), else `<version>+dev`. `version` stays the bundle/`User-Agent`/
+  MCP `clientInfo` value; show `label`. The UI adds the commit (`vite.config.ts`, `src/lib/version.ts`).
 - `crates/agent-core` – UI-independent runtime (config, domain, agent loop, providers, storage, secrets, http, mcp,
   `agents` = user-configured agents + schedule math). No Tauri deps. SQLite migrations are append-only (`storage/migrations.rs`).
 - `crates/agent-core/src/agent/launcher.rs` – `launcher::launch` is the single run entry point for every host
