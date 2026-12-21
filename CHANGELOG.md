@@ -14,32 +14,32 @@ under *Unreleased*.
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-20
+
 ### Added
 
 - **Tools**: `search_files`, a read-only native tool that finds text in files, or files of any
   type by name, in the chat's workspace and granted folders, all of them unless one is named
-  (#123). It works without commands,
-  the same on macOS and Windows, skips hidden and git-ignored files unless named, lists files
-  it can't read as text (videos, images) whose names match the text searched for, and says
-  when a search was cut short (by results, output, files read, folder entries or time). A
-  folder search shows up to 10 matching lines a file, so a long document can't hide the rest. A
-  passage past the 60,000 characters of a long attachment the model is sent can now be found
-  in its workspace copy. Until you give it a permission of its
-  own, it takes the stricter of *Read file*'s and *List files*' in Settings and agents, and in a
-  chat their choices can only make it stricter; an agent whose *New tools* is *Off* doesn't
-  get it until you turn it on.
+  (#123). It works without commands, the same on macOS and Windows, skips hidden and
+  git-ignored files unless named, lists files it can't read as text (videos, images) whose
+  names match the text searched for, and says when a search was cut short (by results,
+  output, files read, folder entries or time). A folder search shows up to 10 matching lines a
+  file, so a long document can't hide the rest. A passage past the 60,000 characters of a long
+  attachment the model is sent can now be found in its workspace copy. Until you give it a
+  permission of its own, it takes the stricter of *Read file*'s and *List files*' in Settings
+  and agents, and in a chat their choices can only make it stricter; an agent whose *New
+  tools* is *Off* doesn't get it until you turn it on.
 - **Chat**: **Export…** on a canvas card saves the page as an `.html` file through the
   system's save dialog, exactly as the model wrote it (#149). Before the first export the
   card explains that the saved page runs outside the app's sandbox when opened in a browser;
   *Settings → Artifacts → Warn before exporting a canvas* brings the notice back. Models are
   now asked to declare UTF-8 in canvases, so exported pages show their text correctly.
-- **Commands**: Git commits made by commands no longer fail with *Author identity unknown*.
-  By default they list OpenGent as committer, so you can tell them apart in `git log`, and
-  are authored by the repository's own identity, OpenGent, or a name and email you choose
+- **Commands**: Git commits made by commands no longer fail with *Author identity unknown*
+  (#185). By default they list OpenGent as committer, so you can tell them apart in `git log`,
+  and are authored by the repository's own identity, OpenGent, or a name and email you choose
   under *Settings → Native tools → Commands → Git commits* (**Use my git settings** fills
   them in from your own git configuration). The app keeps that identity in its own data
   folder, which commands can read but not change; nothing is added to the workspace.
-
 - **Providers**: OpenAI-compatible providers now read each model's context window from what
   the server reports — OpenRouter, the Hugging Face router, vLLM, llama.cpp (and the Llama
   app) and LM Studio — instead of assuming 8K, and learn which models can't call tools from
@@ -55,13 +55,11 @@ under *Unreleased*.
   over, the fallback is marked as answering and the failed default model stays red.
 - **Tools**: When the model addresses a workspace folder or file as if it were a granted
   folder (`@inputs/data.csv`), the error now points it to the workspace path
-  (`inputs/data.csv`), so it can retry right away instead of taking a detour.
-
+  (`inputs/data.csv`), so it can retry right away instead of taking a detour (#140).
 - **Tools**: With native tools on, a chat's attachments are copied into the workspace's
   `inputs/` folder when a reply starts, and the model is told each one's path there, so it
-  reads or edits the attached file instead of writing out a copy of it. Each path stays the
-  same for the rest of the chat.
-
+  reads or edits the attached file instead of writing out a copy of it (#208). Each path
+  stays the same for the rest of the chat.
 - **Commands**: A `run_command` card, while it waits for approval and afterwards, now shows
   the command as it will run instead of escaped JSON: real line breaks, bash (PowerShell on
   Windows) highlighting, line numbers for scripts, and the working directory and timeout as
@@ -70,9 +68,15 @@ under *Unreleased*.
   pass for ASCII ones (a Cyrillic `а` in a Latin word) are underlined. The command is always
   shown in the order it runs. A **Formatted / Raw** switch on the card shows the full
   arguments as JSON.
-
+- **Commands**: `run_command` now carries its own **Executes** badge, in violet, instead of the
+  red *Destructive* one. It still means a command can change or delete files in folders it can
+  write to, and its default permission is still *Ask*; *Destructive* is now only shown for MCP
+  tools whose server declares them destructive.
 - **Commands**: A `run_command` timeout written as a whole number with a decimal point or
   exponent (`45000.0`, `4.5e4`) is now accepted instead of failing the call.
+- **Commands**: On Windows, a command that may use the network starts about two seconds
+  faster: once a command has used a network relay, the next command's relay is started in the
+  background. Each relay still serves only one command.
 
 ### Fixed
 
@@ -80,8 +84,7 @@ under *Unreleased*.
   no longer gets a confusing *No such file or directory*. The command isn't run or put to you
   for approval, and the model is told to set the command's working folder to `@Videos`
   instead. If the name meant something else there, sending the same command again runs it as
-  written. The model's instructions now say how commands reach granted folders
-  ([#247](https://github.com/samkerrcode/opengent/issues/247)).
+  written. The model's instructions now say how commands reach granted folders (#247).
 - **Commands**: In a command's result, recognized paths to granted folders, the workspace and
   the app's data folder are replaced with `@name`, `$WORKSPACE` and `[app data]`. This reduces
   accidental disclosure of local paths (such as your account name) to the model, but is not a
@@ -90,23 +93,19 @@ under *Unreleased*.
 - **Attachments**: PDF pages that render almost entirely white now show a warning on the
   attachment chip before sending (*⚠ page 1 looks blank*). The model is also told that the
   page may be empty or the renderer may have missed its content. This helps spot PDFs saved
-  from a web browser, which Windows' renderer can draw as white pages
-  ([#69](https://github.com/samkerrcode/opengent/issues/69)). Attach an existing PDF again to
-  check it.
-
+  from a web browser, which Windows' renderer can draw as white pages (#69). Attach an
+  existing PDF again to check it.
 - **Commands**: On Windows, sandboxed commands no longer leave a `sandbox.{…}` folder in
   the workspace's `.home\AppData\Local\Packages` each time they run. Their temporary files
   now go to the workspace's `.tmp` and tools' caches to `.home\AppData\Local`, as documented.
   Before, Windows sent both to a new folder for every command, so caches were never reused
   (#217). Folders left by earlier versions stay until the chat is deleted.
-
 - **Commands**: On Windows, a command that uses PowerShell's own commands (`echo`,
   `Get-ChildItem`, `>` and the like) no longer waits while PowerShell searches every installed
   module for them. On a computer with large modules installed (such as Azure's Az modules),
   that search took about 17 seconds per command, more than half of the default 30-second
   timeout; it now takes a fraction of a second (#164). The network relay for sandboxed
   commands no longer searches either.
-
 - **Commands**: On Windows, when the network relay for a sandboxed command can't be put in
   its job or resumed, its suspended process is now ended instead of left behind for the rest
   of the session (#165).
@@ -115,22 +114,13 @@ under *Unreleased*.
 
 - **Tools**: On Windows, commands can no longer change git's hooks or configuration in the
   repositories of a read-write granted folder, which your own `git` would run outside the
-  sandbox. A repository a command creates there isn't covered, and an entry that appears in a
-  protected place during a command is moved aside to `<name>.blocked`; see the feature guide.
-
+  sandbox (#182). A repository a command creates there isn't covered, and an entry that
+  appears in a protected place during a command is moved aside to `<name>.blocked`; see the
+  feature guide.
 - **Platform**: The Vite build tool is updated to 8.3.8 for GHSA-p4f5-76q4-ffq7 (code
   injection through a crafted request to a network-exposed dev server). Released apps were not
   affected: Vite only builds the bundle and its dev server isn't shipped. In development, the
   dev server listens on the network only when `TAURI_DEV_HOST` is set.
-
-- **Tools**: On Windows, a command that may use the network starts about two seconds faster:
-  once a command has used a network relay, the next command's relay is started in the
-  background. Each relay still serves only one command.
-
-- **Commands**: `run_command` now carries its own **Executes** badge, in violet, instead of the
-  red *Destructive* one. It still means a command can change or delete files in folders it can
-  write to, and its default permission is still *Ask*; *Destructive* is now only shown for MCP
-  tools whose server declares them destructive.
 
 ## 0.4.0 — 2026-12-10
 
