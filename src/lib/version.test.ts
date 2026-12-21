@@ -29,18 +29,18 @@ describe("version display", () => {
   });
 
   it("marks only unreleased builds, with the commit when known", () => {
-    expect(unreleasedTitle(release, "abc1234")).toBeNull();
+    expect(unreleasedTitle(release, "abc12345")).toBeNull();
     expect(unreleasedTitle(candidate, null)).toBeNull();
-    expect(unreleasedTitle(base, null)).toBe("Unreleased build, after 0.5.0");
-    expect(unreleasedTitle(base, "abc1234")).toBe("Unreleased build, after 0.5.0 (commit abc1234)");
+    expect(unreleasedTitle(base, null)).toBe("Unreleased build (0.5.0+dev)");
+    expect(unreleasedTitle(base, "abc12345")).toBe("Unreleased build (0.5.0+dev, commit abc12345)");
   });
 
-  it("says what an unreleased build is in About", () => {
-    expect(aboutVersion(info(base), null)).toBe("Unreleased (after 0.5.0)");
-    expect(aboutVersion(info(base, true), "abc1234")).toBe(
-      "Unreleased (after 0.5.0, commit abc1234, debug build)",
+  it("shows the label in About and says when it isn't a release", () => {
+    expect(aboutVersion(info(base), null)).toBe("0.5.0+dev (Unreleased)");
+    expect(aboutVersion(info(base, true), "abc12345")).toBe(
+      "0.5.0+dev (Unreleased, commit abc12345, debug build)",
     );
-    expect(aboutVersion(info(release), "abc1234")).toBe("0.5.0");
+    expect(aboutVersion(info(release), "abc12345")).toBe("0.5.0");
     expect(aboutVersion(info(candidate), null)).toBe("0.5.1-rc.1");
     expect(aboutVersion(info(release, true), null)).toBe("0.5.0 (debug build)");
   });

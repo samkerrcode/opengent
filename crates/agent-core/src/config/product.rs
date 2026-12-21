@@ -16,11 +16,13 @@ pub struct ProductInfo {
     /// `X.Y.Z` from `product.json`: the release being built, or between releases the last one.
     /// What the bundle, the HTTP `User-Agent` and MCP `clientInfo` carry. Show `label` instead.
     pub version: &'static str,
-    /// The version as the app shows it. A release build (`release.yml` on a tag) shows its tag
-    /// without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`,
-    /// "built after `version`". Display only.
+    /// The version as the app shows it. A release build (`release.yml` on a tag push) shows its
+    /// tag without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`, a
+    /// development build of `version`'s code. Display only.
     pub label: &'static str,
-    /// Whether this is a release build, made from a release tag.
+    /// Whether this is a release build, made from a release tag. Display only: it is set by
+    /// whoever builds the binary, so it never proves a build is official and must never
+    /// change what the app allows or does.
     pub released: bool,
     pub description: &'static str,
     /// The committer address of commits made by commands (`native::git`), with
@@ -59,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn the_label_is_the_version_or_after_it() {
+    fn the_label_is_the_version_or_a_dev_build_of_it() {
         let p = product();
         if p.released {
             let rest = p

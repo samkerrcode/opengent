@@ -1,10 +1,12 @@
 //! The version label a build shows (#245). `build.rs` includes this file (`#[path]`) to turn
 //! the release tag into `PRODUCT_LABEL`, so it uses only `std`; the library compiles it only
-//! for its tests.
+//! for its tests. The tag rule is the version gate's too (`scripts/release-tag.mjs`): both are
+//! pinned by `scripts/release-tags.json`, and `scripts/check-release-label.mjs` checks what
+//! `build.rs` makes of each kind of tag.
 
 /// The label of a release build of `version`, from its tag: the tag without its `v`
 /// (`v0.5.0` → `0.5.0`, `v0.5.1-rc.1` → `0.5.1-rc.1`). The tag must be `v<version>` with an
-/// optional `-alpha.N`, `-beta.N` or `-rc.N`: the rule of `scripts/check-release-version.mjs`.
+/// optional `-alpha.N`, `-beta.N` or `-rc.N`.
 pub fn release_label(version: &str, tag: &str) -> Result<String, String> {
     let fail = |why: &str| Err(format!("release tag {tag:?} {why}"));
     let Some(label) = tag.strip_prefix('v') else {
@@ -32,8 +34,10 @@ pub fn release_label(version: &str, tag: &str) -> Result<String, String> {
     Ok(label.to_owned())
 }
 
-/// The label of every other build (development, CI, dry runs): SemVer build metadata, read as
-/// "built after `version`". A pre-release suffix (`-dev`) would sort *before* `version`.
+/// The label of every other build (development, CI, dry runs): a development build of the code
+/// whose `product.json` says `version`, usually the last release (or, after `release:prep`,
+/// the one being prepared). SemVer build metadata, so it ranks as equal to `version`; a
+/// pre-release suffix (`-dev`) would rank *below* it.
 pub fn unreleased_label(version: &str) -> String {
     format!("{version}+dev")
 }
@@ -42,43 +46,40 @@ pub fn unreleased_label(version: &str) -> String {
 mod tests {
     use super::*;
 
+    /// `scripts/release-tags.json`, which also pins the version gate's rule.
+    fn tags() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../../scripts/release-tags.json")).unwrap()
+    }
+
     #[test]
     fn a_release_tag_of_the_version_is_its_label() {
-        for (tag, label) in [
-            ("v0.5.0", "0.5.0"),
-            ("v0.5.0-alpha.1", "0.5.0-alpha.1"),
-            ("v0.5.0-beta.2", "0.5.0-beta.2"),
-            ("v0.5.0-rc.10", "0.5.0-rc.10"),
-        ] {
-            assert_eq!(release_label("0.5.0", tag).as_deref(), Ok(label));
+        let tags = tags();
+        let version = tags["version"].as_str().unwrap();
+        let accepted = tags["accepted"].as_object().unwrap();
+        assert!(!accepted.is_empty());
+        for (tag, label) in accepted {
+            assert_eq!(
+                release_label(version, tag).as_deref(),
+                Ok(label.as_str().unwrap()),
+                "{tag:?}"
+            );
         }
     }
 
     #[test]
     fn other_tags_are_refused() {
-        for tag in [
-            "",
-            "0.5.0",
-            "v0.5.1",
-            "v0.5",
-            "v0.5.0.1",
-            "v0.5.x",
-            "v0.5.0-",
-            "v0.5.0-rc",
-            "v0.5.0-rc.",
-            "v0.5.0-rc.1a",
-            "v0.5.0-dev.1",
-            "v0.5.0-rc.1-rc.2",
-            "v0.5.0+dev",
-            "V0.5.0",
-            "refs/tags/v0.5.0",
-        ] {
-            assert!(release_label("0.5.0", tag).is_err(), "{tag:?}");
+        let tags = tags();
+        let version = tags["version"].as_str().unwrap();
+        let rejected = tags["rejected"].as_array().unwrap();
+        assert!(!rejected.is_empty());
+        for tag in rejected {
+            let tag = tag.as_str().unwrap();
+            assert!(release_label(version, tag).is_err(), "{tag:?}");
         }
     }
 
     #[test]
-    fn an_unreleased_build_is_after_the_version() {
+    fn an_unreleased_build_is_a_dev_build_of_the_version() {
         assert_eq!(unreleased_label("0.5.0"), "0.5.0+dev");
     }
 }

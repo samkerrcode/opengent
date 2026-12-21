@@ -1799,9 +1799,11 @@ app starts with defaults.
 The version, in *About* and at the bottom of the sidebar, says whether the app is a release.
 A published release shows its version (`0.5.0`), and a release candidate its candidate tag
 (`0.5.1-rc.1`). Any other build (one built from source, or a test installer that wasn't
-released) is unreleased: the sidebar shows `v0.5.0+dev` with an **Unreleased** marker, and
-*About* shows *Unreleased (after 0.5.0)*, the last release its code came after, with the
-commit it was built from when that was known. Mention it when you report a problem.
+released) is unreleased and shows a `+dev` version: the sidebar shows `v0.5.0+dev` with an
+**Unreleased** marker, and *About* shows *0.5.0+dev (Unreleased)* with the commit it was built
+from when that was known. The number is the version in its source code, usually the last
+release, so it doesn't say which release the build comes before or after. Mention the whole
+version, which you can select and copy in *About*, when you report a problem.
 
 **Limits.** Later features add their own sections. Providers and Connections still open as separate dialogs. There is no search, import or
 export, and settings are app-wide (not per chat); agents can override the tool step limit.

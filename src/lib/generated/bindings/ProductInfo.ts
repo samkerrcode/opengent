@@ -14,13 +14,15 @@ export type ProductInfo = { display_name: string, slug: string, data_dir_name: s
  */
 version: string, 
 /**
- * The version as the app shows it. A release build (`release.yml` on a tag) shows its tag
- * without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`,
- * "built after `version`". Display only.
+ * The version as the app shows it. A release build (`release.yml` on a tag push) shows its
+ * tag without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`, a
+ * development build of `version`'s code. Display only.
  */
 label: string, 
 /**
- * Whether this is a release build, made from a release tag.
+ * Whether this is a release build, made from a release tag. Display only: it is set by
+ * whoever builds the binary, so it never proves a build is official and must never
+ * change what the app allows or does.
  */
 released: boolean, description: string, 
 /**

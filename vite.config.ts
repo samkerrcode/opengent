@@ -23,13 +23,13 @@ if (host) server.hmr = { protocol: "ws", host, port: 1421 };
 function buildCommit(): string {
   if (process.env.OPENGENT_RELEASE_TAG) return "";
   try {
-    const out = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+    const out = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
       cwd: fileURLToPath(new URL(".", import.meta.url)),
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5_000,
     }).trim();
-    return /^[0-9a-f]{7,40}$/.test(out) ? out : "";
+    return /^[0-9a-f]{8,40}$/.test(out) ? out : "";
   } catch {
     return "";
   }

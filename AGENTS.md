@@ -23,8 +23,10 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `scripts/product.mjs` generates `src/lib/generated/product.ts` and `src-tauri/tauri.product.conf.json`;
   `crates/agent-core/build.rs` exposes the same fields to Rust as `PRODUCT_*` env vars, plus the shown version
   (`ProductInfo::label`/`released`, #245): the tag in `OPENGENT_RELEASE_TAG` (set only by `release.yml` on a tag
-  push; must match `version`, `config/release.rs`), else `<version>+dev`. `version` stays the bundle/`User-Agent`/
-  MCP `clientInfo` value; show `label`. The UI adds the commit (`vite.config.ts`, `src/lib/version.ts`).
+  push, never a manual run; must match `version`, `config/release.rs`, pinned with the version gate's
+  `scripts/release-tag.mjs` by `scripts/release-tags.json`), else `<version>+dev`; `npm run check:release-label`
+  (in `verify` and CI) checks it end to end through cargo. `version` stays the bundle/`User-Agent`/MCP `clientInfo`
+  value; show `label`; `released` is display only. The UI adds the commit (`vite.config.ts`, `src/lib/version.ts`).
 - `crates/agent-core` – UI-independent runtime (config, domain, agent loop, providers, storage, secrets, http, mcp,
   `agents` = user-configured agents + schedule math). No Tauri deps. SQLite migrations are append-only (`storage/migrations.rs`).
 - `crates/agent-core/src/agent/launcher.rs` – `launcher::launch` is the single run entry point for every host
@@ -192,7 +194,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `npm run tauri:dev` – run the desktop app (generates product artifacts first).
 - `npm run tauri:build` – release bundle (unsigned unless signing is configured). Only when asked; see Workflow.
 - `npm run verify` – line endings (`scripts/check-line-endings.mjs`: every tracked file is LF text unless
-  `.gitattributes` marks it `binary`), svelte-check, vitest, cargo fmt/clippy/test.
+  `.gitattributes` marks it `binary`), svelte-check, vitest, cargo fmt/clippy, the release label check, cargo test.
 - `cargo build -p opengent-cli` – the CLI (`target/debug/opengent help`); `OPENGENT_DATA_DIR=/tmp/og` points it (and
   the app) at a scratch data root. `crates/cli/tests/cli.rs` drives the real binary against in-process model/MCP mocks.
 - CI (`.github/workflows/ci.yml`): PRs run `verify`'s checks, the bindings drift check and `npm run build` on macOS +
