@@ -61,8 +61,8 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
   OpenAI-compatible endpoint: Ollama, LM Studio, vLLM, llama.cpp, OpenRouter, or a
   self-hosted gateway. Switch models mid-chat. A built-in simulated provider lets you try
   the app without an account. More providers are [planned](#planned-features).
-- **Built-in file tools & per-chat workspace.** Read, list, write and edit files, and preview
-  CSV / JSON data, with no MCP server to install. Every chat gets its own private workspace
+- **Built-in file tools & per-chat workspace.** Read, list, search, write and edit files, and
+  preview CSV / JSON data, with no MCP server to install. Every chat gets its own private workspace
   with copies of its attachments. You can also grant folders from your disk, which stay
   read-only until you confirm read-write. Paths are confined in Rust, so `..`, absolute
   paths and symlinks can't escape. When the model saves a file, you can reveal it in
@@ -73,16 +73,16 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
   the folders you grant, and network only to the domains you allow, through a proxy that
   asks you about any other domain while the command waits (on Windows, once you turn on
   network for commands). On older Windows versions they need your explicit opt-in. Each
-  command asks for approval by default, gets a scrubbed environment, and is stopped together with every process it started. See
-  [commands](docs/features.md#commands) and [network for
+  command asks for approval by default, gets a scrubbed environment, and is stopped together
+  with every process it started. See [commands](docs/features.md#commands) and [network for
   commands](docs/features.md#network-for-commands).
 - **Charts in replies.** Models can show line, bar, area, scatter and pie charts. The app
   draws them from validated values, or straight from a CSV / JSON file in the workspace, so
   the data never has to pass through the conversation. See [charts](docs/features.md#charts).
 - **Interactive canvases.** Models can write a small interactive page, such as a calculator
   or a simulation. It runs only when you click **Run preview**, in a sandboxed frame with no
-  network and no access to the app; **Stop** unloads it and **Source** shows the code. See
-  [canvases](docs/features.md#canvases).
+  network and no access to the app; **Stop** unloads it, **Source** shows the code and
+  **Export…** saves it as an `.html` file. See [canvases](docs/features.md#canvases).
 - **Real tools, real permissions.** Connect [MCP](https://modelcontextprotocol.io) servers over
   stdio or Streamable HTTP, with OAuth sign-in or client credentials for remote servers.
   Each tool is *Allow*, *Ask*, or *Disable*. Permissions are enforced in Rust at dispatch,
@@ -101,7 +101,7 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
   KaTeX math, collapsible reasoning blocks, file, image and PDF attachments, search, a
   light / dark theme override, and recovery of interrupted runs. Models can know the date,
   your time zone and OS (on by default; turn it off in Settings).
-- **Small, fast, local.** A native app on the OS webview — the Windows installer is under
+- **Small, fast, local.** A native app on the OS webview — the Windows installer is about
   7 MB. Data lives in `~/.opengent`, secrets in the macOS Keychain / Windows Credential
   Manager, and there is no telemetry.
 
@@ -178,7 +178,6 @@ git diff --staged | opengent run --model "<provider>/<model>"
 
 The [command-line guide](docs/cli.md) covers every option, scripting with `--json`, and
 troubleshooting.
-
 
 ## Security
 
