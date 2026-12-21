@@ -101,8 +101,8 @@ https://github.com/user-attachments/assets/529cdc89-4bc3-4071-892d-4d077ca7bd27
   KaTeX math, collapsible reasoning blocks, file, image and PDF attachments, search, a
   light / dark theme override, and recovery of interrupted runs. Models can know the date,
   your time zone and OS (on by default; turn it off in Settings).
-- **Small, fast, local.** A native app on the OS webview — the Windows installer is about
-  7 MB. Data lives in `~/.opengent`, secrets in the macOS Keychain / Windows Credential
+- **Small, fast, local.** A native app on the OS webview — the Windows installer is under
+  8 MB. Data lives in `~/.opengent`, secrets in the macOS Keychain / Windows Credential
   Manager, and there is no telemetry.
 
 See the **[feature guide](docs/features.md)** for everything the app does and how to use it.
@@ -121,7 +121,7 @@ See the **[feature guide](docs/features.md)** for everything the app does and ho
 | **Automation** | A headless `opengent` command line on the same data and permissions | Varies by vendor |
 | **Your data** | Chats on your disk, keys in the OS keychain, no telemetry | Usually stored in the vendor's cloud |
 | **Source** | Open, MIT OR Apache-2.0 | Usually closed |
-| **Footprint** | Uses the OS webview; installers are 7–18 MB | Often a bundled browser runtime |
+| **Footprint** | Uses the OS webview; installers are 7–19 MB | Often a bundled browser runtime |
 
 ## Install
 
