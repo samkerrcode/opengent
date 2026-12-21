@@ -401,6 +401,10 @@ enum CallEnd {
         is_error: bool,
         status: ToolCallStatus,
     },
+    /// The host refused the call before approval (`ToolHost::refusal`); an error result.
+    Refused {
+        content: Value,
+    },
     Abort,
 }
 
@@ -627,6 +631,11 @@ async fn run_loop<S: RunSink>(
         // Execute the calls in order; each emits ToolCall → (statuses) → ToolResult.
         let mut results = Vec::new();
         let mut first_execute = true;
+        // Calls refused in this step, by name and arguments. A host may let a refused call
+        // through when the model sends it again after reading why (`ToolHost::refusal`);
+        // an identical call later in the same response was sent before that, so it gets the
+        // same refusal without reaching the host.
+        let mut refused: Vec<(String, Value, Value)> = Vec::new();
         for (idx, mut call) in step.calls.into_iter().enumerate() {
             // Fill display routing (server name, original tool name) from the catalog.
             if let Some(e) = tools.as_ref().and_then(|t| t.entry(&call.name)) {
@@ -652,17 +661,26 @@ async fn run_loop<S: RunSink>(
                 });
                 continue;
             }
-            let end = execute_call(
-                &call,
-                &mut tools,
-                &approvals,
-                &mut asking,
-                &mut emitter,
-                &cancel,
-                &mut first_execute,
-            )
-            .await;
-            match end {
+            let earlier = refused
+                .iter()
+                .find(|(name, arguments, _)| *name == call.name && *arguments == call.arguments)
+                .map(|(_, _, content)| content.clone());
+            let end = match earlier {
+                Some(content) => CallEnd::Refused { content },
+                None => {
+                    execute_call(
+                        &call,
+                        &mut tools,
+                        &approvals,
+                        &mut asking,
+                        &mut emitter,
+                        &cancel,
+                        &mut first_execute,
+                    )
+                    .await
+                }
+            };
+            let (content, is_error, status) = match end {
                 CallEnd::Abort => {
                     emitter.emit(RunEventPayload::ToolResult {
                         call_id: call.id,
@@ -673,25 +691,28 @@ async fn run_loop<S: RunSink>(
                     emitter.emit(RunEventPayload::Cancelled);
                     return;
                 }
+                CallEnd::Refused { content } => {
+                    refused.push((call.name.clone(), call.arguments.clone(), content.clone()));
+                    (content, true, ToolCallStatus::Failed)
+                }
                 CallEnd::Emit {
                     content,
                     is_error,
                     status,
-                } => {
-                    results.push(ContentBlock::ToolResult {
-                        call_id: call.id.clone(),
-                        content: content.clone(),
-                        is_error,
-                        status: Some(status),
-                    });
-                    emitter.emit(RunEventPayload::ToolResult {
-                        call_id: call.id,
-                        content,
-                        is_error,
-                        status,
-                    });
-                }
-            }
+                } => (content, is_error, status),
+            };
+            results.push(ContentBlock::ToolResult {
+                call_id: call.id.clone(),
+                content: content.clone(),
+                is_error,
+                status: Some(status),
+            });
+            emitter.emit(RunEventPayload::ToolResult {
+                call_id: call.id,
+                content,
+                is_error,
+                status,
+            });
             if emitter.is_disconnected() {
                 cancel.cancel();
             }
@@ -840,7 +861,19 @@ async fn execute_call<S: RunSink>(
     let result_cap = run_tools.result_cap;
     let host = run_tools.host.clone();
     let (server_id, tool_name) = (entry.server_id.clone(), entry.tool.clone());
-    match host.policy(&server_id, &tool_name) {
+    let policy = host.policy(&server_id, &tool_name);
+    if policy != ToolPolicy::Block {
+        if let Some(refusal) = host.refusal(&server_id, &tool_name, &parsed) {
+            // Capped like any result: a refusal can quote the model's own arguments.
+            return CallEnd::Refused {
+                content: cap_result_with(
+                    serde_json::json!([{ "type": "text", "text": refusal }]),
+                    result_cap,
+                ),
+            };
+        }
+    }
+    match policy {
         ToolPolicy::Block => {
             return CallEnd::Emit {
                 content: serde_json::json!([{ "type": "text", "text": DISABLED_TOOL_MSG }]),
@@ -1614,6 +1647,108 @@ mod tests {
         assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// Asks before every call, and refuses one whose arguments say `"refuse": true` the
+    /// first time it sees them, as `run_command` does for a granted folder's `@name`.
+    #[derive(Default)]
+    struct RefusingHost {
+        calls: std::sync::atomic::AtomicUsize,
+        seen: Mutex<HashSet<String>>,
+    }
+
+    impl ToolHost for RefusingHost {
+        fn policy(&self, _: &str, _: &str) -> ToolPolicy {
+            ToolPolicy::Ask
+        }
+        fn set_policy(&self, _: &str, _: &str, _: ToolPolicy) {}
+        fn refusal(&self, _: &str, _: &str, arguments: &Value) -> Option<String> {
+            let first = self.seen.lock().unwrap().insert(arguments.to_string());
+            (arguments["refuse"] == true && first).then(|| "Not run: use `workdir`.".into())
+        }
+        fn call(&self, _: &str, _: &str, _: Value, _: CancellationToken) -> ToolFuture {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { ToolOutput::text("ran", false) })
+        }
+    }
+
+    /// A call the host refuses ends with the refusal before the user is asked (#247); sent
+    /// again, it is put to the user like any other call.
+    #[tokio::test]
+    async fn a_refused_call_is_never_put_to_the_user_but_its_retry_is() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = tool_tests::entry("fs", "run", "Run", &mut namer);
+        let host = Arc::new(RefusingHost::default());
+        let mut tools = Some(RunTools::new(
+            host.clone(),
+            vec![entry.clone()],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut emitter =
+            RunEmitter::new(tx, ChatId::new(), RunId::new(), EmitterConfig::default());
+        let cancel = CancellationToken::new();
+        let call = ToolCallInfo {
+            id: "refused-call".into(),
+            name: entry.spec.name.clone(),
+            server: None,
+            tool: String::new(),
+            arguments: serde_json::json!({ "refuse": true }),
+        };
+        let end = execute_call(
+            &call,
+            &mut tools,
+            &approvals,
+            &mut Asking::none(),
+            &mut emitter,
+            &cancel,
+            &mut true,
+        )
+        .await;
+        let CallEnd::Refused { content } = end else {
+            panic!("not refused");
+        };
+        assert_eq!(content[0]["text"], "Not run: use `workdir`.");
+        assert!(approvals.lock().unwrap().is_empty());
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The retry waits for the user's answer, and runs once allowed.
+        let mut asking = Asking::none();
+        let mut first = true;
+        let retry = execute_call(
+            &call,
+            &mut tools,
+            &approvals,
+            &mut asking,
+            &mut emitter,
+            &cancel,
+            &mut first,
+        );
+        tokio::pin!(retry);
+        let approval = loop {
+            if let Some(a) = approvals.lock().unwrap().remove("refused-call") {
+                break a;
+            }
+            tokio::select! {
+                _end = &mut retry => panic!("the retry ran without approval"),
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        approval.tx.send(ApprovalDecision::AllowOnce).unwrap();
+        assert!(matches!(
+            retry.await,
+            CallEnd::Emit {
+                is_error: false,
+                status: ToolCallStatus::Completed,
+                ..
+            }
+        ));
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Asks two questions while it runs and returns the answers; gives up on the second

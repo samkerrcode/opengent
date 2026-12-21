@@ -744,7 +744,24 @@ The choice is per card. Very long commands (over 20,000 characters) are shown wi
 highlighting, still with markers.
 
 **How it works.** A command runs in the workspace root, or in `workdir` (a relative path or
-`@folder/...`, checked like any native tool path). It gets a small, fixed environment:
+`@folder/...`, checked like any native tool path). `workdir` is the only way a command
+reaches a granted folder: the shell doesn't know `@name`, and the model is never told where a
+folder is on disk. The model is told so. A command whose text names a granted folder as
+`@name` (such as `find @Videos -name '*.mp4'`) isn't run or put to you for approval. Instead
+the model gets an error telling it to set `workdir` to `@Videos` and use relative paths. If
+`@Videos` meant something else there (an npm scope, a CSS rule), the model can send the same
+command again unchanged and it runs as written. A command works in one granted folder at a
+time. `WORKSPACE` holds the workspace's location (`$env:WORKSPACE` in PowerShell), so a
+command in a read-only folder can still write its output there. In a command's result (its
+output, the sandbox's notes and timeout messages), the app replaces the paths it recognizes
+with what the model calls them: a granted folder becomes `@name`, the workspace `$WORKSPACE`
+(`$env:WORKSPACE` on Windows), and the rest of the app's data folder (where commands' git
+settings live) `[app data]`. A path inside a granted folder shows as `@name/…`, which the file
+tools accept, but a name that only starts the same way (`Videos2`, `Videos.bak`) is left alone.
+This reduces accidental disclosure of local paths, such as your account name, but it is
+redaction, not a security boundary. A path the command encodes or escapes, one cut in two by
+the output limit, or one in a file's contents read with the file tools still reaches the model.
+It gets a small, fixed environment:
 `PATH` and `LANG` from the app (on Windows also the system variables Windows programs need,
 such as `SystemRoot`, `PATHEXT` and the `ProgramFiles` and `ProgramData` locations, plus
 `PSModulePath` set to Windows PowerShell's own module folders), with `HOME` (and on Windows the user-profile and

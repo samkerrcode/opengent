@@ -152,11 +152,15 @@ struct Inner {
     prepared: Mutex<Option<Prepared>>,
     /// What the run's commands may reach on the network.
     network: Arc<RunNetwork>,
+    /// Commands refused once for naming a granted folder; the same call again runs.
+    alias_refusals: command::AliasRefusals,
 }
 
 /// A run's workspace, once made: its roots and where each attachment was placed.
 struct Prepared {
     roots: Arc<Roots>,
+    /// How commands' results show the roots' host paths; built once, with the roots.
+    scrub: Arc<command::PathScrub>,
     /// Workspace-relative `inputs/…` path of each placed attachment, by attachment id.
     inputs: Arc<InputPaths>,
 }
@@ -184,11 +188,22 @@ impl Inner {
             folders: self.folders.clone(),
         });
         let inputs = Arc::new(inputs);
+        let scrub = Arc::new(command::PathScrub::new(&roots, self.native.data_root()));
         *guard = Some(Prepared {
             roots: roots.clone(),
+            scrub,
             inputs: inputs.clone(),
         });
         Ok((roots, inputs))
+    }
+
+    /// The scrub built with `roots`, or one built now for roots that weren't prepared here.
+    fn scrub(&self, roots: &Roots) -> Arc<command::PathScrub> {
+        let guard = self.prepared.lock().expect("roots lock");
+        match guard.as_ref() {
+            Some(p) if std::ptr::eq(p.roots.as_ref(), roots) => p.scrub.clone(),
+            _ => Arc::new(command::PathScrub::new(roots, self.native.data_root())),
+        }
     }
 
     fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
@@ -299,6 +314,7 @@ impl BuiltinHost {
                 result_cap,
                 prepared: Mutex::new(None),
                 network,
+                alias_refusals: command::AliasRefusals::default(),
             }),
             settings,
             mcp,
@@ -589,6 +605,11 @@ fn run_command(
     runtime: &tokio::runtime::Handle,
 ) -> Result<String, String> {
     let req = command::parse(arguments)?;
+    // Checked before approval (`refusal`); here for any caller that skips it. A call refused
+    // there passes here, as its retry would.
+    if let Some(refusal) = inner.alias_refusals.check(&req, &inner.folders) {
+        return Err(refusal);
+    }
     let data_root = inner.native.data_root().to_path_buf();
     let (launch, mut policy) = command::prepare(roots, &req, data_root)?;
     let network = inner.native.commands_network(settings);
@@ -614,7 +635,10 @@ fn run_command(
     let allow_unsandboxed = settings.allow_unsandboxed_commands;
     let ran = runtime.block_on(sandbox.run(launch, &policy, allow_unsandboxed, limits, cancel));
     let report = proxy.map(|p| runtime.block_on(p.stop()));
-    command::format(&ran?, req.timeout, report.as_ref())
+    // The model is never told where the workspace and granted folders are on disk.
+    let scrub = inner.scrub(roots);
+    let ran = ran.map_err(|e| scrub.apply(&e))?;
+    command::format(&ran, req.timeout, report.as_ref(), &scrub)
 }
 
 /// Validates and stores a chart; the result is the summary for the model plus the part
@@ -673,6 +697,18 @@ impl ToolHost for BuiltinHost {
 
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy) {
         self.mcp.grant(&self.scope, server_id, tool, policy);
+    }
+
+    /// A `run_command` call that can't work as written, before anyone is asked to approve
+    /// it: invalid arguments, or a granted folder's `@name` in the command text (#247).
+    fn refusal(&self, server_id: &str, tool: &str, arguments: &Value) -> Option<String> {
+        if Group::of(server_id) != Some(Group::Native) || tool != RUN_COMMAND {
+            return None;
+        }
+        match command::parse(arguments) {
+            Ok(req) => self.inner.alias_refusals.check(&req, &self.inner.folders),
+            Err(e) => Some(e),
+        }
     }
 
     fn call(

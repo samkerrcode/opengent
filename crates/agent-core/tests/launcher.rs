@@ -12,7 +12,9 @@ use agent_core::agents::{AgentInput, AgentServerAccess, ModelRef};
 use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
-use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
+use agent_core::domain::{
+    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolCallStatus, ToolPolicy,
+};
 use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore, PermissionScope};
 use agent_core::native::{
     git, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID,
@@ -391,6 +393,35 @@ const EMPTY_CANVAS_CALL: &str = concat!(
 /// Works the same in bash and PowerShell.
 const RUN_CALL: &str = concat!(
     r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo ran; echo hi > made.txt\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+/// A model response that calls `calls` (name, arguments) in one step.
+fn tool_calls_sse(calls: &[(&str, serde_json::Value)]) -> &'static str {
+    let calls: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            serde_json::json!({
+                "index": i, "id": format!("call_{i}"), "type": "function",
+                "function": { "name": name, "arguments": arguments.to_string() },
+            })
+        })
+        .collect();
+    let delta = serde_json::json!({ "choices": [{
+        "index": 0, "delta": { "tool_calls": calls }, "finish_reason": null,
+    }] });
+    let sse = format!(
+        "data: {delta}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+    );
+    Box::leak(sse.into_boxed_str())
+}
+
+/// Names a granted folder as `@Videos` inside the command, which the shell can't use.
+const ALIAS_IN_COMMAND_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"find @Videos -iname '*name*'\"}"}}]},"finish_reason":null}]}"#,
     "\n\n",
     r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
     "\n\ndata: [DONE]\n\n"
@@ -1163,6 +1194,194 @@ async fn a_sandboxed_commands_commits_have_an_identity_on_windows() {
     a_sandboxed_commands_commits_have_an_identity(Some(git)).await;
 }
 
+/// A command that names a granted folder as `@name` is refused with the fix (set
+/// `workdir`) before the user is asked to approve it, and the prompt says how commands reach
+/// granted folders (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_folder_named_inside_a_command_is_refused_before_approval() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
+    enable_native(&h);
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    // `run_command` asks first: a refusal that came after approval would leave the run
+    // waiting, and the timeout below would fail the test.
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "tool_policies": { "run_command": "ask" }
+        } }))
+        .unwrap();
+    let outside = std::env::temp_dir().join(format!("opengent-grant-{}", uuid::Uuid::new_v4()));
+    let videos = outside.join("Videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let config = NativeToolsConfig {
+        folders: vec![h.services.native.validate_grant(&videos, &[]).unwrap()],
+        ..NativeToolsConfig::default()
+    };
+    assert_eq!(config.folders[0].name, "Videos");
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| store_config(c, scope, config))
+        .await
+        .unwrap();
+    let (model, requests) = scripted(&h, vec![ALIAS_IN_COMMAND_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        launch(
+            &h.services,
+            params(chat.id, Some(model), "find my video"),
+            sink.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        sink.wait().await;
+    })
+    .await
+    .expect("the run never waited for approval");
+    let requests = requests.await.unwrap();
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("- @Videos (read-only)") && system.contains("set `workdir` to `@name`"),
+        "{system}"
+    );
+    let (content, is_error) = tool_result(&db, chat.id).await;
+    let text = content.to_string();
+    assert!(is_error, "{text}");
+    assert!(
+        text.contains("Not run: `@Videos`") && text.contains("set `workdir` to `@Videos`"),
+        "{text}"
+    );
+    let asked = sink.log.lock().unwrap().iter().any(|e| {
+        matches!(
+            e,
+            Entry::Event(RunEventPayload::ToolStatus {
+                status: ToolCallStatus::PendingApproval,
+                ..
+            })
+        )
+    });
+    assert!(!asked, "the refused command was put to the user");
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A refused call sent again unchanged in a later step runs as written (`@Videos` may mean
+/// something else there), though not when repeated in the same response; command results
+/// show host paths only as `@Videos`, `$WORKSPACE` and `[app data]`, and nothing the model
+/// is sent names them; a command in a read-only folder writes through `WORKSPACE`; and file
+/// content that names a folder isn't checked (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_runs_when_sent_again_and_no_host_path_reaches_the_model() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(NullBackend)));
+    enable_native(&h);
+    h.services.settings.set_unsandboxed_commands(true).unwrap();
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": { "tool_policies": {
+            "run_command": "always_allow", "write_file": "always_allow"
+        } } }))
+        .unwrap();
+    let outside = std::env::temp_dir().join(format!("opengent-grant-{}", uuid::Uuid::new_v4()));
+    let videos = outside.join("Videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let config = NativeToolsConfig {
+        folders: vec![h.services.native.validate_grant(&videos, &[]).unwrap()],
+        ..NativeToolsConfig::default()
+    };
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| store_config(c, scope, config))
+        .await
+        .unwrap();
+    let find = || {
+        (
+            "run_command",
+            serde_json::json!({ "command": "find @Videos -name x" }),
+        )
+    };
+    let write_out = if cfg!(windows) {
+        "Set-Content -Path \"$env:WORKSPACE/out.txt\" -Value hi"
+    } else {
+        "echo hi > \"$WORKSPACE/out.txt\""
+    };
+    let in_videos = |command: &str| {
+        (
+            "run_command",
+            serde_json::json!({ "command": command, "workdir": "@Videos" }),
+        )
+    };
+    let (model, requests) = scripted(
+        &h,
+        vec![
+            tool_calls_sse(&[find(), find()]),
+            tool_calls_sse(&[find()]),
+            tool_calls_sse(&[in_videos("pwd")]),
+            tool_calls_sse(&[in_videos(write_out)]),
+            tool_calls_sse(&[in_videos("git config --global --show-origin --list")]),
+            tool_calls_sse(&[(
+                "write_file",
+                serde_json::json!({ "path": "notes.txt", "content": "see @Videos" }),
+            )]),
+            DONE_TEXT,
+        ],
+    )
+    .await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "find my video"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let results = tool_results(&db, chat.id).await;
+    assert_eq!(results.len(), 7, "{results:?}");
+    let text = |i: usize| results[i].0.to_string();
+    // Both copies in the first response are refused; the next step's runs.
+    for i in [0, 1] {
+        assert!(
+            results[i].1 && text(i).contains("Not run: `@Videos`"),
+            "{}",
+            text(i)
+        );
+    }
+    assert!(
+        !text(2).contains("Not run") && text(2).contains("Exit code:"),
+        "{}",
+        text(2)
+    );
+    assert!(!results[3].1 && text(3).contains("@Videos"), "{}", text(3));
+    assert!(!results[4].1, "{}", text(4));
+    let ws = h.services.native.workspace_path(chat.id);
+    assert!(ws.join("out.txt").is_file(), "{}", text(4));
+    if has_git() {
+        assert!(text(5).contains("[app data]"), "{}", text(5));
+    }
+    assert!(!results[6].1, "{}", text(6));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "see @Videos"
+    );
+    // Nothing the model was sent names where the folder, the workspace or the app's data
+    // are: the grant's parent and the data root both have unique names.
+    let grant_parent = outside.file_name().unwrap().to_str().unwrap().to_owned();
+    let data_root = h.root.file_name().unwrap().to_str().unwrap().to_owned();
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 7);
+    for request in &requests {
+        for name in [&grant_parent, &data_root] {
+            assert!(
+                !request.contains(name.as_str()),
+                "{name} reached the model: {request}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 /// `read`: a folder to grant the chat read-only (where git is installed).
 #[cfg(any(target_os = "macos", windows))]
 async fn a_sandboxed_commands_commits_have_an_identity(read: Option<PathBuf>) {
@@ -1449,6 +1668,21 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
 }
 
 /// The stored result of the chat's (only) tool call.
+/// Every tool result in the chat, in order.
+async fn tool_results(db: &Db, chat_id: ChatId) -> Vec<(serde_json::Value, bool)> {
+    messages(db, chat_id)
+        .await
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn tool_result(db: &Db, chat_id: ChatId) -> (serde_json::Value, bool) {
     messages(db, chat_id)
         .await

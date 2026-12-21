@@ -76,6 +76,17 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Commands**: A model that writes a granted folder's name into a command (`find @Videos …`)
+  no longer gets a confusing *No such file or directory*. The command isn't run or put to you
+  for approval, and the model is told to set the command's working folder to `@Videos`
+  instead. If the name meant something else there, sending the same command again runs it as
+  written. The model's instructions now say how commands reach granted folders
+  ([#247](https://github.com/samkerrcode/opengent/issues/247)).
+- **Commands**: In a command's result, recognized paths to granted folders, the workspace and
+  the app's data folder are replaced with `@name`, `$WORKSPACE` and `[app data]`. This reduces
+  accidental disclosure of local paths (such as your account name) to the model, but is not a
+  security boundary. Commands get a `WORKSPACE` variable for writing output to the workspace
+  from a read-only folder.
 - **Attachments**: PDF pages that render almost entirely white now show a warning on the
   attachment chip before sending (*⚠ page 1 looks blank*). The model is also told that the
   page may be empty or the renderer may have missed its content. This helps spot PDFs saved
