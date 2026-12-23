@@ -7,7 +7,8 @@
 //!   relayed both ways untouched;
 //! - an absolute-form request (`GET http://host/path HTTP/1.1`): checked, connected, sent on
 //!   in origin form with the hop-by-hop headers dropped, `Host` set to the target and
-//!   `Connection: close`, then relayed.
+//!   `Connection: close`, then relayed. The server's answer is passed on whole even when it
+//!   stops taking the request early.
 //!
 //! Every target is decided by the [`Gate`] before anything is resolved, since a DNS lookup
 //! of a name can itself carry data out. The answer is kept for the rest of the command, and
@@ -28,7 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinSet;
@@ -350,19 +351,112 @@ async fn handle(mut client: TcpStream, shared: &Shared) {
     };
     shared.reached(&target);
     let _ = upstream.set_nodelay(true);
-    let sent = match &request.forward {
+    let head_sent = match &request.forward {
         None => {
-            client
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await
+            let established = b"HTTP/1.1 200 Connection established\r\n\r\n";
+            if client.write_all(established).await.is_err() {
+                return;
+            }
+            true
         }
-        Some(head) => upstream.write_all(head).await,
+        Some(head) => upstream.write_all(head).await.is_ok(),
     };
     // Whatever the client sent after its head (a TLS hello, a request body) goes on first.
-    if sent.is_err() || upstream.write_all(&head.rest).await.is_err() {
-        return;
+    let sending = head_sent && upstream.write_all(&head.rest).await.is_ok();
+    relay(client.split(), upstream.split(), sending).await;
+}
+
+/// How copying one direction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The reader's end of file, passed on to the writer.
+    Eof,
+    ReadFailed,
+    WriteFailed,
+}
+
+/// Relays both ways until both have ended. A server may answer and close without taking the
+/// whole request (a `413` to an upload), so when sending to `upstream` fails (or has already:
+/// `sending` is false) its answer is still passed on to the end. That is what
+/// `tokio::io::copy_bidirectional` doesn't do: it drops both directions on the first error.
+async fn relay<CR, CW, UR, UW>(
+    (mut from_client, mut to_client): (CR, CW),
+    (mut from_upstream, mut to_upstream): (UR, UW),
+    sending: bool,
+) where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    UR: AsyncRead + Unpin,
+    UW: AsyncWrite + Unpin,
+{
+    {
+        let answered = CancellationToken::new();
+        let request = async {
+            if sending {
+                let ended = copy(&mut from_client, &mut to_upstream).await;
+                if ended != Ended::WriteFailed {
+                    return ended;
+                }
+            }
+            // A client still sending may not read the answer until it is done: take the rest.
+            answered
+                .run_until_cancelled(discard(&mut from_client, usize::MAX))
+                .await;
+            Ended::WriteFailed
+        };
+        let answer = async {
+            let ended = copy(&mut from_upstream, &mut to_client).await;
+            answered.cancel();
+            ended
+        };
+        tokio::pin!(request, answer);
+        let client_gone = tokio::select! {
+            ended = &mut request => {
+                ended == Ended::ReadFailed || answer.await == Ended::WriteFailed
+            }
+            ended = &mut answer => match ended {
+                // Only this direction is over: a tunnel's client may go on sending.
+                Ended::Eof => request.await == Ended::ReadFailed,
+                Ended::ReadFailed => false,
+                Ended::WriteFailed => true,
+            },
+        };
+        if client_gone {
+            return;
+        }
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    finish(&mut from_client, &mut to_client).await;
+}
+
+async fn copy(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin)) -> Ended {
+    let mut buf = vec![0u8; 8 * 1024];
+    loop {
+        match from.read(&mut buf).await {
+            Ok(0) if to.shutdown().await.is_ok() => return Ended::Eof,
+            Ok(0) => return Ended::WriteFailed,
+            Ok(n) if to.write_all(&buf[..n]).await.is_err() => return Ended::WriteFailed,
+            Ok(_) => {}
+            Err(_) => return Ended::ReadFailed,
+        }
+    }
+}
+
+/// Reads and drops up to about `left` bytes, to the end of `from` at most.
+async fn discard(from: &mut (impl AsyncRead + Unpin), mut left: usize) {
+    let mut sink = vec![0u8; 4096];
+    while left > 0 {
+        match from.read(&mut sink).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n),
+        }
+    }
+}
+
+/// Ends an answered connection. Closing with unread input resets it, which can discard the
+/// answer before the client reads it: take what's left (a body, an oversized head) first.
+async fn finish(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin)) {
+    let _ = to.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), discard(from, 256 * 1024)).await;
 }
 
 impl Shared {
@@ -469,20 +563,8 @@ async fn reply(client: &mut TcpStream, status: u16, phrase: &str, code: &str, me
     if client.write_all(response.as_bytes()).await.is_err() {
         return;
     }
-    let _ = client.shutdown().await;
-    // Closing with unread input resets the connection, which can discard the answer
-    // before the client reads it: take what's left (a body, an oversized head) first.
-    let mut sink = [0u8; 4096];
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        let mut left: usize = 256 * 1024;
-        while left > 0 {
-            match client.read(&mut sink).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => left = left.saturating_sub(n),
-            }
-        }
-    })
-    .await;
+    let (mut from_client, mut to_client) = client.split();
+    finish(&mut from_client, &mut to_client).await;
 }
 
 /// A request head and whatever arrived after it.
@@ -743,6 +825,8 @@ pub(crate) mod tests {
 
     /// A server on loopback that answers each connection with what it received: a plain
     /// HTTP response whose body is the request head (HTTP mode), or an echo of every byte.
+    /// The request's body is read first: closing with it unread resets the connection, and
+    /// the system may then drop the end of the answer (#233).
     pub(crate) async fn origin(http: bool) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -757,6 +841,14 @@ pub(crate) mod tests {
                             return;
                         };
                         let body = head.bytes;
+                        let length = String::from_utf8_lossy(&body)
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: ")?.parse().ok())
+                            .unwrap_or(0usize);
+                        let mut unread = vec![0u8; length.saturating_sub(head.rest.len())];
+                        if s.read_exact(&mut unread).await.is_err() {
+                            return;
+                        }
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -871,6 +963,95 @@ pub(crate) mod tests {
             assert!(!body.contains(gone), "{gone} in {body}");
         }
         drop(p);
+    }
+
+    /// Runs [`relay`] between in-memory connections: the client's and the server's ends.
+    fn relayed(
+        sending: bool,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        // Small, so either side blocks unless the other is read.
+        let (client, near_client) = tokio::io::duplex(64);
+        let (server, near_server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let client = tokio::io::split(near_client);
+            relay(client, tokio::io::split(near_server), sending).await;
+        });
+        (client, server, task)
+    }
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn an_answer_survives_a_server_that_stops_reading() {
+        let answer = [
+            b"HTTP/1.1 413 Too Large\r\n\r\n".to_vec(),
+            vec![b'a'; 20_000],
+        ]
+        .concat();
+        for sending in [true, false] {
+            let (mut client, mut server, task) = relayed(sending);
+            // The answer is waiting and every write to the server fails.
+            server.write_all(&answer).await.unwrap();
+            drop(server);
+            // A client that sends its whole body before it reads.
+            let got = tokio::time::timeout(LIMIT, async {
+                client.write_all(&[b'x'; 50_000]).await.unwrap();
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                got
+            });
+            let got = got.await.expect("the relay hung");
+            assert!(got == answer, "sending {sending}: {} bytes", got.len());
+            drop(client);
+            tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn either_side_can_end_first() {
+        // The server's end of file doesn't stop the client's bytes, nor the other way round.
+        let (mut client, mut server, task) = relayed(true);
+        server.write_all(b"bye").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"bye");
+        client.write_all(b"more").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"more");
+        tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+
+        let (mut client, mut server, task) = relayed(true);
+        client.write_all(b"ask").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"ask");
+        server.write_all(b"answer").await.unwrap();
+        drop(server);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"answer");
+        tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_the_relay() {
+        let (client, mut server, task) = relayed(true);
+        drop(client);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        let _ = server.write_all(b"anyone?").await;
+        tokio::time::timeout(LIMIT, task)
+            .await
+            .expect("the relay outlived its client")
+            .unwrap();
     }
 
     #[tokio::test]

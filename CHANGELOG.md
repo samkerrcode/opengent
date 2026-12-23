@@ -21,6 +21,12 @@ under *Unreleased*.
   sidebar, *Settings → About* (with the commit) and `opengent --version`, and a release
   candidate shows its tag, such as `0.5.1-rc.1` (#245).
 
+### Fixed
+
+- **Commands**: a server's answer is no longer lost when it stops taking a command's request
+  early, such as a `413` or `401` to an upload: the command network's proxy now passes the
+  answer on whole instead of closing the connection (#233).
+
 ## 0.5.0 — 2026-12-20
 
 ### Added
