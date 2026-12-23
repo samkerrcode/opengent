@@ -21,6 +21,13 @@ under *Unreleased*.
   sidebar, *Settings → About* (with the commit) and `opengent --version`, and a release
   candidate shows its tag, such as `0.5.1-rc.1` (#245).
 
+### Security
+
+- **Commands**: Ports on an allowed private address or range now limit it (#172).
+  `10.0.0.5:5432` opens only that port; before, commands could reach every port of the
+  address through an allowed name. Entries without ports work as before. If a server on your
+  network is now refused, add its port to the address entry or remove the entry's ports.
+
 ## 0.5.0 — 2026-12-20
 
 ### Added
