@@ -83,7 +83,7 @@ Without `--model`, a new chat uses the model last picked in the app (marked *act
 | `opengent schedule list [--agent <name>] [--json]` | Lists schedules |
 | `opengent schedule remove <id>` | Deletes a schedule |
 | `opengent help`, `--help`, `-h` | Usage. Also works after any command (`opengent run --help`) |
-| `opengent version`, `--version`, `-V` | The version |
+| `opengent version`, `--version`, `-V` | The version: `opengent 0.5.0` for a release, `opengent 0.5.1-rc.1` for a release candidate, `opengent 0.5.0+dev` for a build that isn't a release, such as one you built from source |
 
 Options are written `--name value` or `--name=value`. Everything after a bare `--` is taken
 literally, which is how to pass a prompt that starts with a dash:

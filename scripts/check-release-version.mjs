@@ -1,9 +1,10 @@
 // Release gate: every version field must equal product.json's, and a release tag (if given)
 // must be v<that version> with an optional -alpha.N / -beta.N / -rc.N suffix.
-// Usage: node scripts/check-release-version.mjs [tag]
+// Usage: node scripts/check-release-version.mjs [tag] (an empty tag is none: a dry run)
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseTagError } from "./release-tag.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file) => readFileSync(resolve(root, file), "utf8");
@@ -24,14 +25,8 @@ const errors = Object.entries(found)
   .map(([file, value]) => `${file} version is ${JSON.stringify(value)}, product.json is "${version}"`);
 
 const tag = process.argv[2];
-if (tag) {
-  const match = /^v(\d+\.\d+\.\d+)(?:-(?:alpha|beta|rc)\.\d+)?$/.exec(tag);
-  if (!match) {
-    errors.push(`tag "${tag}" is not vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N`);
-  } else if (match[1] !== version) {
-    errors.push(`tag "${tag}" does not match product.json version "${version}"`);
-  }
-}
+const tagError = tag ? releaseTagError(version, tag) : null;
+if (tagError) errors.push(tagError);
 
 if (errors.length) {
   for (const error of errors) console.error(`::error::${error}`);

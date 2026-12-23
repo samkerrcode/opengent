@@ -62,7 +62,7 @@ Prerequisites and commands are in the [README](README.md#build-from-source). In 
 ## Pull request checklist
 
 - `npm run verify` passes. This is the PR gate; it runs the line-ending check, svelte-check, vitest,
-  `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`, and CI runs the same on
+  `cargo fmt --check`, `cargo clippy -D warnings`, the release label check, and `cargo test`, and CI runs the same on
   macOS and Windows.
 - If you changed any `#[derive(TS)]` type, run `npm run gen:types` and commit the regenerated
   bindings. CI checks for drift.

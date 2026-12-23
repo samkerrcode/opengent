@@ -108,7 +108,7 @@ Exit codes: 0 completed, {EXIT_FAILED} failed, {EXIT_USAGE} usage error, {EXIT_C
 {EXIT_INCOMPLETE} incomplete (tool step limit: continue with --chat; or cut off by a token limit).
 Environment: {data_dir} (data folder), {log} (log filter for stderr, e.g. debug).
 ",
-        version = product().version,
+        version = product().label,
         data_dir = data_dir_env_var(),
         log = log_env_var(),
     )
@@ -144,7 +144,7 @@ fn dispatch(args: &mut Args) -> Result<()> {
         "schedule" => schedule::schedule(args),
         "help" | "--help" | "-h" => term::out(&usage_text()),
         "--version" | "-V" | "version" => {
-            term::out(&format!("{} {}\n", product().slug, product().version))
+            term::out(&format!("{} {}\n", product().slug, product().label))
         }
         other => Err(CliError::Usage(format!("unknown command `{other}`"))),
     }

@@ -112,9 +112,21 @@ From 1.0 on, new capabilities are minor releases, fixes are patches, and a major
 reserved for breaking one of the commitments above.
 
 **Pre-release identifiers** are `-alpha.N`, `-beta.N` and `-rc.N` only (they sort in that order
-under SemVer). They exist on the *tag*; the app itself always reports the plain `X.Y.Z` it is a
-candidate for, because the Windows MSI format only accepts numeric versions. So `v0.2.0-rc.1`
-installs as "0.2.0" — use the release page, not the About text, to tell candidates apart.
+under SemVer). They exist on the *tag*; the bundle's version is always the plain `X.Y.Z` it is
+a candidate for, because the Windows MSI format only accepts numeric versions. So
+`v0.2.0-rc.1` installs as "0.2.0" in the OS's app lists, but the app shows `0.2.0-rc.1`.
+
+**What the app shows.** `product.json`'s `version` is the bundle version, the HTTP
+`User-Agent` and MCP `clientInfo` in every build. The version the app *shows* (sidebar,
+*Settings → About*, `opengent --version`) is a label: a build of `release.yml` started by a
+tag push (which sets `OPENGENT_RELEASE_TAG`) shows the tag without its `v`, and the build
+fails unless the tag matches `product.json`. Every other build (`tauri:dev`, CI's
+`release-build`, manual runs of `release.yml` even on a tag, local builds) is unreleased and
+shows `X.Y.Z+dev`, with an *Unreleased* marker and, in the UI, its commit. `X.Y.Z` is whatever
+`product.json` holds: the last release, or after `release:prep` the one being prepared, so the
+label doesn't claim to come before or after either. `+dev` is SemVer build metadata, which
+ranks equal to `X.Y.Z` (a `-dev` pre-release would rank below it). `npm run
+check:release-label` (part of `verify`) checks each case against `build.rs`.
 
 **Published tags are immutable.** A released version is never rebuilt, moved or re-uploaded.
 If a release is bad, the fix ships as the next patch version.
@@ -185,7 +197,7 @@ The workflow has two modes:
 
 | Trigger | What it does |
 |---|---|
-| **Run workflow** (manual, any branch) | *Dry run.* Checks versions, builds both platforms, uploads the installers as workflow artifacts. Never creates a release. |
+| **Run workflow** (manual, any branch or tag) | *Dry run.* Checks versions, builds both platforms, uploads the installers as workflow artifacts. Never creates a release. |
 | Push a `v*` tag | Same, plus creates a **draft** release with the installers, `SHA256SUMS.txt` and generated notes. Nothing is public until you click *Publish*. |
 
 The version gate (`node scripts/check-release-version.mjs [tag]`, runnable locally) fails the
@@ -257,7 +269,9 @@ maintainers only), download the assets and check:
   source-only) or reopen a channel. A full run that stops at the preflight (exit code 2)
   hasn't tested anything: start the listener and run it again. The release workflow's
   *No isolation harness in the build* step must have passed
-- [ ] the app reports the expected version; existing `~/.opengent` data opens
+- [ ] the app reports the expected version: the tag without its `v` (`X.Y.Z-rc.N`) in the
+  sidebar and *Settings → About*, with no *Unreleased* marker; existing `~/.opengent` data
+  opens. (The CLI isn't in the downloads yet, and one built locally shows `+dev`.)
 - [ ] `SHA256SUMS.txt` matches the downloaded files
 - [ ] the generated notes read correctly
 

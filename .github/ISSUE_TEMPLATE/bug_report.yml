@@ -51,8 +51,8 @@ body:
     id: version
     attributes:
       label: OpenGent version
-      description: Shown at the bottom of the sidebar (e.g. `v0.2.1`). If you built from source, add the commit (`git rev-parse --short HEAD`).
-      placeholder: v0.2.1 (or v0.2.1 @ b7ad64c)
+      description: Copy it from *Settings → About* (e.g. `0.5.0`). A build that isn't a release also shows its commit there; include it.
+      placeholder: 0.5.0, or 0.5.0+dev (Unreleased, commit b7ad64c1)
     validations:
       required: true
 
