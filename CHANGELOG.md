@@ -27,6 +27,13 @@ under *Unreleased*.
   early, such as a `413` or `401` to an upload: the command network's proxy now passes the
   answer on whole instead of closing the connection (#233).
 
+### Security
+
+- **Commands**: Ports on an allowed private address or range now limit it (#172).
+  `10.0.0.5:5432` opens only that port; before, commands could reach every port of the
+  address through an allowed name. Entries without ports work as before. If a server on your
+  network is now refused, add its port to the address entry or remove the entry's ports.
+
 ## 0.5.0 — 2026-12-20
 
 ### Added

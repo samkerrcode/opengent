@@ -2,7 +2,8 @@
 
 /**
  * What `run_command`'s sandboxed commands may reach on the network. They reach it only
- * through a proxy of their own, which lets through only allowed domains (and never a
- * private address). Unsandboxed commands aren't held to any of this.
+ * through a proxy of their own, which lets through only allowed domains, and a private
+ * address only where an allowed address or range entry covers it (on its ports, if it lists
+ * any). Unsandboxed commands aren't held to any of this.
  */
 export type CommandNetwork = "off" | "allowed" | "ask";

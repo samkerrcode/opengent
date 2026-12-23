@@ -72,7 +72,8 @@ pub enum Refusal {
     NoAnswer,
     /// The command asked for more domains than one command may ask about.
     TooMany,
-    /// A private network address no allowed entry names (or a name resolving only to such).
+    /// A private network address no allowed entry names on that port (or a name resolving
+    /// only to such).
     PrivateAddress,
     /// This computer, link-local or cloud metadata, or another reserved address (or a name
     /// resolving only to such): never reachable.
@@ -94,7 +95,7 @@ impl Refusal {
             Self::TooMany => "the command asked for too many domains",
             Self::PrivateAddress => {
                 "it is on a private network: the allowed domains must also list its address \
-                 or range (like 192.168.1.0/24)"
+                 or range (like 192.168.1.0/24), either without ports or with this one"
             }
             Self::LocalPort => {
                 "it is a service on this computer, and only ports the user lists \
@@ -138,9 +139,10 @@ pub trait Gate: Send + Sync {
 
 /// Whether a command may connect to `address` under these blocked and allowed entries:
 /// never to a reserved address or a blocked one; to a public one; to a private one only
-/// when an allowed entry is that address or a range holding it; to this computer only on a
-/// port a `localhost` entry lists. An IPv4-mapped IPv6 address (as a resolver may answer)
-/// is judged as its IPv4 address, so an entry naming that address applies to it.
+/// when an allowed entry is that address or a range holding it, and lists the port or no
+/// ports; to this computer only on a port a `localhost` entry lists. An IPv4-mapped IPv6
+/// address (as a resolver may answer) is judged as its IPv4 address, so an entry naming that
+/// address applies to it.
 pub fn address_rules(
     address: SocketAddr,
     blocked: &[DomainRule],
@@ -1193,17 +1195,24 @@ pub(crate) mod tests {
         assert_eq!(
             check("192.168.1.7:5000"),
             Ok(()),
-            "a range opens every port"
+            "a range without ports opens every port"
         );
         assert_eq!(check("192.168.1.66:22"), Err(Refusal::Blocked));
         assert_eq!(check("192.168.1.66:443"), Ok(()));
-        assert_eq!(check("10.0.0.5:443"), Ok(()));
+        assert_eq!(check("10.0.0.5:8080"), Ok(()));
+        assert_eq!(
+            check("10.0.0.5:443"),
+            Err(Refusal::PrivateAddress),
+            "an entry with ports opens only those"
+        );
         assert_eq!(check("10.0.0.6:443"), Err(Refusal::PrivateAddress));
         assert_eq!(check("[fd12::1]:443"), Err(Refusal::PrivateAddress));
         // A resolver may answer in IPv4-mapped form: the same entries apply.
         assert_eq!(check("[::ffff:8.8.4.4]:443"), Err(Refusal::Blocked));
         assert_eq!(check("[::ffff:192.168.1.66]:22"), Err(Refusal::Blocked));
         assert_eq!(check("[::ffff:192.168.1.7]:5000"), Ok(()));
+        assert_eq!(check("[::ffff:10.0.0.5]:8080"), Ok(()));
+        assert_eq!(check("[::ffff:10.0.0.5]:443"), Err(Refusal::PrivateAddress));
         assert_eq!(check("[::ffff:10.0.0.6]:443"), Err(Refusal::PrivateAddress));
         assert_eq!(
             check("[::ffff:169.254.169.254]:80"),
