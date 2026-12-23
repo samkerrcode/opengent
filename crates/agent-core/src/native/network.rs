@@ -553,6 +553,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ports_on_an_address_entry_limit_what_it_opens() {
+        let f = fixture(json!({
+            "network": "ask",
+            "allowed_domains": ["10.0.0.5:5432", "192.168.1.0/24:8080,9000-9010", "nas.lan.example"]
+        }));
+        // The chat's own entry adds its port to Settings'.
+        f.add("10.0.0.5:6379");
+        let (asks, inbox) = RunAsks::interactive();
+        let answering = answer(inbox);
+        let gate = f.run(asks).command_gate().unwrap();
+        let private = Err(Refusal::PrivateAddress);
+        for (t, want) in [
+            ("10.0.0.5:5432", Ok(())),
+            ("10.0.0.5:6379", Ok(())),
+            ("10.0.0.5:22", private),
+            ("10.0.0.5:443", private),
+            ("192.168.1.20:8080", Ok(())),
+            ("192.168.1.20:9005", Ok(())),
+            ("192.168.1.20:443", private),
+        ] {
+            // Asked for as an address, and as what an allowed name resolved to.
+            assert_eq!(gate.check(&target(t)).await, want, "{t}");
+            assert_eq!(gate.address(t.parse().unwrap()), want, "{t}");
+        }
+        // The name is allowed on 443; the address it resolves to isn't.
+        assert_eq!(gate.check(&target("nas.lan.example:443")).await, Ok(()));
+        assert_eq!(gate.address("192.168.1.20:443".parse().unwrap()), private);
+        // A port the entry leaves out is refused without a question: an answer couldn't
+        // open it.
+        drop(gate);
+        assert_eq!(asked(answering).await, 0);
+    }
+
+    #[tokio::test]
     async fn listed_local_ports_are_allowed_and_opened_in_the_sandbox() {
         let f = fixture(json!({
             "network": "allowed",

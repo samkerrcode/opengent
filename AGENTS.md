@@ -96,8 +96,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   resolve any name, so `network_resolves_names` is true for mxc and `NativeTools::commands_network` gives commands
   network only with `settings.native_tools.allow_name_lookups`, changed only through
   `SettingsStore::set_name_lookups` (the app's `set_name_lookups` after a native dialog), never `update`. Addresses: `AddressKind`
-  (public / private / loopback / reserved); a private address is reached only via an allowed IP or range entry
-  (`DomainRule::grants_address`, `proxy::address_rules`, `Gate::address`), loopback only on a `localhost:<ports>`
+  (public / private / loopback / reserved); a private address is reached only via an allowed IP or range entry,
+  on its ports if it lists any (`DomainRule::grants_address`, `proxy::address_rules`, `Gate::address`), loopback only on a `localhost:<ports>`
   entry's ports (`Ports`; on macOS also opened directly in the sandbox via `SandboxPolicy::local_ports`, from
   `CommandGate::local_ports`; on Windows only through the proxy), a reserved one never. `native::network` builds the gate from settings
   (`CommandNetwork`, allowed/blocked domains), the scope's `NativeToolsConfig::domains` and the run's answers;

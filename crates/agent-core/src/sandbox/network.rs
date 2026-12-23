@@ -13,11 +13,13 @@
 //!   way to reach loopback.
 //!
 //! Without ports a rule covers 80 and 443; `example.com:8443`, `:5432,6379` or `:8000-8100`
-//! cover those ports only ([`Ports`]). Blocked entries without ports cover every port. Rules are checked against the name a
-//! command asked for, before anything is resolved (a DNS lookup can itself carry data out).
+//! cover those ports only ([`Ports`]). Blocked entries without ports cover every port. Rules
+//! are checked against the name a command asked for, before anything is resolved (a DNS
+//! lookup can itself carry data out).
 //! Every address the proxy would connect to is then checked by its [`AddressKind`]: a
 //! public one may be reached, a private one only when an allowed entry names that address
-//! or its range ([`DomainRule::grants_address`]; a name alone never opens a private
+//! or its range, on the entry's ports if it lists any and on every port if not
+//! ([`DomainRule::grants_address`]; a name alone never opens a private
 //! network, since whoever controls the name's DNS chooses its addresses), and a reserved one
 //! (this computer, link-local and cloud metadata, multicast, …) never.
 
@@ -368,17 +370,24 @@ impl DomainRule {
 
     /// As a blocked entry: whether it covers `target` (without ports, on every port).
     pub fn blocks(&self, target: &Target) -> bool {
-        self.ports.as_ref().is_none_or(|p| p.contains(target.port)) && self.covers(&target.host)
+        self.lists_or_omits(target.port) && self.covers(&target.host)
+    }
+
+    /// Whether this rule lists `port`, or no ports at all.
+    fn lists_or_omits(&self, port: u16) -> bool {
+        self.ports.as_ref().is_none_or(|p| p.contains(port))
     }
 
     /// As an allowed entry: whether it opens `address`, which an allowed name resolved to (or
     /// a command named). A private address: an entry that is that address or a range holding
-    /// it, on any port (the name's rule decided the port). A loopback address: a `localhost`
-    /// entry listing that port.
+    /// it, on the ports it lists; without ports, on any (the name's rule decided the port). A
+    /// loopback address: a `localhost` entry listing that port.
     pub fn grants_address(&self, address: SocketAddr) -> bool {
         let ip = canonical_ip(address.ip());
         match self.pattern {
-            Pattern::Exact(Host::Ip(_)) | Pattern::Range(_) => self.covers(&Host::Ip(ip)),
+            Pattern::Exact(Host::Ip(_)) | Pattern::Range(_) => {
+                self.lists_or_omits(address.port()) && self.covers(&Host::Ip(ip))
+            }
             Pattern::Local => self.matches(&Target {
                 host: Host::Ip(ip),
                 port: address.port(),
@@ -878,10 +887,32 @@ mod tests {
         assert!(range.grants_address(ip("192.168.1.7")));
         assert!(range.grants_address(ip("::ffff:192.168.1.7")));
         assert!(!range.grants_address(ip("192.168.2.7")));
-        assert!(rule("192.168.1.7:8080").grants_address(ip("192.168.1.7")));
         assert!(!exact.grants_address(ip("192.168.1.7")));
         assert!(!rule("*.lan.example").grants_address(ip("192.168.1.7")));
         assert!(!range.grants_address(ip("127.0.0.1")));
+        // Without ports it opens every port; with ports, only those.
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(range.grants_address(at("192.168.1.7:5000")));
+        for (entry, open, closed) in [
+            ("192.168.1.7:8080", "192.168.1.7:8080", "192.168.1.7:443"),
+            ("192.168.1.7/32:8080", "192.168.1.7:8080", "192.168.1.7:80"),
+            (
+                "192.168.1.0/24:22,8000-8100",
+                "192.168.1.9:8050",
+                "192.168.1.9:8101",
+            ),
+            (
+                "192.168.1.0/24:8080",
+                "[::ffff:192.168.1.9]:8080",
+                "[::ffff:192.168.1.9]:443",
+            ),
+            ("[fd12::1]:8080", "[fd12::1]:8080", "[fd12::1]:443"),
+            ("[fd00::]/8:8080", "[fd12::1]:8080", "[fd12::1]:443"),
+        ] {
+            assert!(rule(entry).grants_address(at(open)), "{entry}: {open}");
+            assert!(!rule(entry).grants_address(at(closed)), "{entry}: {closed}");
+        }
+        assert!(!rule("192.168.1.7:8080").grants_address(at("192.168.1.8:8080")));
 
         // This computer: only the listed ports, by name or address.
         let local = rule("localhost:5432,6379");
@@ -896,7 +927,6 @@ mod tests {
         assert!(!local.matches(&target("localhost:5433")));
         assert!(!local.matches(&target("localhost:443")));
         assert!(!local.matches(&target("example.com:5432")));
-        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         assert!(local.grants_address(at("127.0.0.1:5432")));
         assert!(local.grants_address(at("[::1]:6379")));
         assert!(!local.grants_address(at("127.0.0.1:22")));

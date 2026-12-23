@@ -1143,8 +1143,8 @@ How to write an entry:
 | `example.com` | That host only |
 | `*.example.com` | Every subdomain of `example.com`, at any depth — not `example.com` itself (add both for both) |
 | `example.com:8443` | Only the ports listed; without any, an entry allows 80 and 443 (HTTP and HTTPS). Lists and ranges work: `db.example.com:5432,5433`, `example.com:8000-8100` |
-| `203.0.113.7` | An IP address, public or on your network (`192.168.1.20`) |
-| `192.168.1.0/24` | Addresses in a range on a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fd00::/8`, …) |
+| `203.0.113.7` | An IP address, public or on your network (`192.168.1.20`). With ports (`192.168.1.20:8443`), only those |
+| `192.168.1.0/24` | Addresses in a range on a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fd00::/8`, …). With ports (`192.168.1.0/24:8080`), only those |
 | `localhost:5432` | A service on this computer, on the ports listed (required; at most 64 per entry). `127.0.0.1:5432` and `[::1]:5432` mean the same |
 
 In *Blocked domains*, an entry without ports blocks every port, and addresses and ranges
@@ -1179,11 +1179,16 @@ its name *and* its address or range. For example, `nas.home.arpa` with `192.168.
 `*.corp.example` with `10.0.0.0/8`. A name alone never reaches a private address, because
 whoever controls a name's DNS chooses its addresses: a wildcard that covers a subdomain
 someone else controls (or a name a command asks you about) could otherwise be pointed at
-your router or another device on your network. A command asking for a private address no
-entry covers, or for a port on this computer no `localhost` entry lists, is refused without a
-question. An address entry opens every port of that
-address to an allowed name; the name's own entry decides the port. Ranges are per list, so
-a range in a chat's list applies only to that chat.
+your router or another device on your network. A command asking for a private address or
+port no entry covers, or for a port on this computer no `localhost` entry lists, is refused
+without a question. Ranges are per list, so a range in a chat's list applies only to that
+chat.
+
+Ports on an address or range entry limit it: `10.0.0.5:5432` opens that one port, for an
+allowed name that resolves there too, so a name and its address must both cover the port
+(`nas.home.arpa:8443` with `192.168.1.20:8443`). Without ports, the entry opens every port
+of the address to an allowed name, and the name's own entry decides the port. For a command
+that asks for the address itself it covers 80 and 443, like any entry without ports.
 
 **How it works.** Programs find the proxy through the standard variables (`HTTPS_PROXY`,
 `HTTP_PROXY`, `ALL_PROXY`, and their lowercase forms on macOS); Node's own `fetch` is told to
@@ -1194,8 +1199,8 @@ For each request, the proxy decides the domain before it looks up its address �
 lookup can itself carry data out. Blocked domains come first, then Settings' and the chat's
 or agent's allowed domains, then your answers in this reply. An allowed name is then
 resolved and the proxy checks each address before it connects. A public address is fine.
-A private one (`10.x`, `192.168.x`, …) needs an address entry that covers it, and this
-computer a `localhost` entry listing that port (`localhost` is never looked up). Link-local
+A private one (`10.x`, `192.168.x`, …) needs an address entry that covers it and, if the
+entry lists ports, that port, and this computer a `localhost` entry listing that port (`localhost` is never looked up). Link-local
 and cloud metadata addresses (such as `169.254.169.254`), multicast and other
 special-purpose ranges are never reached, whatever the lists say. The connection goes to
 the address that was checked. HTTPS is passed through still encrypted, so the proxy sees
@@ -1215,8 +1220,9 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 | Connections at once, per command | 128 |
 | Waiting for an answer | 15 minutes, then refused |
 
-- An allowed address or range on your network is open to commands on every port, for
-  every allowed name that resolves into it. Keep ranges as narrow as the servers you need.
+- An allowed address or range on your network without ports is open to commands on every
+  port, for every allowed name that resolves into it. Keep ranges as narrow as the servers
+  you need, and add the ports when you know them.
 - An allowed domain is trusted with whatever a command sends it. `*.example.com` also
   covers subdomains you don't control on a site that hosts other people's content (such as
   `*.github.io`); prefer exact domains.
