@@ -93,8 +93,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   refused (#171). macOS: the process at the other end (`libproc`) must run in the command's own profile, which allows
   looking up a made-up service named after its `CommandId` (`Proxy::network`); asked with the private `sandbox_check`
   (`dlsym`, variadic), never by process tree, since detached daemons (Gradle) are the command's too. Windows: only
-  the relay's bridge connects, through `peer::connect`, which registers the address first. `Seatbelt::probe_network`
-  checks the identification.
+  the relay's bridge connects, through `peer::connect`, which registers the address first; Windows' connection table
+  must also name this process as its holder (another program can connect from a registered address through a
+  `0.0.0.0` bind with `SO_REUSEADDR`). `Seatbelt::probe_network` checks the macOS identification.
   A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
   Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command
   `Relay` — its own AppContainer profile `opengent.commandrelay.<pid>.<rand>` running a PowerShell TCP listener

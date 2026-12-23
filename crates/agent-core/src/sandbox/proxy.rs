@@ -519,7 +519,7 @@ impl Shared {
         };
         let id = self.id;
         let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.own_port);
-        // Asks the system about every process: some milliseconds.
+        // Asks the system about its processes or connections: up to some milliseconds.
         let found = tokio::task::spawn_blocking(move || peer::classify(id, caller, proxy))
             .await
             .unwrap_or(Caller::Unknown);

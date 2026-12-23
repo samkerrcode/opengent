@@ -14,7 +14,9 @@
 //!   Gradle's does) are still the command's, which a check of the process tree would miss.
 //! - Windows: the command never connects to the proxy itself. Its relay's bridge does, from
 //!   this process (`mxc::relay`), and registers each connection's own address first
-//!   ([`connect`]).
+//!   ([`connect`]). The address alone proves nothing: another program can bind the same port
+//!   on `0.0.0.0` (`SO_REUSEADDR`) and connect from it while the registered connection isn't
+//!   made yet or was reset. So Windows must also say that this process holds that end.
 //!
 //! Whatever can't be found out counts as not the command.
 //!
@@ -66,10 +68,13 @@ pub(super) fn classify(id: CommandId, caller: SocketAddrV4, proxy: SocketAddrV4)
 
 #[cfg(all(windows, feature = "native-sandbox"))]
 pub(super) fn classify(_id: CommandId, caller: SocketAddrV4, proxy: SocketAddrV4) -> Caller {
-    if registry::holds(caller, proxy) {
-        Caller::Command
-    } else {
-        Caller::Other
+    if !registry::holds(caller, proxy) {
+        return Caller::Other;
+    }
+    match windows_table::owner(caller, proxy) {
+        Some(pid) if pid == std::process::id() => Caller::Command,
+        Some(_) => Caller::Other,
+        None => Caller::Unknown,
     }
 }
 
@@ -126,6 +131,67 @@ mod registry {
         connections().insert((from, to));
         let registered = Registered(from, to);
         Ok((socket.connect(to.into()).await?, registered))
+    }
+}
+
+#[cfg(all(windows, feature = "native-sandbox"))]
+mod windows_table {
+    use std::net::SocketAddrV4;
+
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    };
+
+    /// `AF_INET`.
+    const IPV4: u32 = 2;
+    /// `MIB_TCPROW_OWNER_PID`: state, local address and port, remote address and port, process.
+    const ROW: usize = 6;
+    /// The table can grow between two calls: asked this many times.
+    const TRIES: u32 = 5;
+
+    /// The process holding the end of the connection at `from` that leads to `to`.
+    pub(super) fn owner(from: SocketAddrV4, to: SocketAddrV4) -> Option<u32> {
+        let table = connections()?;
+        let (&count, rows) = table.split_first()?;
+        // Both in network order, a port in the low half (the high half may hold anything).
+        let is = |address: u32, port: u32, end: SocketAddrV4| {
+            address.to_ne_bytes() == end.ip().octets() && u16::from_be(port as u16) == end.port()
+        };
+        rows.as_chunks::<ROW>()
+            .0
+            .iter()
+            .take(count as usize)
+            .find(|row| is(row[1], row[2], from) && is(row[3], row[4], to))
+            .map(|row| row[5])
+    }
+
+    /// `MIB_TCPTABLE_OWNER_PID` (all of it 32-bit values): the number of rows, then the rows.
+    fn connections() -> Option<Vec<u32>> {
+        let mut table = vec![0u32; 4096];
+        for _ in 0..TRIES {
+            let mut bytes = u32::try_from(size_of_val(table.as_slice())).ok()?;
+            // SAFETY: writes at most `bytes` bytes to `table`, which is that long.
+            let result = unsafe {
+                GetExtendedTcpTable(
+                    Some(table.as_mut_ptr().cast()),
+                    &mut bytes,
+                    false,
+                    IPV4,
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
+            };
+            if result == NO_ERROR.0 {
+                return Some(table);
+            }
+            if result != ERROR_INSUFFICIENT_BUFFER.0 {
+                return None;
+            }
+            // What it needs now, and room for more connections.
+            table = vec![0; bytes as usize / size_of::<u32>() + 1024];
+        }
+        None
     }
 }
 
@@ -397,5 +463,70 @@ mod tests {
         assert!(!registry::holds(from, other) && !registry::holds(other, to));
         drop(registered);
         assert!(!registry::holds(from, to));
+    }
+
+    #[cfg(all(windows, feature = "native-sandbox"))]
+    #[tokio::test]
+    async fn a_registered_connection_is_the_commands_until_its_end_is_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let (mut stream, registered) = registry::connect(to.port()).await.unwrap();
+        let (_accepted, SocketAddr::V4(from)) = listener.accept().await.unwrap() else {
+            panic!("an IPv4 listener");
+        };
+        let id = CommandId::new();
+        assert_eq!(classify(id, from, to), Caller::Command);
+        // A command that has sent its whole request already is still there.
+        tokio::io::AsyncWriteExt::shutdown(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(classify(id, from, to), Caller::Command);
+        // Held by this process, but not made for the command.
+        drop(registered);
+        assert_eq!(classify(id, from, to), Caller::Other);
+    }
+
+    /// Windows lets another program bind a port that is taken on `127.0.0.1` on `0.0.0.0`,
+    /// and connect from the registered address once the registered connection was reset.
+    #[cfg(all(windows, feature = "native-sandbox"))]
+    #[tokio::test]
+    async fn a_program_that_takes_over_a_registered_address_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (mut stream, _registered) = registry::connect(to.port()).await.unwrap();
+        let (accepted, SocketAddr::V4(from)) = listener.accept().await.unwrap() else {
+            panic!("an IPv4 listener");
+        };
+        // Closing with unread input resets the connection.
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"unread")
+            .await
+            .unwrap();
+        accepted.readable().await.unwrap();
+        drop(accepted);
+        let ended = tokio::io::AsyncReadExt::read(&mut stream, &mut [0; 1]).await;
+        assert!(ended.is_err(), "it wasn't reset: {ended:?}");
+
+        let script = format!(
+            "$s = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp'); \
+             $s.SetSocketOption('Socket', 'ReuseAddress', $true); \
+             $s.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, {})); \
+             $s.Connect('127.0.0.1', {}); Start-Sleep 30",
+            from.port(),
+            to.port()
+        );
+        let mut stranger = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (_taken, caller) = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            status = stranger.wait() => panic!("the stranger couldn't connect: {status:?}"),
+        };
+        assert_eq!(caller, SocketAddr::V4(from), "not the registered address");
+        assert!(registry::holds(from, to));
+        assert_eq!(classify(CommandId::new(), from, to), Caller::Other);
     }
 }
