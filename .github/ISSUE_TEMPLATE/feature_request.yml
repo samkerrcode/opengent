@@ -1,6 +1,6 @@
 name: Feature request
 description: Propose a new capability that OpenGent doesn't have yet.
-labels: ["feature request"]
+labels: ["feature request", "enhancement"]
 body:
   - type: markdown
     attributes:
