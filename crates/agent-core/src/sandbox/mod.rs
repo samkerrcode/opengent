@@ -18,9 +18,9 @@
 //! Network: a command gets none ([`Network::Blocked`]) or, when the backend can confine it
 //! to one loopback port (`probe_network`), a [`proxy::Proxy`] of its own
 //! ([`Network::Proxy`]) that lets through only what its [`proxy::Gate`] allows
-//! ([`network`]'s rules). The proxy's environment (`HTTP_PROXY` and the like) is injected
-//! into `Launch::env` here, before `confine`, on the same path (a backend that puts a relay
-//! in between points them at it). A backend whose proxied commands can also look up names
+//! ([`network`]'s rules), and only for that command (`peer`). The proxy's environment
+//! (`HTTP_PROXY` and the like) is injected into `Launch::env` here, before `confine`, on the
+//! same path (a backend that puts a relay in between points them at it). A backend whose proxied commands can also look up names
 //! says so (`network_resolves_names`); callers then use its network only after the user's
 //! opt-in.
 //!
@@ -32,6 +32,7 @@ mod exec;
 mod mxc;
 pub mod network;
 mod output;
+mod peer;
 pub mod proxy;
 #[cfg(target_os = "macos")]
 mod seatbelt;
@@ -50,6 +51,7 @@ use ts_rs::TS;
 pub(crate) use exec::plain;
 pub use exec::{shell_launch, CommandOutcome, Exit, Limits, Pause, ShellDirs};
 pub use output::Output;
+pub use peer::CommandId;
 
 /// What the confined processes may reach on the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +63,10 @@ pub enum Network {
     Blocked,
     /// Only this port on `127.0.0.1`, where the command's [`proxy::Proxy`] listens. Nothing
     /// else: not the host's other loopback services, not the local network. A backend
-    /// offers it only once `probe_network` showed it holds.
-    Proxy { port: u16 },
+    /// offers it only once `probe_network` showed it holds. `id` is how the proxy recognises
+    /// its command: Seatbelt marks the command's sandbox with it (Windows' backend doesn't
+    /// need it). Take both from [`proxy::Proxy::network`].
+    Proxy { port: u16, id: CommandId },
 }
 
 /// The variables that point programs at a proxy listening at `url`. Both spellings on
@@ -457,7 +461,7 @@ impl Sandbox {
                 if cancel.is_cancelled() {
                     return Err("cancelled".into());
                 }
-                if let Network::Proxy { port } = policy.network {
+                if let Network::Proxy { port, .. } = policy.network {
                     if !self.network_available() {
                         return Err("network access can't be confined on this computer; the \
                                     command was not run"
@@ -825,7 +829,10 @@ mod tests {
         assert_eq!(var(&seen, "HTTPS_PROXY"), None);
 
         // Proxied: the variables point at the proxy's port.
-        policy.network = Network::Proxy { port: 4567 };
+        policy.network = Network::Proxy {
+            port: 4567,
+            id: CommandId::new(),
+        };
         sandbox
             .run(test_launch(echo), &policy, false, limits(), &cancel)
             .await

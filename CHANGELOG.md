@@ -36,6 +36,9 @@ under *Unreleased*.
   `10.0.0.5:5432` opens only that port; before, commands could reach every port of the
   address through an allowed name. Entries without ports work as before. If a server on your
   network is now refused, add its port to the address entry or remove the entry's ports.
+- **Commands**: a command's network proxy now takes connections only from that command
+  (#171). Before, another program on the computer could find its port while the command ran,
+  use the domains it was allowed and cause questions in the chat.
 
 ## 0.5.0 — 2026-12-20
 

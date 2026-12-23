@@ -24,7 +24,6 @@ use crate::domain::{ChatId, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies, ScopedServerView, ScopedToolView};
 use crate::providers::ToolSpec;
 use crate::sandbox::proxy::{Proxy, SystemUpstream};
-use crate::sandbox::Network;
 use crate::settings::{NativeToolsSettings, Settings, SettingsStore};
 use crate::storage::{self, AttachmentMeta, AttachmentStore, Db};
 
@@ -628,7 +627,7 @@ fn run_command(
         None => None,
     };
     if let Some(proxy) = &proxy {
-        policy.network = Network::Proxy { port: proxy.port() };
+        policy.network = proxy.network();
         policy.local_ports = local_ports;
         limits.pause = Some(proxy.pause());
     }

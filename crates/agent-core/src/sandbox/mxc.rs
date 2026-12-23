@@ -65,7 +65,7 @@ mod repos;
 
 use super::exec::plain;
 use super::{
-    proxy_env, shell_launch, Confined, Launch, Network, Output, Probe, SandboxBackend,
+    proxy_env, shell_launch, CommandId, Confined, Launch, Network, Output, Probe, SandboxBackend,
     SandboxPolicy, ShellDirs, Started,
 };
 use relay::Relay;
@@ -417,7 +417,10 @@ fn network_test_run(support: Support) -> Result<(), String> {
             launch.env.insert(name.into(), value.into());
         }
         let mut policy = SandboxPolicy::for_run(&ws, [], vec![]);
-        policy.network = Network::Proxy { port };
+        policy.network = Network::Proxy {
+            port,
+            id: CommandId::new(),
+        };
         let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
             .map_err(|e| format!("a test command {e}"))?;
         match code {
@@ -488,7 +491,7 @@ fn start(
     }
     let begun = Instant::now();
     let relay = match policy.network {
-        Network::Proxy { port } => Some(std::thread::spawn(move || {
+        Network::Proxy { port, .. } => Some(std::thread::spawn(move || {
             let started = Instant::now();
             let relay = Relay::claim(port);
             tracing::debug!(
@@ -553,7 +556,7 @@ fn start(
         port: r.port(),
         profile: r.profile().to_owned(),
     });
-    if let (Network::Proxy { port }, Some(peer)) = (policy.network, &peer) {
+    if let (Network::Proxy { port, .. }, Some(peer)) = (policy.network, &peer) {
         point_proxy_at(&mut launch.env, port, peer.port);
     }
     let request = request(&launch, &paths, peer.as_ref())?;
@@ -1867,7 +1870,10 @@ mod tests {
                 |name| std::env::var_os(name),
             );
             let mut policy = self.policy();
-            policy.network = Network::Proxy { port };
+            policy.network = Network::Proxy {
+                port,
+                id: CommandId::new(),
+            };
             let limits = Limits {
                 timeout,
                 max_output: 20_000,
@@ -2462,7 +2468,10 @@ mod tests {
         let h = Host::new();
         let proxy_port = 9;
         let mut policy = h.policy();
-        policy.network = Network::Proxy { port: proxy_port };
+        policy.network = Network::Proxy {
+            port: proxy_port,
+            id: CommandId::new(),
+        };
         let mut launch = shell_launch(
             "'ok'",
             &ShellDirs {
