@@ -587,6 +587,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allowed_entries_add_up_and_blocked_ones_win() {
+        let f = fixture(json!({
+            "network": "allowed",
+            "allowed_domains": ["10.0.0.0/8"],
+            "blocked_domains": ["10.0.0.5:22"]
+        }));
+        f.add("10.0.0.5:5432");
+        let gate = f.run(RunAsks::unattended()).command_gate().unwrap();
+        // The narrower entry adds its port and takes none of the range's away.
+        for t in ["10.0.0.5:5432", "10.0.0.5:443"] {
+            assert_eq!(gate.check(&target(t)).await, Ok(()), "{t}");
+        }
+        assert_eq!(gate.address("10.0.0.5:8080".parse().unwrap()), Ok(()));
+        // Asked for as an address, the range still covers only 80 and 443.
+        assert_eq!(
+            gate.check(&target("10.0.0.6:5432")).await,
+            Err(Refusal::NotAllowed)
+        );
+        let blocked = Err(Refusal::Blocked);
+        assert_eq!(gate.check(&target("10.0.0.5:22")).await, blocked);
+        assert_eq!(gate.address("10.0.0.5:22".parse().unwrap()), blocked);
+    }
+
+    #[tokio::test]
     async fn listed_local_ports_are_allowed_and_opened_in_the_sandbox() {
         let f = fixture(json!({
             "network": "allowed",

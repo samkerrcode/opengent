@@ -1190,6 +1190,10 @@ allowed name that resolves there too, so a name and its address must both cover 
 of the address to an allowed name, and the name's own entry decides the port. For a command
 that asks for the address itself it covers 80 and 443, like any entry without ports.
 
+Allowed entries add up: `10.0.0.5:5432` doesn't narrow a `10.0.0.0/8` that is also allowed,
+in the same list or another. To close a port a wider entry opens, block it (`10.0.0.5:22` in
+*Blocked domains*): blocked entries always win.
+
 **How it works.** Programs find the proxy through the standard variables (`HTTPS_PROXY`,
 `HTTP_PROXY`, `ALL_PROXY`, and their lowercase forms on macOS); Node's own `fetch` is told to
 use them too, and on Windows so are PowerShell's `Invoke-WebRequest` and
