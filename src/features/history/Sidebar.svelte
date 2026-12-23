@@ -112,9 +112,16 @@
     </button>
     {#if appInfo}
       <div class="status" title={appInfo.data_root}>
-        {versionText(appInfo.product)}
-        {#if unreleased}<span class="unreleased" title={unreleased}>Unreleased</span>{/if}
-        · {appInfo.secret_backend}
+        {#if unreleased}
+          <!-- With the marker this doesn't fit on one line, so it breaks here, not mid-phrase. -->
+          <div class="build">
+            {versionText(appInfo.product)}
+            <span class="unreleased" title={unreleased}>Unreleased</span>
+          </div>
+          <div>{appInfo.secret_backend}</div>
+        {:else}
+          {versionText(appInfo.product)} · {appInfo.secret_backend}
+        {/if}
       </div>
     {/if}
   </footer>
@@ -316,16 +323,22 @@
     color: var(--fg-faint);
     padding: 0 var(--space-2);
   }
+  .build {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
   .unreleased {
     font-size: 10px;
     font-weight: 600;
+    line-height: 1.4;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     border: 1px solid var(--warning-border);
     border-radius: var(--radius-sm);
     padding: 0 4px;
     color: var(--warning);
-    white-space: nowrap;
   }
   @media (prefers-reduced-motion: reduce) {
     .dot {
