@@ -7,7 +7,24 @@
  * `identifier` are stable technical identities used for paths, keychain namespaces and
  * bundle IDs; changing them requires an explicit migration.
  */
-export type ProductInfo = { display_name: string, slug: string, data_dir_name: string, identifier: string, version: string, description: string, 
+export type ProductInfo = { display_name: string, slug: string, data_dir_name: string, identifier: string, 
+/**
+ * `X.Y.Z` from `product.json`: the release being built, or between releases the last one.
+ * What the bundle, the HTTP `User-Agent` and MCP `clientInfo` carry. Show `label` instead.
+ */
+version: string, 
+/**
+ * The version as the app shows it. A release build (`release.yml` on a tag push) shows its
+ * tag without the `v` (`0.5.0`, `0.5.1-rc.1`); every other build shows `<version>+dev`, a
+ * development build of `version`'s code. Display only.
+ */
+label: string, 
+/**
+ * Whether this is a release build, made from a release tag. Display only: it is set by
+ * whoever builds the binary, so it never proves a build is official and must never
+ * change what the app allows or does.
+ */
+released: boolean, description: string, 
 /**
  * The committer address of commits made by commands (`native::git`), with
  * `display_name` as the name. Never a real person's address.

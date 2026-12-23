@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# The one definition of a release: a tag push. A manual run is a dry run even on a tag, so it
+# gets no tag: the version gate checks no tag, the app shows as unreleased (`0.5.0+dev`), and
+# `publish` (whose `if` repeats this, as job conditions can't read `env`) doesn't run. A tag
+# build fails unless the tag matches product.json, and shows it (`0.5.0`, `0.5.1-rc.1`).
+env:
+  OPENGENT_RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -26,7 +33,7 @@ jobs:
           node-version-file: .nvmrc
 
       - name: Versions agree and match the tag
-        run: node scripts/check-release-version.mjs ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/check-release-version.mjs "$OPENGENT_RELEASE_TAG"
 
   build:
     name: Build (${{ matrix.platform }})
@@ -86,7 +93,7 @@ jobs:
 
   publish:
     name: Draft GitHub release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:

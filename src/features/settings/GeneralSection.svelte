@@ -4,6 +4,7 @@
   import { loadAppInfo } from "$lib/app-info";
   import { isolationStore } from "$features/artifacts/canvas/isolation.svelte";
   import { copyText } from "$lib/clipboard";
+  import { aboutVersion, BUILD_COMMIT } from "$lib/version";
   import Switch from "$lib/components/Switch.svelte";
   import { settingsStore } from "./settings-store.svelte";
   import SettingsGroup from "./SettingsGroup.svelte";
@@ -104,7 +105,7 @@
 <SettingsGroup title="About">
   {#if info}
     <SettingRow label="Version">
-      <span class="value">{info.product.version}{info.debug_build ? " (debug build)" : ""}</span>
+      <span class="value selectable">{aboutVersion(info, BUILD_COMMIT)}</span>
     </SettingRow>
     <SettingRow label="Data folder" description="Chats, attachments and settings are stored here." stacked>
       <span class="value path selectable">{info.data_root}</span>

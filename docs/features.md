@@ -42,7 +42,7 @@ Each feature is described the same way:
 | | [Fallback model](#fallback-model) | A second model takes over when the first can't start |
 | | [Schedules](#schedules) | Run an agent once, on an interval, or on weekdays |
 | [Command line](#command-line) | [`opengent`](#command-line-opengent) | List models and connections, run prompts and agents, manage schedules from a terminal |
-| [Settings](#settings) | [Settings dialog](#settings-dialog) | App-wide preferences and About details in one dialog, ⌘, / Ctrl+, |
+| [Settings](#settings) | [Settings dialog](#settings-dialog) | App-wide preferences and About details (the version, marked *Unreleased* on builds that aren't a release) in one dialog, ⌘, / Ctrl+, |
 | [Privacy & data](#privacy--data) | [Local data](#local-data) | Everything under `~/.opengent`; no account, no telemetry |
 | | [Secrets](#secrets) | API keys and tokens only in the OS credential store |
 | [Appearance](#appearance) | [Activity indicator & theme](#activity-indicator--theme) | Live run phases, System / Light / Dark theme setting, reduced motion |
@@ -1787,7 +1787,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 
 | Section | What's there |
 |---|---|
-| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version, the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
+| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version (see below), the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
 | **Artifacts** | **Let models show charts and canvases**, **Warn before exporting a canvas**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |
@@ -1801,6 +1801,15 @@ next to it. Preferences are kept in `settings.json` in the data folder and conta
 secrets. If the file is missing the defaults are used;
 if it is damaged it is kept next to the original as `settings.json.corrupt-<time>` and the
 app starts with defaults.
+
+The version, in *About* and at the bottom of the sidebar, says whether the app is a release.
+A published release shows its version (`0.5.0`), and a release candidate its candidate tag
+(`0.5.1-rc.1`). Any other build (one built from source, or a test installer that wasn't
+released) is unreleased and shows a `+dev` version: the sidebar shows `v0.5.0+dev` with an
+**Unreleased** marker, and *About* shows *0.5.0+dev (Unreleased)* with the commit it was built
+from when that was known. The number is the version in its source code, usually the last
+release, so it doesn't say which release the build comes before or after. Mention the whole
+version, which you can select and copy in *About*, when you report a problem.
 
 **Limits.** Later features add their own sections. Providers and Connections still open as separate dialogs. There is no search, import or
 export, and settings are app-wide (not per chat); agents can override the tool step limit.

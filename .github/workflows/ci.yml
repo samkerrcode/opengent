@@ -49,6 +49,9 @@ jobs:
       - run: npm test
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # What agent-core's build.rs makes of OPENGENT_RELEASE_TAG (release or unreleased label),
+      # through cargo's real rerun logic; `cargo check` only, a few seconds after clippy.
+      - run: npm run check:release-label
       # The dev-only canvas isolation harness, so it keeps building (and its tests pass) on
       # both platforms.
       - run: cargo clippy -p opengent-desktop --all-targets --locked --features isolation-harness -- -D warnings

@@ -14,6 +14,13 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Platform**: builds that aren't a release (built from source, CI and test installers) no
+  longer look like one. They show their version as `0.5.0+dev`, marked *Unreleased* in the
+  sidebar, *Settings → About* (with the commit) and `opengent --version`, and a release
+  candidate shows its tag, such as `0.5.1-rc.1` (#245).
+
 ### Security
 
 - **Commands**: Ports on an allowed private address or range now limit it (#172).
