@@ -26,6 +26,9 @@ under *Unreleased*.
 - **Commands**: a server's answer is no longer lost when it stops taking a command's request
   early, such as a `413` or `401` to an upload: the command network's proxy now passes the
   answer on whole instead of closing the connection (#233).
+- **Commands**: a process that detaches itself from its command no longer keeps a thread and
+  a pipe of the app in use for as long as it runs. The app stops reading its output about two
+  seconds after the command ends (#112).
 
 ### Security
 

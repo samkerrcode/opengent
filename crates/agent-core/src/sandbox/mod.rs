@@ -31,13 +31,13 @@ mod exec;
 #[cfg(all(windows, feature = "native-sandbox"))]
 mod mxc;
 pub mod network;
+mod output;
 pub mod proxy;
 #[cfg(target_os = "macos")]
 mod seatbelt;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ use ts_rs::TS;
 #[cfg(windows)]
 pub(crate) use exec::plain;
 pub use exec::{shell_launch, CommandOutcome, Exit, Limits, Pause, ShellDirs};
+pub use output::Output;
 
 /// What the confined processes may reach on the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +212,7 @@ pub enum Confined {
 /// A running process tree a backend started. Dropping it kills every process in it.
 pub trait Started: Send {
     /// The tree's stdout and stderr, taken once. Its stdin is already closed.
-    fn take_output(&mut self) -> Vec<Box<dyn Read + Send>>;
+    fn take_output(&mut self) -> Vec<Output>;
     /// The command's own process's exit code once it has exited. Never blocks.
     fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
     /// Kills every process in the tree. May block until they're gone.
@@ -886,15 +887,17 @@ mod tests {
     struct Child(std::process::Child);
 
     impl Started for Child {
-        fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
-            let mut out: Vec<Box<dyn Read + Send>> = Vec::new();
-            if let Some(stdout) = self.0.stdout.take() {
-                out.push(Box::new(stdout));
-            }
-            if let Some(stderr) = self.0.stderr.take() {
-                out.push(Box::new(stderr));
-            }
-            out
+        #[cfg(unix)]
+        fn take_output(&mut self) -> Vec<Output> {
+            let stdout = self.0.stdout.take().map(Output::from);
+            let stderr = self.0.stderr.take().map(Output::from);
+            stdout.into_iter().chain(stderr).collect()
+        }
+        #[cfg(windows)]
+        fn take_output(&mut self) -> Vec<Output> {
+            let stdout = self.0.stdout.take().map(|s| Box::new(s) as Output);
+            let stderr = self.0.stderr.take().map(|s| Box::new(s) as Output);
+            stdout.into_iter().chain(stderr).collect()
         }
         fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
             Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(-1)))
@@ -940,7 +943,7 @@ mod tests {
     }
 
     impl Started for Noted {
-        fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
+        fn take_output(&mut self) -> Vec<Output> {
             Vec::new()
         }
         fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
