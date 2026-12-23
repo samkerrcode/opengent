@@ -20,6 +20,8 @@ pub type Output = Box<dyn Read + Send>;
 
 /// One `command-output` thread per stream. Dropping it stops them, whoever still holds the
 /// streams open, and closes the read ends: a process writing to one then gets a broken pipe.
+/// On Windows the stop is bounded: a read that can't be cancelled within a second is logged,
+/// and its thread and read end stay until the stream ends.
 pub(super) struct Readers {
     threads: Vec<JoinHandle<()>>,
     ended: Vec<oneshot::Receiver<()>>,
@@ -64,7 +66,8 @@ impl Readers {
 }
 
 impl Drop for Readers {
-    /// Waits for the threads, which end as soon as they are told to.
+    /// Waits for the threads, which end as soon as they are told to (on Windows for a second
+    /// at most).
     fn drop(&mut self) {
         self.stop.stop(std::mem::take(&mut self.threads));
     }
@@ -188,21 +191,29 @@ mod imp {
             }
         }
 
-        pub(super) fn stop(&mut self, threads: Vec<JoinHandle<()>>) {
+        pub(super) fn stop(&mut self, mut threads: Vec<JoinHandle<()>>) {
             self.0.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + STOP_WITHIN;
-            for thread in threads {
-                // Again until the thread is done: a cancel does nothing for a thread that has
-                // looked at the flag but isn't in its read yet.
-                while !thread.is_finished() {
-                    if Instant::now() >= deadline {
-                        tracing::warn!("command: an output reader couldn't be stopped");
-                        break;
-                    }
+            // Again until the threads are done: a cancel does nothing for a thread that has
+            // looked at the flag but isn't in its read yet. All of them on every pass, so one
+            // that can't be cancelled doesn't use up the others' time.
+            loop {
+                threads.retain(|thread| !thread.is_finished());
+                if threads.is_empty() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        readers = threads.len(),
+                        "command: output readers couldn't be stopped"
+                    );
+                    return;
+                }
+                for thread in &threads {
                     // SAFETY: `thread` owns the thread's handle, which is open during the call.
                     let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
-                    std::thread::sleep(Duration::from_millis(1));
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -226,9 +237,13 @@ mod imp {
 mod tests {
     use std::io::{PipeWriter, Write as _};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Far longer than any of these waits takes, so a broken reader fails its test instead of
+    /// hanging it.
+    const WAIT: Duration = Duration::from_secs(10);
 
     fn pipe() -> (Output, PipeWriter) {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -253,6 +268,22 @@ mod tests {
         (readers, count)
     }
 
+    /// Waits until the readers have read `bytes` bytes.
+    fn wait_for(count: &AtomicUsize, bytes: usize) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let read = count.load(Ordering::SeqCst);
+            if read >= bytes {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {read} of {bytes} bytes were read in {WAIT:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Every thread holds a reference to the count until it ends. (Not checked by writing to
     /// the pipe: a process another test is starting can hold a copy of its read end briefly.)
     fn assert_gone(count: &Arc<AtomicUsize>) {
@@ -264,9 +295,7 @@ mod tests {
         let ((a, mut a_in), (b, b_in)) = (pipe(), pipe());
         let (readers, count) = counting(vec![a, b]);
         a_in.write_all(b"out").unwrap();
-        while count.load(Ordering::SeqCst) < 3 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for(&count, 3);
         drop(readers);
         assert_gone(&count);
         drop((a_in, b_in));
@@ -290,9 +319,7 @@ mod tests {
         let (output, mut writer) = pipe();
         let (readers, count) = counting(vec![output]);
         let flood = std::thread::spawn(move || while writer.write_all(&[b'x'; 4096]).is_ok() {});
-        while count.load(Ordering::SeqCst) < 100_000 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for(&count, 100_000);
         drop(readers);
         assert_gone(&count);
         flood.join().unwrap();
@@ -305,7 +332,9 @@ mod tests {
         a_in.write_all(b"out").unwrap();
         b_in.write_all(b"error").unwrap();
         drop((a_in, b_in));
-        readers.ended().await;
-        assert_eq!(count.load(Ordering::SeqCst), 8);
+        let ended = tokio::time::timeout(WAIT, readers.ended()).await;
+        let read = count.load(Ordering::SeqCst);
+        assert!(ended.is_ok(), "no end after {WAIT:?}, {read} bytes read");
+        assert_eq!(read, 8);
     }
 }
