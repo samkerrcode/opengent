@@ -137,7 +137,7 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "test-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 rustls-pki-types = "1.15.1"
 # Decodes rendered PDF pages in the rasterizer tests. Already in the lockfile via Tauri.

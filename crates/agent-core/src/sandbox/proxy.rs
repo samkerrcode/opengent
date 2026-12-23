@@ -33,6 +33,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::exec::Pause;
@@ -48,7 +49,13 @@ const MAX_HEADERS: usize = 100;
 /// How long a client has to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for one address.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for all of a target's addresses together.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
+/// Kept back from [`CONNECT_DEADLINE`] for each address still to be tried, so unresponsive
+/// ones before it can't use up its turn. Enough for a lost first packet to be sent again.
+const CONNECT_RESERVE: Duration = Duration::from_secs(2);
 /// Addresses tried for one name.
 const MAX_ADDRESSES: usize = 4;
 /// Connections one proxy holds at once; more are closed straight away.
@@ -524,14 +531,9 @@ impl Shared {
         if permitted.is_empty() {
             return Err(refusal.unwrap_or(Refusal::Unreachable));
         }
-        for address in permitted.iter().take(MAX_ADDRESSES) {
-            if let Ok(Ok(stream)) =
-                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
-            {
-                return Ok(stream);
-            }
-        }
-        Err(Refusal::Unreachable)
+        connect_first(&permitted, TcpStream::connect)
+            .await
+            .ok_or(Refusal::Unreachable)
     }
 
     fn refused(&self, target: &Target, refusal: Refusal) {
@@ -552,6 +554,28 @@ impl Shared {
         let mut report = self.report.lock().expect("report lock");
         report.malformed = report.malformed.saturating_add(1);
     }
+}
+
+/// The first connection one of `addresses` takes, tried in order: at most [`MAX_ADDRESSES`]
+/// of them, for [`CONNECT_TIMEOUT`] each and [`CONNECT_DEADLINE`] in all.
+async fn connect_first<S, F>(
+    addresses: &[SocketAddr],
+    connect: impl Fn(SocketAddr) -> F,
+) -> Option<S>
+where
+    F: Future<Output = io::Result<S>>,
+{
+    let deadline = Instant::now() + CONNECT_DEADLINE;
+    let mut reserved = CONNECT_RESERVE * addresses.len().min(MAX_ADDRESSES) as u32;
+    for address in addresses.iter().take(MAX_ADDRESSES) {
+        reserved -= CONNECT_RESERVE;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let wait = left.saturating_sub(reserved).min(CONNECT_TIMEOUT);
+        if let Ok(Ok(stream)) = tokio::time::timeout(wait, connect(*address)).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 /// A plain-text answer, then the connection is closed.
@@ -1322,5 +1346,52 @@ pub(crate) mod tests {
         assert!(!pause.paused().1);
         assert_eq!(gate.checks.load(Ordering::SeqCst), 1);
         drop(p);
+    }
+
+    /// Runs [`connect_first`] on a paused clock over addresses that answer after so many
+    /// seconds, or never: the index of the one connected to, when each was tried, and how
+    /// long it took, in seconds.
+    async fn connected(answers: &[Option<u64>]) -> (Option<usize>, Vec<u64>, u64) {
+        let addresses: Vec<SocketAddr> = (0..answers.len())
+            .map(|i| SocketAddr::new(loopback(), i as u16))
+            .collect();
+        let start = Instant::now();
+        let tried = Mutex::new(Vec::new());
+        let won = connect_first(&addresses, |address| {
+            tried.lock().unwrap().push(start.elapsed().as_secs());
+            let index = usize::from(address.port());
+            async move {
+                match answers[index] {
+                    Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                    None => std::future::pending().await,
+                }
+                Ok(index)
+            }
+        })
+        .await;
+        (won, tried.into_inner().unwrap(), start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_addresses_share_one_deadline() {
+        // Every address up to the limit gets a turn, and the turns end by the deadline.
+        assert_eq!(connected(&[None; 6]).await, (None, vec![0, 10, 16, 18], 20));
+        // One address alone still has only its own timeout.
+        assert_eq!(connected(&[None]).await, (None, vec![0], 10));
+        assert_eq!(connected(&[]).await, (None, vec![], 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_and_late_addresses_are_still_reached() {
+        // A slow first address keeps its whole timeout, however many follow.
+        assert_eq!(
+            connected(&[Some(9), None, None, None]).await,
+            (Some(0), vec![0], 9)
+        );
+        // The last one is reached behind unresponsive ones (IPv6 leading nowhere, say).
+        assert_eq!(
+            connected(&[None, None, None, Some(1)]).await,
+            (Some(3), vec![0, 10, 16, 18], 19)
+        );
     }
 }

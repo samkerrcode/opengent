@@ -1225,6 +1225,7 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 | Questions per command | 8; after that, other domains are refused without asking |
 | Connections at once, per command | 128 |
 | Waiting for an answer | 15 minutes, then refused |
+| Connecting to a site | Up to 10 seconds per address and 20 seconds in all, trying up to 4 of its addresses; then the request fails |
 
 - An allowed address or range on your network without ports is open to commands on every
   port, for every allowed name that resolves into it. Keep ranges as narrow as the servers
