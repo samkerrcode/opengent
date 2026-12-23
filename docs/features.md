@@ -1052,7 +1052,9 @@ every command fails. This hasn't been tested on such a computer.
 
 A process that detaches itself from its process group (for example with `setsid` on macOS)
 escapes the stop at the end; its later output is reported missing (on macOS it stays
-sandboxed). A sandboxed command can still read system-wide files under the locations listed
+sandboxed). The app stops reading that output about two seconds after the command ends, so
+such a process gets a broken-pipe error, which ends many programs, if it prints again;
+redirecting its output to a file avoids that. A sandboxed command can still read system-wide files under the locations listed
 above and the command lines (not the environment) of your other running programs, which
 macOS doesn't let a sandbox hide; avoid passing secrets as command-line arguments. It can
 also tell whether a path outside the sandbox exists (a missing one reads *No such file*, an

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio_util::sync::CancellationToken;
 
+use super::output::Readers;
 use super::{Confined, Launch, Started};
 
 /// How long a command may run and how much of its output is kept.
@@ -475,7 +476,7 @@ pub(super) async fn run(
     cancel: &CancellationToken,
 ) -> Result<CommandOutcome, String> {
     let started = Instant::now();
-    let (mut tree, readers) = match confined {
+    let (mut tree, outputs) = match confined {
         Confined::Launch(launch) => {
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
@@ -488,12 +489,15 @@ pub(super) async fn run(
                     launch.program.display()
                 )
             })?;
-            let reader: Box<dyn Read + Send> = Box::new(reader);
-            (tree, vec![reader])
+            #[cfg(unix)]
+            let output = reader.into();
+            #[cfg(windows)]
+            let output: super::Output = Box::new(reader);
+            (tree, vec![output])
         }
         Confined::Started(mut process) => {
-            let readers = process.take_output();
-            (Tree::Backend(process), readers)
+            let outputs = process.take_output();
+            (Tree::Backend(process), outputs)
         }
     };
     if cancel.is_cancelled() {
@@ -501,32 +505,27 @@ pub(super) async fn run(
         return Err(with_notes("cancelled".into(), &notes));
     }
     let capture = Arc::new(Mutex::new(Capture::new(limits.max_output)));
-    let mut done = Vec::with_capacity(readers.len());
-    for reader in readers {
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let capture = capture.clone();
-        let read = move || {
-            let mut first = true;
-            read_chars(reader, |bytes| {
-                if std::mem::take(&mut first) {
-                    tracing::debug!(ms = started.elapsed().as_millis(), "command: first output");
-                }
-                capture.lock().expect("capture lock").push(bytes)
-            });
-            let _ = done_tx.send(());
-        };
-        if let Err(e) = std::thread::Builder::new()
-            .name("command-output".into())
-            .spawn(read)
-        {
+    let kept = capture.clone();
+    let readers = Readers::spawn(outputs, move |output| {
+        let mut first = true;
+        read_chars(output, |bytes| {
+            if std::mem::take(&mut first) {
+                tracing::debug!(ms = started.elapsed().as_millis(), "command: first output");
+            }
+            kept.lock().expect("capture lock").push(bytes)
+        });
+    });
+    // Dropped on every way out, which ends the threads even if a stream is still open.
+    let mut readers = match readers {
+        Ok(readers) => readers,
+        Err(e) => {
             let notes = tree.end(false).await;
             return Err(with_notes(
                 format!("the command couldn't be started ({e})"),
                 &notes,
             ));
         }
-        done.push(done_rx);
-    }
+    };
 
     let ended = tokio::select! {
         biased;
@@ -556,12 +555,9 @@ pub(super) async fn run(
     let incomplete = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(with_notes("cancelled".into(), &notes)),
-        r = tokio::time::timeout(Duration::from_secs(2), async {
-            for done in done {
-                let _ = done.await;
-            }
-        }) => r.is_err(),
+        r = tokio::time::timeout(Duration::from_secs(2), readers.ended()) => r.is_err(),
     };
+    drop(readers);
     let (output, omitted) = capture.lock().expect("capture lock").text();
     Ok(CommandOutcome {
         exit,
@@ -867,6 +863,37 @@ mod tests {
         )
         .await;
         assert_eq!(failed.exit, Exit::Code(7), "{}", report(&failed));
+    }
+
+    /// A background process that left the process group (job control gives it its own) keeps
+    /// the output open after the command ends. The call still returns, and lets go of the pipe:
+    /// the process, which keeps writing, finds nobody reading any more (#112).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_detached_process_doesnt_keep_the_output_reader() {
+        let (d, base) = dirs();
+        let script = "set -m; (trap '' PIPE; for i in $(seq 300); do \
+                      echo x 2>/dev/null || { echo closed > closed; exit; }; sleep 0.1; \
+                      done) & echo started";
+        let out = run(
+            Confined::Launch(quick_launch(script, &d)),
+            finishes(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit, Exit::Code(0), "{}", report(&out));
+        assert!(out.output.contains("started"), "{}", report(&out));
+        assert!(out.incomplete, "{}", report(&out));
+        let closed = base.join("closed");
+        let let_go = tokio::time::timeout(Duration::from_secs(10), async {
+            while size(&closed) == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(let_go.is_ok(), "the output is still being read");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// The bootstrap holds the script losslessly and has nothing either command-line quoting

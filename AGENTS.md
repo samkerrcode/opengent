@@ -69,7 +69,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   unsandboxed only on `Probe::Unavailable` (no sandbox on this host) with
   `settings.native_tools.allow_unsandboxed_commands`; `Probe::Failed` (a sandbox the host has failed its check) refuses
   every command, opt-in or not, and is rechecked in the background after `RECHECK_AFTER`; a pass is kept), and `exec` (process group / job object
-  via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list).
+  via `process-wrap` or the backend's `Started`, timeout, merged head+tail output, env allow-list; `output::Readers`
+  owns the `command-output` threads and ends them on every way out of a call, even while a detached process holds the
+  pipe (#112), so a backend's `Output` must be a pipe's read end on Unix and a synchronous reader on Windows).
   macOS: `seatbelt` (`sandbox-exec` with a deny-default SBPL profile; policy paths only as `-D` params, never in
   the profile text; `SandboxPolicy::guard_repos` (read-write granted folders, not the workspace) gets a
   write deny for git's executable metadata (`REPO_METADATA`: any `.git` entry; `config`, `config.worktree`,

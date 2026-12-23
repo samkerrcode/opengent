@@ -65,8 +65,8 @@ mod repos;
 
 use super::exec::plain;
 use super::{
-    proxy_env, shell_launch, Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy,
-    ShellDirs, Started,
+    proxy_env, shell_launch, Confined, Launch, Network, Output, Probe, SandboxBackend,
+    SandboxPolicy, ShellDirs, Started,
 };
 use relay::Relay;
 use repos::Guard;
@@ -1050,7 +1050,7 @@ struct Contained {
 }
 
 impl Started for Contained {
-    fn take_output(&mut self) -> Vec<Box<dyn Read + Send>> {
+    fn take_output(&mut self) -> Vec<Output> {
         [self.process.take_stdout(), self.process.take_stderr()]
             .into_iter()
             .flatten()
