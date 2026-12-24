@@ -279,6 +279,23 @@ pub(super) fn remove(native: &NativeTools, chat_id: ChatId) {
     native.release_workspace_lock(chat_id);
 }
 
+/// The commands' home folder in every chat's workspace (it may not exist).
+pub(super) fn command_homes(native: &NativeTools) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(native.workspaces_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.parse::<ChatId>()
+                .is_ok_and(|id| id.to_string() == name)
+                && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .map(|e| e.path().join(HOME_DIR))
+        .collect()
+}
+
 pub(super) fn prune_orphans(native: &NativeTools, live: &HashSet<ChatId>) {
     let Ok(entries) = std::fs::read_dir(native.workspaces_dir()) else {
         return;
@@ -530,6 +547,17 @@ mod tests {
         f.native.remove_workspace(chat);
         assert!(!ws_path.exists());
         f.native.remove_workspace(chat);
+    }
+
+    #[test]
+    fn command_homes_are_those_of_chats() {
+        let f = fixture();
+        assert!(command_homes(&f.native).is_empty());
+        let chat = ChatId::new();
+        let ws = f.native.ensure_workspace(chat).unwrap();
+        std::fs::create_dir_all(f.native.workspaces_dir().join("not-a-chat")).unwrap();
+        std::fs::write(f.native.workspace_path(ChatId::new()), "a file").unwrap();
+        assert_eq!(command_homes(&f.native), [ws.join(HOME_DIR)]);
     }
 
     #[test]

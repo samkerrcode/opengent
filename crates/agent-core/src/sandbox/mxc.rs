@@ -56,7 +56,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mxc_sdk::v1;
 
@@ -77,6 +77,14 @@ const MAX_HIDDEN: usize = 512;
 
 /// Environment variables naming the system's program folders, which commands may read.
 const SYSTEM_READ: &[&str] = &["ProgramFiles", "ProgramFiles(x86)", "ProgramData"];
+
+/// The host checks' test folders in the user's temporary folder: one of these and a UUID.
+const CHECK: &str = "opengent-sandbox-probe-";
+const GUARD_CHECK: &str = "opengent-sandbox-guard-probe-";
+const NETWORK_CHECK: &str = "opengent-sandbox-network-probe-";
+
+/// A test folder this old is no running check's: each check gives up within minutes.
+const CHECK_LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The tier `v1::probe` reports for a BaseContainer.
 const BASE_CONTAINER: &str = "base-container";
@@ -123,6 +131,18 @@ impl SandboxBackend for Mxc {
     /// The identity-scoped proxy mode comes with Windows' DNS client (see the module doc).
     fn network_resolves_names(&self) -> bool {
         true
+    }
+
+    fn sweep_homes(&self, homes: &[PathBuf], before: SystemTime) {
+        for home in homes {
+            sweep_container_folders(home, before);
+        }
+    }
+
+    fn sweep_checks(&self) {
+        if let Some(before) = SystemTime::now().checked_sub(CHECK_LEFTOVER_AGE) {
+            sweep_check_folders(&std::env::temp_dir(), before);
+        }
     }
 }
 
@@ -211,8 +231,7 @@ fn check_host() -> Result<Support, HostError> {
 /// workspace is inside the data root): it must be able to write there, and must not read a
 /// file beside it.
 fn test_run(support: Support) -> Result<(), String> {
-    let base =
-        std::env::temp_dir().join(format!("opengent-sandbox-probe-{}", uuid::Uuid::new_v4()));
+    let base = check_folder(CHECK);
     let result = (|| -> Result<(), String> {
         let secret = uuid::Uuid::new_v4().to_string();
         std::fs::create_dir_all(base.join("ws"))
@@ -259,10 +278,7 @@ try { Rename-Item -LiteralPath repo\.git -NewName moved -ErrorAction Stop } catc
 Set-Content -LiteralPath repo\.git\modules\m\HEAD -Value written";
 
 fn guard_test_run(support: Support) -> Result<(), String> {
-    let base = std::env::temp_dir().join(format!(
-        "opengent-sandbox-guard-probe-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let base = check_folder(GUARD_CHECK);
     let result = (|| -> Result<(), String> {
         let git = base.join(r"repo\.git");
         std::fs::create_dir_all(git.join(r"modules\m"))
@@ -390,10 +406,7 @@ fn network_test_run(support: Support) -> Result<(), String> {
         None
     });
 
-    let base = std::env::temp_dir().join(format!(
-        "opengent-sandbox-network-probe-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let base = check_folder(NETWORK_CHECK);
     let result = (|| -> Result<(), String> {
         std::fs::create_dir_all(&base)
             .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
@@ -696,6 +709,120 @@ fn is_container_folder(name: &OsStr) -> bool {
             8 | 13 | 18 | 23 => c == '-',
             _ => c.is_ascii_hexdigit(),
         })
+}
+
+/// Whether `path` was created before `before`.
+fn created_before(path: &Path, before: SystemTime) -> bool {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.created())
+        .is_ok_and(|created| created < before)
+}
+
+/// Removes the container folders in a command's `home` that a killed app didn't
+/// ([`ContainerFolders`] never ran). Which container made one can't be known, and a command
+/// can make a folder of the same name, so only what a container's start leaves is removed:
+/// `AC\Temp`, empty but for PowerShell's start-up test files. A folder holding anything else
+/// stays, as does one created since `before`.
+fn sweep_container_folders(home: &Path, before: SystemTime) {
+    let packages = home.join(r"AppData\Local\Packages");
+    let Ok(names) = container_folders(&packages) else {
+        return;
+    };
+    let mut removed = 0;
+    for name in names {
+        let folder = packages.join(name);
+        if !created_before(&folder, before) {
+            continue;
+        }
+        match remove_unlinked(&plain(&folder), remove_untouched_container) {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                tracing::debug!(error = %e, "command sandbox: left a container folder in place");
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "removed container folders a killed app left");
+        // Fails harmlessly when something else is in it.
+        let _ = remove_unlinked(&plain(&packages), |p| std::fs::remove_dir(p));
+    }
+}
+
+/// Removes a container folder as its start leaves it; an error, with nothing removed, when
+/// it holds anything else.
+fn remove_untouched_container(folder: &Path) -> std::io::Result<()> {
+    let (ac, temp) = (folder.join("AC"), folder.join(r"AC\Temp"));
+    let mut files = Vec::new();
+    for (dir, child) in [(folder, "AC"), (&ac, "Temp"), (&temp, "")] {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Killed before all of it was made.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let (name, kind) = (entry.file_name(), entry.file_type()?);
+            let test_file = child.is_empty()
+                && kind.is_file()
+                && name.to_string_lossy().starts_with("__PSScriptPolicyTest_");
+            if test_file {
+                files.push(entry.path());
+            } else if !(kind.is_dir() && name == child) {
+                return Err(std::io::Error::other("it holds something else"));
+            }
+        }
+    }
+    for file in files {
+        std::fs::remove_file(file)?;
+    }
+    for dir in [&temp, &ac] {
+        match std::fs::remove_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::remove_dir(folder)
+}
+
+/// A new name for a host check's test folder.
+fn check_folder(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()))
+}
+
+fn is_check_folder(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        [CHECK, GUARD_CHECK, NETWORK_CHECK]
+            .iter()
+            .filter_map(|prefix| name.strip_prefix(prefix))
+            .any(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id))
+    })
+}
+
+/// Removes the host checks' test folders in `temp` created before `before`: a check removes
+/// its own, unless its process ended first (killed, or a CLI run shorter than the check).
+fn sweep_check_folders(temp: &Path, before: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Not a link: `file_type` doesn't follow one, and `remove_dir_all` unlinks those inside.
+        if !is_check_folder(&entry.file_name())
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !created_before(&path, before)
+        {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::debug!(error = %e, "command sandbox: a test folder stays"),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "removed test folders of unfinished sandbox checks");
+    }
 }
 
 /// Runs `remove` on `path` unless it, or a folder on the way to it, is a link: the command
@@ -1573,6 +1700,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A moment every file a test made is older than.
+    fn later() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_home_sweep_removes_only_what_a_containers_start_leaves() {
+        let guid = |n: u32| container_name(&format!("{n:08}-0000-0000-0000-000000000000"));
+        let home = scratch().join("home");
+        let packages = home.join(r"AppData\Local\Packages");
+        let make = |name: &str, files: &[&str]| {
+            std::fs::create_dir_all(packages.join(name).join(r"AC\Temp")).unwrap();
+            for file in files {
+                std::fs::write(packages.join(name).join(file), "x").unwrap();
+            }
+        };
+        make(&guid(1), &[]);
+        make(&guid(2), &[r"AC\Temp\__PSScriptPolicyTest_a.b.ps1"]);
+        // Killed before all of it was made.
+        std::fs::create_dir_all(packages.join(guid(3))).unwrap();
+
+        // Nothing is older than this.
+        sweep_container_folders(&home, SystemTime::UNIX_EPOCH);
+        assert_eq!(container_folders(&packages).unwrap().len(), 3);
+        sweep_container_folders(&home, later());
+        assert!(!packages.exists());
+        assert!(home.join(r"AppData\Local").is_dir());
+
+        // Anything else in one, or another name: left whole.
+        make(
+            &guid(4),
+            &[
+                r"AC\Temp\__PSScriptPolicyTest_a.b.ps1",
+                r"AC\Temp\notes.txt",
+            ],
+        );
+        make(&guid(5), &["data.txt"]);
+        make("Contoso.App", &[]);
+        make(&guid(6), &[]);
+        sweep_container_folders(&home, later());
+        let left: Vec<_> = container_folders(&packages).unwrap().into_iter().collect();
+        assert_eq!(left, [OsString::from(guid(4)), OsString::from(guid(5))]);
+        for kept in [
+            guid(4) + r"\AC\Temp\__PSScriptPolicyTest_a.b.ps1",
+            guid(4) + r"\AC\Temp\notes.txt",
+            guid(5) + r"\data.txt",
+            r"Contoso.App\AC\Temp".to_owned(),
+        ] {
+            assert!(packages.join(&kept).exists(), "{kept}");
+        }
+        // A home without any, or that isn't there.
+        sweep_container_folders(&home.join("none"), later());
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn a_home_sweep_follows_no_link() {
+        let base = scratch();
+        let elsewhere = base.join("elsewhere");
+        let target = elsewhere.join(container_name(GUID));
+        std::fs::create_dir_all(target.join(r"AC\Temp")).unwrap();
+        // `Packages`, a container's folder, and `AC` in one.
+        let packages = |home: &str| base.join(home).join(r"AppData\Local\Packages");
+        std::fs::create_dir_all(packages("a").parent().unwrap()).unwrap();
+        junction(&packages("a"), &elsewhere);
+        std::fs::create_dir_all(packages("b")).unwrap();
+        junction(&packages("b").join(container_name(GUID)), &target);
+        let own = packages("c").join(container_name(GUID));
+        std::fs::create_dir_all(&own).unwrap();
+        junction(&own.join("AC"), &target.join("AC"));
+        for home in ["a", "b", "c"] {
+            sweep_container_folders(&base.join(home), later());
+            assert!(target.join(r"AC\Temp").is_dir(), "{home}");
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_check_sweep_removes_only_old_check_folders() {
+        let base = scratch();
+        let names: Vec<String> = [CHECK, GUARD_CHECK, NETWORK_CHECK]
+            .iter()
+            .map(|prefix| {
+                let path = check_folder(prefix);
+                path.file_name().unwrap().to_str().unwrap().to_owned()
+            })
+            .collect();
+        for name in &names {
+            std::fs::create_dir_all(base.join(name).join("ws")).unwrap();
+            std::fs::write(base.join(name).join("secret.txt"), "x").unwrap();
+        }
+        let others = [
+            format!("{CHECK}notes"),
+            format!("my-{CHECK}{GUID}"),
+            format!("{CHECK}{GUID}.bak"),
+        ];
+        for name in &others {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "x").unwrap();
+        let link = base.join(format!("{CHECK}{}", uuid::Uuid::new_v4()));
+        junction(&link, &target);
+
+        sweep_check_folders(&base, SystemTime::UNIX_EPOCH);
+        assert!(names.iter().all(|n| base.join(n).is_dir()));
+        sweep_check_folders(&base, later());
+        assert!(!names.iter().any(|n| base.join(n).exists()));
+        assert!(others.iter().all(|n| base.join(n).is_dir()));
+        assert!(link.exists() && target.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// The command could have made any folder on the way a link elsewhere.
     #[test]
     fn nothing_is_removed_through_a_link() {
@@ -1902,6 +2143,116 @@ mod tests {
         assert_eq!(Mxc.probe(), Probe::Enforced);
         // And git's configuration can be protected.
         assert!(host().unwrap().guard);
+    }
+
+    /// Not a test by itself: the app `live_a_killed_app_leaves_nothing_behind` kills, running
+    /// a proxied command that doesn't end.
+    #[tokio::test]
+    #[ignore = "started by live_a_killed_app_leaves_nothing_behind"]
+    async fn killed_app() {
+        let Some(base_file) = std::env::var_os(KILLED_APP) else {
+            return;
+        };
+        let h = Host::new();
+        std::fs::write(base_file, h.base.to_str().unwrap()).unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        h.run_proxied_for(
+            "Set-Content started.tmp \"$PID $(([Uri]$env:HTTP_PROXY).Port)\"; \
+             Rename-Item started.tmp started.txt; Start-Sleep 300",
+            proxy.local_addr().unwrap().port(),
+            5 * MINUTE,
+        )
+        .await;
+    }
+
+    const KILLED_APP: &str = "OPENGENT_TEST_KILLED_APP";
+
+    /// What a killed app leaves (#146): its command and relay end and Windows removes the
+    /// container's profile; the relay's profiles go when the next process starts a relay,
+    /// and the container's folder in the workspace at the next start.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_a_killed_app_leaves_nothing_behind() {
+        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < MINUTE, "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        /// Killed however the test ends.
+        struct App(std::process::Child);
+        impl Drop for App {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = scratch();
+        let base_file = dir.join("base.txt");
+        let app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "sandbox::mxc::tests::killed_app"])
+            .env(KILLED_APP, &base_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut app = App(app);
+        let id = app.0.id();
+        let mut started = None;
+        wait_until("the command didn't start", || {
+            assert!(app.0.try_wait().unwrap().is_none(), "the app ended early");
+            started = std::fs::read_to_string(&base_file).ok().and_then(|base| {
+                let ws = Path::new(&base).join(r"data\workspaces\chat");
+                let line = std::fs::read_to_string(ws.join("started.txt")).ok()?;
+                Some((PathBuf::from(base), ws, line))
+            });
+            started.is_some()
+        });
+        let (base, ws, line) = started.unwrap();
+        let (command, relay_port) = line.trim().split_once(' ').unwrap();
+        let (command, relay_port): (u32, u16) =
+            (command.parse().unwrap(), relay_port.parse().unwrap());
+        let home = ws.join(".home");
+        let in_home = home.join(r"AppData\Local\Packages");
+        let packages = dirs::data_local_dir().unwrap().join("Packages");
+        let relay_profiles = || {
+            let prefix = format!("{}{id}.", relay::PREFIX);
+            let entries = std::fs::read_dir(&packages).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        assert!(relay::running(command));
+        assert!(relay_profiles() > 0);
+        // Only the command may connect to its relay; anyone sees that its port is taken.
+        let relay_listens = || std::net::TcpListener::bind(("127.0.0.1", relay_port)).is_err();
+        assert!(relay_listens());
+        let containers = container_folders(&in_home).unwrap();
+        assert_eq!(containers.len(), 1);
+
+        app.0.kill().unwrap();
+        app.0.wait().unwrap();
+        wait_until("the command outlived the app", || !relay::running(command));
+        wait_until("the relay outlived the app", || !relay_listens());
+        for name in &containers {
+            wait_until("the container's profile stayed", || {
+                !packages.join(name).exists()
+            });
+        }
+        wait_until("the relay's profiles stayed", || {
+            relay::prune_stale_profiles();
+            relay_profiles() == 0
+        });
+
+        // Nothing but the sweep removes this one.
+        assert_eq!(container_folders(&in_home).unwrap(), containers);
+        Mxc.sweep_homes(&[home], SystemTime::now());
+        assert!(!in_home.exists(), "{:?}", container_folders(&in_home));
+        assert!(ws.join("started.txt").is_file());
+        for dir in [base, dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// A container's start points `TEMP`, `TMP` and `LOCALAPPDATA` at a folder of its own in

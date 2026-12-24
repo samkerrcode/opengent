@@ -151,6 +151,7 @@ impl AppState {
         // Only when alone: a CLI started alongside could be creating a chat right now.
         if process_lock.was_alone() {
             prune_orphaned_workspaces(&native, &db);
+            native.sweep_command_leftovers();
         }
         Ok(Self {
             data_root,

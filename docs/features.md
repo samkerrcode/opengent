@@ -946,6 +946,13 @@ programs with weaker isolation that works by changing the permissions of your fo
 they run, and the app never allows that — such a command is refused, not run another way.
 The SDK's telemetry is turned off for every command.
 
+If the app is killed or crashes while a command runs, Windows ends the command and removes
+its sandbox. What the app couldn't tidy up is removed later: an empty folder in the chat's
+workspace the next time the app or the command line starts with no other copy running, the
+network relay's own profile when a relay next starts, and the sandbox check's test folders
+in your temporary folder at a start more than an hour later. A sandbox folder in a workspace
+that holds other files is left alone.
+
 What this means in practice: programs installed for all users work (Windows' own tools,
 Git, Node.js, Python or .NET installed in `Program Files`), but programs installed only for
 you can't run: those under `AppData` (per-user Python, `AppData\Roaming\npm` global npm

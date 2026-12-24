@@ -52,24 +52,23 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcess, ResumeThread, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, OpenProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
 };
 
 use super::super::peer;
 
 /// Profile names: this prefix, the owning process's id, and a random part. Lowercase, as
 /// Windows names the profile's folder.
-const PREFIX: &str = "opengent.commandrelay.";
+pub(super) const PREFIX: &str = "opengent.commandrelay.";
 /// How long the relay has to start listening (PowerShell takes most of a second).
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a spare relay waits to be claimed before it's discarded.
@@ -380,7 +379,9 @@ fn container_folder(sid: &str) -> Result<PathBuf, String> {
 }
 
 /// Starts PowerShell running `script` in the AppContainer `sid` (no capabilities), in a
-/// kill-on-close job; returns the job, the process and its id.
+/// kill-on-close job; returns the job, the process and its id. Windows creates it in the job
+/// (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): put there afterwards, a relay whose app was killed in
+/// between would stay, suspended, for good (#146).
 fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHandle, u32), String> {
     let fail = |e: windows::core::Error| format!("its network relay couldn't start ({e})");
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -411,11 +412,12 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
             AppContainerSid: sid.0,
             ..Default::default()
         };
+        let jobs = [HANDLE(job.as_raw_handle())];
         let mut size = 0usize;
-        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+        let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
         let mut buffer = vec![0u8; size];
         let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
-        InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).map_err(fail)?;
+        InitializeProcThreadAttributeList(Some(list), 2, None, &mut size).map_err(fail)?;
         let started = (|| {
             UpdateProcThreadAttribute(
                 list,
@@ -423,6 +425,15 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
                 Some((&raw mut capabilities).cast()),
                 size_of::<SECURITY_CAPABILITIES>(),
+                None,
+                None,
+            )?;
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                Some(jobs.as_ptr().cast()),
+                size_of_val(&jobs),
                 None,
                 None,
             )?;
@@ -436,7 +447,7 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
                 None,
                 None,
                 false,
-                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                 None,
                 PCWSTR::null(),
                 &startup.StartupInfo,
@@ -447,33 +458,14 @@ fn spawn_in_container(script: &str, sid: &Sid) -> Result<(OwnedHandle, OwnedHand
         DeleteProcThreadAttributeList(list);
         let info = started.map_err(fail)?;
         let process = OwnedHandle::from_raw_handle(info.hProcess.0);
-        let thread = OwnedHandle::from_raw_handle(info.hThread.0);
-        // In the job before it runs a single instruction; if it can't be, or won't resume,
-        // it's ended while still suspended rather than left behind.
-        let resumed =
-            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process.as_raw_handle()))
-                .and_then(|()| match ResumeThread(HANDLE(thread.as_raw_handle())) {
-                    u32::MAX => Err(windows::core::Error::from_thread()),
-                    _ => Ok(()),
-                });
-        if let Err(e) = resumed {
-            // Ending another process is asynchronous: wait, as `Relay`'s drop does, so the
-            // profile isn't deleted under it.
-            match TerminateProcess(HANDLE(process.as_raw_handle()), 1) {
-                Ok(()) => {
-                    let _ = WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000);
-                }
-                Err(e) => tracing::warn!(error = %e, "a command relay couldn't be ended"),
-            }
-            return Err(fail(e));
-        }
+        drop(OwnedHandle::from_raw_handle(info.hThread.0));
         Ok((job, process, info.dwProcessId))
     }
 }
 
 /// Deletes the relay profiles of processes that are no longer running (left behind by a
 /// crash). Profiles of running processes, this one's included, are theirs.
-fn prune_stale_profiles() {
+pub(super) fn prune_stale_profiles() {
     let Some(packages) = dirs::data_local_dir().map(|d| d.join("Packages")) else {
         return;
     };
@@ -498,7 +490,7 @@ fn prune_stale_profiles() {
     }
 }
 
-fn running(pid: u32) -> bool {
+pub(super) fn running(pid: u32) -> bool {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;

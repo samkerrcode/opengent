@@ -34,6 +34,10 @@ under *Unreleased*.
   seconds after the command ends (#112).
 - **Commands**: a request to a site whose addresses don't respond now fails after at most 20
   seconds of trying to connect, instead of up to 40 (#170).
+- **Commands**: on Windows, the app no longer leaves things behind when it's killed or
+  crashes during a command: a suspended PowerShell process, and folders in the chat's
+  workspace and the temporary folder. Short `opengent run` calls left some of those folders
+  too. Existing folders are removed at a later start (#146).
 
 ### Security
 
