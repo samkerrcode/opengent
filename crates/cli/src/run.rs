@@ -158,6 +158,9 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
     let native = Arc::new(NativeTools::new(root));
     // Rather than on the async worker that first builds the tool catalog.
     native.warm_sandbox();
+    if lock.was_alone() {
+        native.sweep_command_leftovers();
+    }
     Ok(Session {
         services: RunServices {
             db,
