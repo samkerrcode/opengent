@@ -29,6 +29,8 @@ under *Unreleased*.
 - **Commands**: a process that detaches itself from its command no longer keeps a thread and
   a pipe of the app in use for as long as it runs. The app stops reading its output about two
   seconds after the command ends (#112).
+- **Commands**: a request to a site whose addresses don't respond now fails after at most 20
+  seconds of trying to connect, instead of up to 40 (#170).
 
 ### Security
 
