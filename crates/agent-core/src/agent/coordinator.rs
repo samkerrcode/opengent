@@ -1559,6 +1559,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_call_is_refused_and_the_next_one_still_runs() {
+        let call = |id: &str, arguments: String| ProviderEvent::ToolCall {
+            id: id.into(),
+            name: "fs__read".into(),
+            arguments,
+        };
+        let first = vec![
+            // Whitespace alone would otherwise pass for "no arguments".
+            call("big", " ".repeat(MAX_TOOL_ARG_BYTES + 1)),
+            call("ok", "{}".into()),
+            ProviderEvent::Done(StopReason::ToolUse),
+        ];
+        let done = vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (req, _) = scripted_tool_run(vec![first, done], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let results: Vec<_> = collect(rx)
+            .await
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                RunEventPayload::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                    ..
+                } => Some((call_id, content.to_string(), is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!((results[0].0.as_str(), results[0].2), ("big", true));
+        assert!(results[0].1.contains("too large"), "{}", results[0].1);
+        assert_eq!((results[1].0.as_str(), results[1].2), ("ok", false));
+    }
+
+    #[tokio::test]
     async fn a_cut_off_step_without_calls_keeps_max_tokens() {
         let cut = vec![
             ProviderEvent::TextDelta("partial".into()),

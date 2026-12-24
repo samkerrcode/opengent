@@ -21,9 +21,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_object, extract_error_message, is_chat_model, map_transport, own_opaque as opaque_of,
-    pump_sse, push_arguments, push_bounded, read_json, send_checked, spawn_stream, status_error,
-    str_at, CallIds, StreamEnd,
+    arguments_object, extract_error_message, finish_arguments, is_chat_model, map_transport,
+    own_opaque as opaque_of, pump_sse, push_bounded, read_json, send_checked, spawn_stream,
+    status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
 };
 use super::sse::SseEvent;
 use super::{
@@ -541,12 +541,15 @@ struct StreamState {
     closed: HashSet<u64>,
     /// Every call id emitted so far, across connections — ids must stay unique per turn.
     call_ids: CallIds,
+    /// Spans connections too: calls already emitted are still held by the run.
+    arguments: ArgumentBudget,
     usage: Option<Usage>,
     status: Option<String>,
     interaction_id: Option<String>,
     last_event_id: Option<String>,
     continuation: Option<String>,
-    /// The server sent an `error` event: the stream must not be resumed or retried.
+    /// The server sent an `error` event, or calls too large to collect: the stream must not
+    /// be resumed or retried.
     failed: bool,
 }
 
@@ -579,8 +582,12 @@ impl StreamState {
             }
             // Steps that already stopped are replays from a resumed connection.
             _ if self.closed.contains(&index) && kind.starts_with("step.") => {}
-            "step.start" => self.start(index, v.get("step").unwrap_or(&Value::Null), out),
-            "step.delta" => self.delta(index, v.get("delta").unwrap_or(&Value::Null), out),
+            "step.start" => self
+                .start(index, v.get("step").unwrap_or(&Value::Null), out)
+                .inspect_err(|_| self.failed = true)?,
+            "step.delta" => self
+                .delta(index, v.get("delta").unwrap_or(&Value::Null), out)
+                .inspect_err(|_| self.failed = true)?,
             "step.stop" => {
                 if self.closed.len() < MAX_CLOSED_STEPS {
                     self.closed.insert(index);
@@ -612,10 +619,10 @@ impl StreamState {
         Ok(())
     }
 
-    fn start(&mut self, index: u64, step: &Value, out: &mut Vec<ProviderEvent>) {
+    fn start(&mut self, index: u64, step: &Value, out: &mut Vec<ProviderEvent>) -> Result<()> {
         // A resumed stream may redeliver the start of a step still open.
         if self.open.len() >= MAX_OPEN_STEPS || self.open.contains_key(&index) {
-            return;
+            return Ok(());
         }
         // `step.start` already carries content: the first text chunk, the first summary
         // item, or a call's id/name/arguments.
@@ -641,9 +648,9 @@ impl StreamState {
                 let mut arguments = String::new();
                 match step.get("arguments") {
                     Some(a @ Value::Object(o)) if !o.is_empty() => {
-                        push_arguments(&mut arguments, &a.to_string())
+                        self.arguments.push(&mut arguments, &a.to_string())?
                     }
-                    Some(Value::String(s)) => push_arguments(&mut arguments, s),
+                    Some(Value::String(s)) => self.arguments.push(&mut arguments, s)?,
                     _ => {}
                 }
                 OpenStep::Call {
@@ -667,9 +674,10 @@ impl StreamState {
             _ => OpenStep::Other,
         };
         self.open.insert(index, open);
+        Ok(())
     }
 
-    fn delta(&mut self, index: u64, delta: &Value, out: &mut Vec<ProviderEvent>) {
+    fn delta(&mut self, index: u64, delta: &Value, out: &mut Vec<ProviderEvent>) -> Result<()> {
         let kind = str_at(delta, "type");
         match (self.open.get_mut(&index), kind) {
             (
@@ -700,7 +708,7 @@ impl StreamState {
                 }),
                 "arguments_delta",
             ) => {
-                push_arguments(arguments, str_at(delta, "arguments"));
+                self.arguments.push(arguments, str_at(delta, "arguments"))?;
                 if id.is_empty() {
                     *id = str_at(delta, "id").to_owned();
                 }
@@ -716,6 +724,7 @@ impl StreamState {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn close(&mut self, step: OpenStep, out: &mut Vec<ProviderEvent>) {
@@ -776,11 +785,7 @@ impl StreamState {
                 out.push(ProviderEvent::ToolCall {
                     id,
                     name,
-                    arguments: if arguments.trim().is_empty() {
-                        "{}".into()
-                    } else {
-                        arguments
-                    },
+                    arguments: finish_arguments(arguments),
                 });
             }
             OpenStep::Output | OpenStep::Other => {}

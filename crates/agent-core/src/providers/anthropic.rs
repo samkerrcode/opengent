@@ -40,9 +40,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_object, extract_error_message, map_transport, own_opaque as opaque_of, pump_sse,
-    push_arguments, push_bounded, read_json, secret_header, send_checked, spawn_stream,
-    status_error, str_at, CallIds, StreamEnd,
+    arguments_object, extract_error_message, finish_arguments, map_transport,
+    own_opaque as opaque_of, pump_sse, push_bounded, read_json, secret_header, send_checked,
+    spawn_stream, status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
 };
 use super::sse::SseEvent;
 use super::{
@@ -481,6 +481,7 @@ enum OpenBlock {
 struct StreamState {
     open: BTreeMap<u64, OpenBlock>,
     call_ids: CallIds,
+    arguments: ArgumentBudget,
     usage: Option<Usage>,
     stop_reason: Option<String>,
     /// `stop_details.explanation`, carried by a `refusal` stop.
@@ -525,7 +526,9 @@ impl StreamState {
             "content_block_start" => {
                 self.start(index, v.get("content_block").unwrap_or(&Value::Null), out)
             }
-            "content_block_delta" => self.delta(index, v.get("delta").unwrap_or(&Value::Null), out),
+            "content_block_delta" => {
+                self.delta(index, v.get("delta").unwrap_or(&Value::Null), out)?
+            }
             "content_block_stop" => {
                 if let Some(block) = self.open.remove(&index) {
                     self.close(block, out);
@@ -599,7 +602,7 @@ impl StreamState {
         self.open.insert(index, open);
     }
 
-    fn delta(&mut self, index: u64, delta: &Value, out: &mut Vec<ProviderEvent>) {
+    fn delta(&mut self, index: u64, delta: &Value, out: &mut Vec<ProviderEvent>) -> Result<()> {
         match (self.open.get_mut(&index), str_at(delta, "type")) {
             (Some(OpenBlock::Text) | None, "text_delta") => {
                 let text = str_at(delta, "text");
@@ -621,10 +624,12 @@ impl StreamState {
                 );
             }
             (Some(OpenBlock::Call { arguments, .. }), "input_json_delta") => {
-                push_arguments(arguments, str_at(delta, "partial_json"));
+                self.arguments
+                    .push(arguments, str_at(delta, "partial_json"))?;
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn close(&mut self, block: OpenBlock, out: &mut Vec<ProviderEvent>) {
@@ -676,11 +681,7 @@ impl StreamState {
                 out.push(ProviderEvent::ToolCall {
                     id: self.call_ids.unique(id),
                     name,
-                    arguments: if arguments.trim().is_empty() {
-                        "{}".into()
-                    } else {
-                        arguments
-                    },
+                    arguments: finish_arguments(arguments),
                 });
             }
             OpenBlock::Text | OpenBlock::Other => {}

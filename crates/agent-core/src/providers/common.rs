@@ -21,6 +21,9 @@ use crate::{Error, Result};
 /// runs into: a full canvas fits even with every byte escaped as `\u00XX`, and so does ordinary
 /// text at `write_file`'s limit.
 pub const MAX_TOOL_ARG_BYTES: usize = 3 * 1024 * 1024 + 64 * 1024;
+/// Most bytes all calls of one response may take together (`ArgumentBudget`): far more than a
+/// model writes in one response, so past it the stream is a runaway and fails.
+const MAX_RESPONSE_ARG_BYTES: usize = 16 * 1024 * 1024;
 /// Error bodies are only mined for a message; never buffer more than this.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Model listings can be large (aggregators list hundreds of models) but not unbounded.
@@ -239,16 +242,58 @@ pub fn push_bounded(buf: &mut String, s: &str, limit: usize) {
 
 /// Appends streamed tool-call arguments. Past `MAX_TOOL_ARG_BYTES` the rest is dropped, but
 /// `buf` is left a few bytes over the limit, which is how `arguments_too_large` knows.
-pub fn push_arguments(buf: &mut String, s: &str) {
+fn push_arguments(buf: &mut String, s: &str) {
     if !arguments_too_large(buf) {
         // Four spare bytes: a character that doesn't fit may leave up to three unused.
         push_bounded(buf, s, MAX_TOOL_ARG_BYTES + 4);
     }
 }
 
-/// Whether arguments collected with `push_arguments` went over the limit (and were cut off).
+/// Whether arguments collected by `ArgumentBudget` went over a call's limit (and were cut off).
 pub fn arguments_too_large(arguments: &str) -> bool {
     arguments.len() > MAX_TOOL_ARG_BYTES
+}
+
+/// Collects the arguments of one response's tool calls. A call over its own limit is cut
+/// (`arguments_too_large`) and the model is told; the response fails once its calls, finished
+/// ones included, hold more than `MAX_RESPONSE_ARG_BYTES`.
+#[derive(Debug, Default)]
+pub struct ArgumentBudget {
+    used: usize,
+}
+
+impl ArgumentBudget {
+    /// Appends a streamed piece to a call's arguments.
+    pub fn push(&mut self, buf: &mut String, s: &str) -> Result<()> {
+        let before = buf.len();
+        push_arguments(buf, s);
+        self.used += buf.len() - before;
+        if self.used > MAX_RESPONSE_ARG_BYTES {
+            return Err(Error::Provider(format!(
+                "the model's tool calls were too large (over {} MB of arguments in one response)",
+                MAX_RESPONSE_ARG_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Replaces a call's arguments with `s`, for servers that send them whole.
+    pub fn replace(&mut self, buf: &mut String, s: &str) -> Result<()> {
+        self.used = self.used.saturating_sub(buf.len());
+        buf.clear();
+        self.push(buf, s)
+    }
+}
+
+/// A finished call's arguments: `{}` when the model sent none. Oversized ones stay as they
+/// are, even if all that was kept is whitespace, so the call is refused and not run without
+/// arguments.
+pub fn finish_arguments(arguments: String) -> String {
+    if !arguments_too_large(&arguments) && arguments.trim().is_empty() {
+        "{}".into()
+    } else {
+        arguments
+    }
 }
 
 /// The payload of an opaque block produced by the adapter of `family`.
@@ -428,6 +473,49 @@ mod tests {
                 assert!(s.len() <= MAX_TOOL_ARG_BYTES + 4);
             }
         }
+    }
+
+    #[test]
+    fn a_call_has_room_for_the_built_in_tools_limits() {
+        // Every byte of a canvas may be escaped as `\u00XX`.
+        const { assert!(MAX_TOOL_ARG_BYTES > crate::artifacts::canvas::MAX_HTML_BYTES * 6) };
+        // Ordinary text grows by far less than half.
+        const { assert!(MAX_TOOL_ARG_BYTES > crate::native::files::MAX_WRITE_BYTES * 3 / 2) };
+    }
+
+    #[test]
+    fn a_response_has_one_budget_for_all_its_calls() {
+        let full = "a".repeat(MAX_TOOL_ARG_BYTES);
+        let mut budget = ArgumentBudget::default();
+        // Arguments streamed and then sent whole count once.
+        let mut call = String::new();
+        for _ in 0..10 {
+            budget.replace(&mut call, &full).unwrap();
+        }
+        assert_eq!(budget.used, MAX_TOOL_ARG_BYTES);
+        // What a call over its own limit drops doesn't count.
+        for _ in 0..10 {
+            budget.push(&mut call, &full).unwrap();
+        }
+        assert!(arguments_too_large(&call));
+        assert_eq!(budget.used, call.len());
+        // Calls already finished still count.
+        let fits = (MAX_RESPONSE_ARG_BYTES - budget.used) / MAX_TOOL_ARG_BYTES;
+        for _ in 0..fits {
+            budget.push(&mut String::new(), &full).unwrap();
+        }
+        let err = budget.push(&mut String::new(), &full).unwrap_err();
+        assert!(err.to_string().contains("over 16 MB"), "{err}");
+    }
+
+    #[test]
+    fn only_missing_arguments_become_an_empty_object() {
+        assert_eq!(finish_arguments(String::new()), "{}");
+        assert_eq!(finish_arguments(" \n".into()), "{}");
+        assert_eq!(finish_arguments("{\"a\":1}".into()), "{\"a\":1}");
+        let mut cut = String::new();
+        push_arguments(&mut cut, &" ".repeat(MAX_TOOL_ARG_BYTES + 1));
+        assert!(arguments_too_large(&finish_arguments(cut)));
     }
 
     #[test]

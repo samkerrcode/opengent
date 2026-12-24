@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::{
     arguments_string, extract_error_message, map_transport, normalize_call_ids, pump_sse,
-    push_arguments, read_json, request_timeout, send_checked, spawn_stream, status_error,
+    read_json, request_timeout, send_checked, spawn_stream, status_error, ArgumentBudget,
     PartialCall, StreamEnd,
 };
 use super::{
@@ -500,12 +500,16 @@ impl OpenAiCompatProvider {
 }
 
 /// A hostile or buggy server could stream a huge `index`; bound it (arguments are bounded by
-/// `push_arguments`).
+/// `ArgumentBudget`).
 const MAX_STREAMED_CALLS: usize = 64;
 
 /// Folds one streamed `tool_calls` fragment into `calls`. Fragments are keyed by `index`;
 /// servers that omit it are handled by treating a new `id` as a new call.
-fn merge_tool_call_delta(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
+fn merge_tool_call_delta(
+    calls: &mut Vec<PartialCall>,
+    budget: &mut ArgumentBudget,
+    d: ToolCallDelta,
+) -> Result<()> {
     let idx = d.index.unwrap_or_else(|| {
         let new_id = d.id.as_deref().filter(|s| !s.is_empty());
         match (new_id, calls.last()) {
@@ -515,7 +519,7 @@ fn merge_tool_call_delta(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
         }
     });
     if idx >= MAX_STREAMED_CALLS {
-        return;
+        return Ok(());
     }
     if calls.len() <= idx {
         calls.resize_with(idx + 1, PartialCall::default);
@@ -534,16 +538,16 @@ fn merge_tool_call_delta(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
         }
         match f.arguments {
             Some(Value::String(s)) => {
-                push_arguments(&mut call.arguments, &s);
+                budget.push(&mut call.arguments, &s)?;
             }
             // Some servers send the arguments as an object rather than a JSON string.
             Some(v @ Value::Object(_)) => {
-                call.arguments.clear();
-                push_arguments(&mut call.arguments, &v.to_string());
+                budget.replace(&mut call.arguments, &v.to_string())?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -649,6 +653,7 @@ async fn run_stream(
     let mut finish: Option<StopReason> = None;
     let mut saw_done = false;
     let mut calls: Vec<PartialCall> = Vec::new();
+    let mut budget = ArgumentBudget::default();
 
     let end = pump_sse(resp, config.idle_timeout, &cancel, tx, |ev, out| {
         if ev.data.trim() == "[DONE]" {
@@ -672,7 +677,7 @@ async fn run_stream(
                 out.push(ProviderEvent::TextDelta(text));
             }
             for d in choice.delta.tool_calls.into_iter().flatten() {
-                merge_tool_call_delta(&mut calls, d);
+                merge_tool_call_delta(&mut calls, &mut budget, d)?;
             }
             if let Some(reason) = choice.finish_reason {
                 finish = Some(match reason.as_str() {
@@ -880,19 +885,23 @@ mod tests {
         assert!(plain.get("tools").is_none());
     }
 
+    fn merge(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
+        merge_tool_call_delta(calls, &mut ArgumentBudget::default(), d).unwrap();
+    }
+
     #[test]
     fn tool_call_fragments_merge_by_index_and_by_id() {
         let d = |v: Value| serde_json::from_value::<ToolCallDelta>(v).unwrap();
         let mut calls = Vec::new();
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"index":0,"id":"a","function":{"name":"x","arguments":"{\"p\":"}})),
         );
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"index":1,"id":"b","function":{"name":"y","arguments":"{}"}})),
         );
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"index":0,"function":{"arguments":"1}"}})),
         );
@@ -903,12 +912,12 @@ mod tests {
 
         // No index: a new id starts a new call; fragments without id extend the last one.
         let mut calls = Vec::new();
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"id":"a","function":{"name":"x","arguments":{"k":1}}})),
         );
-        merge_tool_call_delta(&mut calls, d(json!({"id":"b","function":{"name":"y"}})));
-        merge_tool_call_delta(&mut calls, d(json!({"function":{"arguments":"{}"}})));
+        merge(&mut calls, d(json!({"id":"b","function":{"name":"y"}})));
+        merge(&mut calls, d(json!({"function":{"arguments":"{}"}})));
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments, r#"{"k":1}"#);
         assert_eq!(calls[1].arguments, "{}");
@@ -919,12 +928,12 @@ mod tests {
         let d = |v: Value| serde_json::from_value::<ToolCallDelta>(v).unwrap();
         let mut calls = Vec::new();
         // A huge index must not allocate.
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"index": 4_000_000_000usize, "id": "x"})),
         );
         assert!(calls.is_empty());
-        merge_tool_call_delta(
+        merge(
             &mut calls,
             d(json!({"index": 0, "function": {"arguments": "y".repeat(MAX_TOOL_ARG_BYTES + 100)}})),
         );

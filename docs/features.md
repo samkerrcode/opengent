@@ -1562,7 +1562,8 @@ for the current chat or agent only — never to the global defaults.
 tool. Calls with malformed arguments are rejected before you are asked.
 
 **Limits.** An unanswered approval is denied automatically after 15 minutes. A call whose
-arguments take more than about 3 MB isn't run; the model is told they were too large.
+arguments take more than about 3 MB isn't run; the model is told they were too large. A
+response whose calls together take more than 16 MB is stopped with an error.
 
 ### Tool loading
 

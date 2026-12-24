@@ -1,5 +1,6 @@
-//! Every adapter must deliver the arguments of a canvas at its size limit whole (#261), however
-//! much JSON escaping adds to them.
+//! What every adapter must do with large tool-call arguments: deliver a canvas at its size limit
+//! whole, however much JSON escaping adds to it (#261), keep a call over the limit recognizable
+//! without losing the calls after it, and fail a response whose calls add up to too much.
 
 mod common;
 
@@ -7,41 +8,31 @@ use std::time::Duration;
 
 use agent_core::domain::{Message, Role};
 use agent_core::providers::anthropic::{AnthropicConfig, AnthropicProvider};
+use agent_core::providers::common::{arguments_too_large, MAX_TOOL_ARG_BYTES};
 use agent_core::providers::gemini::{GeminiConfig, GeminiProvider};
 use agent_core::providers::openai::{OpenAiConfig, OpenAiProvider};
 use agent_core::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use agent_core::providers::{CompletionRequest, ModelProvider};
 use serde_json::{json, Value};
 
-/// The largest canvas, a good part of it quotes and newlines.
-fn canvas() -> Value {
-    let html: String = "<p id=\"a\">\n\t"
-        .chars()
-        .cycle()
-        .take(512 * 1024)
-        .collect();
-    json!({ "title": "Big", "html": html })
+/// The largest canvas at its largest: each byte takes six in JSON (`\u0001`).
+fn canvas() -> String {
+    json!({ "title": "Big", "html": "\u{1}".repeat(512 * 1024) }).to_string()
 }
 
-/// The arguments' JSON text in pieces, as a server streams it.
-fn pieces() -> Vec<String> {
-    let text = canvas().to_string();
-    let bytes = text.as_bytes().chunks(16 * 1024);
-    bytes
-        .map(|c| String::from_utf8(c.to_vec()).unwrap())
-        .collect()
+/// A call's arguments in pieces, as a server streams them.
+fn pieces(arguments: &str) -> impl Iterator<Item = &str> {
+    let bytes = arguments.as_bytes().chunks(64 * 1024);
+    bytes.map(|c| std::str::from_utf8(c).unwrap())
 }
 
-fn sse(events: Vec<Value>) -> &'static [u8] {
-    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
-    Box::leak(body.into_boxed_str()).as_bytes()
-}
-
-async fn delivers_the_canvas(
+async fn collect(
     events: Vec<Value>,
-    provider: impl FnOnce(String) -> Box<dyn ModelProvider>,
-) {
-    let server = common::serve_once("200 OK", sse(events), 64 * 1024, Duration::ZERO).await;
+    provider: fn(String) -> Box<dyn ModelProvider>,
+) -> common::Collected {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let body = Box::leak(body.into_boxed_str()).as_bytes();
+    let server = common::serve_once("200 OK", body, 64 * 1024, Duration::ZERO).await;
     let request = CompletionRequest {
         model: "m".into(),
         system: None,
@@ -49,108 +40,149 @@ async fn delivers_the_canvas(
         max_output_tokens: None,
         tools: Vec::new(),
     };
-    let got = common::collect(&*provider(format!("{}/v1", server.origin)), &request).await;
+    common::collect(&*provider(format!("{}/v1", server.origin)), &request).await
+}
+
+/// `events` is the stream of a response with these calls. `emits_early`: calls are passed on as
+/// they finish, not at the end of the response.
+async fn check(
+    events: fn(&[String]) -> Vec<Value>,
+    provider: fn(String) -> Box<dyn ModelProvider>,
+    emits_early: bool,
+) {
+    let got = collect(events(&[canvas()]), provider).await;
     assert_eq!(got.err, None);
     assert_eq!(got.calls.len(), 1);
-    let arguments: Value = serde_json::from_str(&got.calls[0].2).expect("whole JSON");
-    assert!(arguments == canvas(), "unchanged");
+    assert!(got.calls[0].2 == canvas(), "unchanged");
+
+    // Whitespace, which must not pass for a call without arguments.
+    let oversized = " ".repeat(MAX_TOOL_ARG_BYTES + 1);
+    let got = collect(events(&[oversized, r#"{"a":1}"#.into()]), provider).await;
+    assert_eq!(got.err, None);
+    assert_eq!(got.calls.len(), 2);
+    assert!(arguments_too_large(&got.calls[0].2));
+    assert_eq!(got.calls[1].2, r#"{"a":1}"#);
+
+    // Five full canvases fit in a response, a sixth doesn't.
+    let got = collect(events(&vec![canvas(); 6]), provider).await;
+    let err = got.err.expect("an error");
+    assert!(err.contains("over 16 MB of arguments"), "{err}");
+    assert_eq!(got.done, None);
+    assert_eq!(got.calls.len(), if emits_early { 5 } else { 0 });
 }
 
 #[tokio::test]
 async fn anthropic() {
-    let mut events = vec![
-        json!({ "type": "message_start", "message": {} }),
-        json!({ "type": "content_block_start", "index": 0,
-            "content_block": { "type": "tool_use", "id": "t", "name": "show_canvas", "input": {} } }),
-    ];
-    events.extend(pieces().into_iter().map(|p| {
-        json!({ "type": "content_block_delta", "index": 0,
-            "delta": { "type": "input_json_delta", "partial_json": p } })
-    }));
-    events.push(json!({ "type": "content_block_stop", "index": 0 }));
-    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }));
-    events.push(json!({ "type": "message_stop" }));
-    delivers_the_canvas(events, |url| {
+    fn events(calls: &[String]) -> Vec<Value> {
+        let mut events = vec![json!({ "type": "message_start", "message": {} })];
+        for (i, arguments) in calls.iter().enumerate() {
+            events.push(json!({ "type": "content_block_start", "index": i, "content_block":
+                { "type": "tool_use", "id": format!("t{i}"), "name": "show_canvas", "input": {} } }));
+            events.extend(pieces(arguments).map(|p| {
+                json!({ "type": "content_block_delta", "index": i,
+                    "delta": { "type": "input_json_delta", "partial_json": p } })
+            }));
+            events.push(json!({ "type": "content_block_stop", "index": i }));
+        }
+        events.push(json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }));
+        events.push(json!({ "type": "message_stop" }));
+        events
+    }
+    fn provider(url: String) -> Box<dyn ModelProvider> {
         let mut config = AnthropicConfig::new("a", url);
         config.api_key = Some("k".into());
-        Box::new(AnthropicProvider::new(
-            config,
-            agent_core::http::client().unwrap(),
-        ))
-    })
-    .await;
+        let http = agent_core::http::client().unwrap();
+        Box::new(AnthropicProvider::new(config, http))
+    }
+    check(events, provider, true).await;
 }
 
+/// The failure must also not be taken for a dropped connection, which Gemini's adapter resumes.
 #[tokio::test]
 async fn gemini() {
-    let mut events = vec![json!({ "event_type": "step.start", "index": 0,
-        "step": { "type": "function_call", "id": "c", "name": "show_canvas" } })];
-    events.extend(pieces().into_iter().map(|p| {
-        json!({ "event_type": "step.delta", "index": 0,
-            "delta": { "type": "arguments_delta", "arguments": p } })
-    }));
-    events.push(json!({ "event_type": "step.stop", "index": 0 }));
-    events.push(json!({ "event_type": "interaction.completed",
-        "interaction": { "status": "requires_action" } }));
-    delivers_the_canvas(events, |url| {
+    fn events(calls: &[String]) -> Vec<Value> {
+        let mut events = Vec::new();
+        for (i, arguments) in calls.iter().enumerate() {
+            events.push(json!({ "event_type": "step.start", "index": i,
+                "step": { "type": "function_call", "id": format!("c{i}"), "name": "show_canvas" } }));
+            events.extend(pieces(arguments).map(|p| {
+                json!({ "event_type": "step.delta", "index": i,
+                    "delta": { "type": "arguments_delta", "arguments": p } })
+            }));
+            events.push(json!({ "event_type": "step.stop", "index": i }));
+        }
+        events.push(json!({ "event_type": "interaction.completed",
+            "interaction": { "status": "requires_action" } }));
+        events
+    }
+    fn provider(url: String) -> Box<dyn ModelProvider> {
         let mut config = GeminiConfig::new("g", url);
         config.api_key = Some("k".into());
-        Box::new(GeminiProvider::new(
-            config,
-            agent_core::http::client().unwrap(),
-        ))
-    })
-    .await;
+        let http = agent_core::http::client().unwrap();
+        Box::new(GeminiProvider::new(config, http))
+    }
+    check(events, provider, true).await;
 }
 
-/// The Responses API, which xAI speaks too. The finished item repeats the whole arguments.
+/// The Responses API, which xAI speaks too. The finished item repeats the whole arguments, which
+/// must count once.
 #[tokio::test]
 async fn openai_responses() {
-    let item = |arguments: &str| {
-        json!({ "id": "f", "type": "function_call", "call_id": "c", "name": "show_canvas",
-            "arguments": arguments, "status": "completed" })
-    };
-    let mut events = vec![
-        json!({ "type": "response.output_item.added", "output_index": 0,
-        "item": item("") }),
-    ];
-    events.extend(pieces().into_iter().map(|p| {
-        json!({ "type": "response.function_call_arguments.delta", "output_index": 0, "delta": p })
-    }));
-    events.push(
-        json!({ "type": "response.output_item.done", "output_index": 0,
-        "item": item(&canvas().to_string()) }),
-    );
-    events.push(json!({ "type": "response.completed", "response": { "status": "completed" } }));
-    delivers_the_canvas(events, |url| {
+    fn events(calls: &[String]) -> Vec<Value> {
+        let mut events = Vec::new();
+        for (i, arguments) in calls.iter().enumerate() {
+            let item = |arguments: &str| {
+                json!({ "id": format!("f{i}"), "type": "function_call", "call_id": format!("c{i}"),
+                    "name": "show_canvas", "arguments": arguments, "status": "completed" })
+            };
+            events.push(
+                json!({ "type": "response.output_item.added", "output_index": i,
+                "item": item("") }),
+            );
+            events.extend(pieces(arguments).map(|p| {
+                json!({ "type": "response.function_call_arguments.delta", "output_index": i,
+                    "delta": p })
+            }));
+            events.push(
+                json!({ "type": "response.output_item.done", "output_index": i,
+                "item": item(arguments) }),
+            );
+        }
+        events.push(json!({ "type": "response.completed", "response": { "status": "completed" } }));
+        events
+    }
+    fn provider(url: String) -> Box<dyn ModelProvider> {
         let mut config = OpenAiConfig::new("o", url);
         config.api_key = Some("k".into());
-        Box::new(OpenAiProvider::new(
-            config,
-            agent_core::http::client().unwrap(),
-        ))
-    })
-    .await;
+        let http = agent_core::http::client().unwrap();
+        Box::new(OpenAiProvider::new(config, http))
+    }
+    check(events, provider, true).await;
 }
 
 #[tokio::test]
 async fn openai_compatible() {
-    let chunk = |function: Value| {
-        json!({ "choices": [{ "index": 0, "finish_reason": null,
-            "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": function }] } }] })
-    };
-    let mut events = vec![chunk(json!({ "name": "show_canvas", "arguments": "" }))];
-    events.extend(
-        pieces()
-            .into_iter()
-            .map(|p| chunk(json!({ "arguments": p }))),
-    );
-    events.push(json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }));
-    delivers_the_canvas(events, |url| {
+    fn events(calls: &[String]) -> Vec<Value> {
+        let chunk = |i: usize, function: Value| {
+            json!({ "choices": [{ "index": 0, "finish_reason": null, "delta": { "tool_calls":
+                [{ "index": i, "id": format!("c{i}"), "function": function }] } }] })
+        };
+        let mut events = Vec::new();
+        for (i, arguments) in calls.iter().enumerate() {
+            events.push(chunk(i, json!({ "name": "show_canvas", "arguments": "" })));
+            events.extend(pieces(arguments).map(|p| chunk(i, json!({ "arguments": p }))));
+        }
+        events.push(
+            json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+        );
+        events
+    }
+    fn provider(url: String) -> Box<dyn ModelProvider> {
+        let http = agent_core::http::client().unwrap();
         Box::new(OpenAiCompatProvider::new(
             OpenAiCompatConfig::new("c", url),
-            agent_core::http::client().unwrap(),
+            http,
         ))
-    })
-    .await;
+    }
+    check(events, provider, false).await;
 }
