@@ -856,7 +856,7 @@ Before the first command, the app checks once that the sandbox works: that it bl
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
 read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
-port and to no other, and is told apart from other programs there. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
+port and to no other, nor to a private network address, and is told apart from other programs there. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
 *Unavailable* with the reason, and commands fall back to the opt-in above. If it's there but a
 check fails (a busy Mac can make a test command time out), *Sandbox* shows *Check failed* with
 the reason and commands are refused — they never fall back to running unsandboxed, even with
@@ -936,8 +936,10 @@ commands run sandboxed, with no restart needed. A run that started while the che
 failed has no `run_command`; the next one does. A check that passed holds until the app
 quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
 (see below), with data going both ways, and can reach neither another service on this
-computer (IPv4 or IPv6) nor the internet directly; if not, commands get no network, and the
-reason is logged. And it checks that git's configuration can be protected (see below) in a
+computer (IPv4 or IPv6), nor your router, nor the internet directly; if not, commands get no
+network, and the reason is logged. For the router, the app first connects to it once itself
+(port 80, sending nothing): if it doesn't answer, being refused would prove nothing, so that
+part is skipped, and that is logged. And it checks that git's configuration can be protected (see below) in a
 test repository; if not, a command with a read-write folder that holds a repository is refused
 (grant that folder read-only instead), and the reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while

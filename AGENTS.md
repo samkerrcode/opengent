@@ -95,7 +95,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (`dlsym`, variadic), never by process tree, since detached daemons (Gradle) are the command's too. Windows: only
   the relay's bridge connects, through `peer::connect`, which registers the address first; Windows' connection table
   must also name this process as its holder (another program can connect from a registered address through a
-  `0.0.0.0` bind with `SO_REUSEADDR`). `Seatbelt::probe_network` checks the macOS identification.
+  `0.0.0.0` bind with `SO_REUSEADDR`). `Seatbelt::probe_network` checks the macOS identification,
+  and that a private address is refused with the kernel's EPERM (#168): never connect to the local network from the
+  host on macOS, where 15 and later would ask the user to allow it.
   A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
   Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command
   `Relay` — its own AppContainer profile `opengent.commandrelay.<pid>.<rand>` running a PowerShell TCP listener
@@ -105,7 +107,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   at the relay's port. Once a command has claimed a relay, the next one is started in the
   background (`Relay::claim`; a spare is bound to no proxy until claimed, never reused, and
   dropped after `SPARE_IDLE`). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
-  ports and the internet are refused; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
+  ports, the default gateway and the internet are refused; the gateway (`mxc/gateway.rs`) only when the host itself
+  connects to its port 80, else that part is skipped and logged, #168; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
   which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect
   to a command's listener where the firewall allows its program (#167; documented limit), and lets Windows' DNS client
   resolve any name, so `network_resolves_names` is true for mxc and `NativeTools::commands_network` gives commands

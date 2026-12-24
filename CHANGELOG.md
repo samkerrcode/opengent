@@ -41,6 +41,9 @@ under *Unreleased*.
 - **Commands**: a command's network proxy now takes connections only from that command
   (#171). Before, another program on the computer could find its port while the command ran,
   use the domains it was allowed and cause questions in the chat.
+- **Commands**: before giving commands network, the sandbox check now also makes sure a
+  command can't reach your local network directly (#168). If it can, commands get no network.
+  On Windows, the app makes one connection to your router for this, and sends it nothing.
 
 ## 0.5.0 — 2026-12-20
 

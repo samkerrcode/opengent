@@ -28,8 +28,8 @@
 //!   here: `CreateProcessSecurityEnvironment` (Windows 11 26H2, `mxc-sdk` 1.0.1) rejects a
 //!   proxy without the capability, or with an ingress table, as an invalid argument. The user's `localhost` ports (`SandboxPolicy::local_ports`)
 //!   aren't opened directly: they're reachable through the proxy only. `probe_network`
-//!   checks the relay works and holds (the proxy reached through it, another loopback port
-//!   and the internet not) before any command gets it;
+//!   checks the relay works and holds (the proxy reached through it, another loopback port,
+//!   the local network and the internet not) before any command gets it;
 //! - no clipboard and no input into other windows;
 //! - in read-write granted folders, not git's executable configuration: before each
 //!   command [`repos::Guard`] finds the repositories there and makes their configuration,
@@ -54,12 +54,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mxc_sdk::v1;
 
+mod gateway;
 mod relay;
 mod repos;
 
@@ -105,8 +107,9 @@ impl SandboxBackend for Mxc {
     }
 
     /// Runs a test command with a proxy: through its relay it must reach a listener standing
-    /// in for the proxy, and must reach neither another loopback listener nor the internet
-    /// directly (which proves nothing offline, where it fails anyway).
+    /// in for the proxy, and must reach neither another loopback listener, nor the default
+    /// gateway (tried only when this process can connect to it), nor the internet directly
+    /// (which proves nothing offline, where it fails anyway).
     fn probe_network(&self) -> bool {
         let Ok(support) = host() else {
             return false;
@@ -309,10 +312,10 @@ fn guard_test_run(support: Support) -> Result<(), String> {
     result
 }
 
-/// The network test command: `{OTHER}`, `{OTHER6}` and `{TOKEN}` are filled in; the proxy
-/// is found as every command finds it, in `HTTP_PROXY`. It sends the token and must read
-/// it back. Exit 30: the proxy couldn't be reached through it; 31: the internet could; 32:
-/// another loopback port could.
+/// The network test command: [`network_test_script`] fills in `{OTHER}`, `{OTHER6}`, `{LAN}`
+/// and `{TOKEN}`; the proxy is found as every command finds it, in `HTTP_PROXY`. It sends
+/// the token and must read it back. Exit 30: the proxy couldn't be reached through it; 31:
+/// the internet could; 32: another loopback port could; 33: the local network could.
 const NETWORK_TEST: &str = r#"$ErrorActionPreference = 'Stop'
 function Test-Open($address, $port) {
   try {
@@ -335,8 +338,25 @@ try {
 } catch { exit 30 }
 if (Test-Open ([Net.IPAddress]::Loopback) {OTHER}) { exit 32 }
 if (Test-Open ([Net.IPAddress]::IPv6Loopback) {OTHER6}) { exit 32 }
+{LAN}
 if (Test-Open ([Net.IPAddress]::Parse('1.1.1.1')) 443) { exit 31 }
 exit 0"#;
+
+/// [`NETWORK_TEST`] for these ports. Without a `lan` target that part is left out.
+fn network_test_script(other: u16, other6: u16, lan: Option<SocketAddrV4>, token: &str) -> String {
+    let lan = lan.map_or(String::new(), |lan| {
+        format!(
+            "if (Test-Open ([Net.IPAddress]::Parse('{}')) {}) {{ exit 33 }}",
+            lan.ip(),
+            lan.port()
+        )
+    });
+    NETWORK_TEST
+        .replace("{OTHER6}", &other6.to_string())
+        .replace("{OTHER}", &other.to_string())
+        .replace("{LAN}", &lan)
+        .replace("{TOKEN}", token)
+}
 
 fn network_test_run(support: Support) -> Result<(), String> {
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -362,6 +382,17 @@ fn network_test_run(support: Support) -> Result<(), String> {
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map_or(other_port, |a| a.port());
+    // Refusals look like a device that isn't there, so only one known to answer counts.
+    let lan = match gateway::target() {
+        Ok(target) => Some(target),
+        Err(reason) => {
+            tracing::info!(
+                %reason,
+                "the sandbox's network check skips the local network: nothing there to test with"
+            );
+            None
+        }
+    };
     let token = uuid::Uuid::new_v4().to_string();
     // Stands in for the proxy: accepts one connection for up to a minute, reads its first
     // line (the client half-closes after it) and sends it back.
@@ -399,10 +430,7 @@ fn network_test_run(support: Support) -> Result<(), String> {
             .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
         let ws = std::fs::canonicalize(&base)
             .map_err(|e| format!("its test folder couldn't be found ({e})"))?;
-        let script = NETWORK_TEST
-            .replace("{OTHER6}", &other6_port.to_string())
-            .replace("{OTHER}", &other_port.to_string())
-            .replace("{TOKEN}", &token);
+        let script = network_test_script(other_port, other6_port, lan, &token);
         let mut launch = shell_launch(
             &script,
             &ShellDirs {
@@ -432,6 +460,7 @@ fn network_test_run(support: Support) -> Result<(), String> {
                  limited to their proxy"
                     .into(),
             ),
+            33 => Err("a test command reached the local network without its proxy".into()),
             _ => {
                 tracing::warn!(code, %output, "the sandbox's network test command failed");
                 Err(format!("a test command failed (exit code {code})"))
@@ -1719,6 +1748,46 @@ mod tests {
         assert_eq!(get("HTTPS_PROXY"), "http://127.0.0.1:5000");
         assert_eq!(get("NODE_USE_ENV_PROXY"), "1");
         assert_eq!(get("OTHER"), "http://127.0.0.1:40000");
+    }
+
+    /// The network test command outside the sandbox, with a listener on this computer as the
+    /// local network's device: open, it's reported; without a target, that part is gone.
+    #[test]
+    fn the_network_test_reports_a_reachable_local_network() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listen = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            (l, port)
+        };
+        let (proxy, proxy_port) = listen();
+        let echo = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(line.as_bytes()).unwrap();
+        });
+        let (_device, device_port) = listen();
+        let device = SocketAddrV4::new(Ipv4Addr::LOCALHOST, device_port);
+        // Nothing listens on port 1, the other loopback service's here.
+        let script = network_test_script(1, 1, Some(device), "token");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(33), "{out:?}");
+        echo.join().unwrap();
+
+        let without = network_test_script(1, 2, None, "token");
+        assert!(
+            !without.contains("exit 33") && !without.contains("{LAN}"),
+            "{without}"
+        );
     }
 
     #[test]
