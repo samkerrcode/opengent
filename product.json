@@ -1,11 +1,11 @@
 {
-  "$comment": "Single source of product identity. displayName may change freely; copyright must match the line in LICENSE-MIT and NOTICE; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration. gitEmail is the committer address of commits made by commands (with displayName as the name): never a real person's address.",
+  "$comment": "Single source of product identity. displayName may change freely; copyright must match the line in LICENSE-MIT and NOTICE; slug, dataDirName and identifier are stable technical identities and renaming them requires a migration. gitEmail is the committer address of commits made by commands (with displayName as the name): the noreply address of the project's GitHub bot account, never a real person's address.",
   "displayName": "OpenGent",
   "slug": "opengent",
   "dataDirName": ".opengent",
   "identifier": "dev.opengent.desktop",
   "version": "0.5.0",
   "description": "Model-agnostic desktop agent workbench",
-  "gitEmail": "opengent@noreply.invalid",
+  "gitEmail": "372967604+opengent-bot@users.noreply.github.com",
   "copyright": "Copyright (c) 2026 Sam Kerr and the OpenGent contributors"
 }

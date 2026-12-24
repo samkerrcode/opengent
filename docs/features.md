@@ -784,9 +784,11 @@ commands under the same stored switch and permissions, and can't turn the switch
 
 **Git commits.** Commands see none of your git settings, so the app gives git an identity,
 and commits work without the model setting one. By default, commits a command makes (and
-its rebases, merges and tags) list OpenGent as their *committer* (`opengent@noreply.invalid`,
-an address that can never reach anyone), so you can tell them apart: `git log --format='%an
-/ %cn'` shows both names, and GitHub shows *authored by … committed by …*. This is
+its rebases, merges and tags) list OpenGent as their *committer*
+(`372967604+opengent-bot@users.noreply.github.com`, the no-reply address of the project's
+GitHub account [opengent-bot](https://github.com/opengent-bot)), so you can tell them apart:
+`git log --format='%an / %cn'` shows both names, and GitHub links the committer to that
+account. The account has no access to your repositories; only its address is used. This is
 attribution, not proof of where a commit came from: like any git identity, a command can
 set another. Its *author* is the
 `user.name` and `user.email` the repository's own configuration sets, if it sets them;
