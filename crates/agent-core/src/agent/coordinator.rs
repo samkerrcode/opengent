@@ -11,6 +11,7 @@ use crate::domain::{
     ApprovalDecision, ChatId, ContentBlock, Message, Role, RunEvent, RunEventPayload, RunId,
     RunPhase, StopReason, ToolCallInfo, ToolCallStatus, ToolPolicy,
 };
+use crate::providers::common::{arguments_too_large, MAX_TOOL_ARG_BYTES};
 use crate::providers::{opaque_within_limit, CompletionRequest, ModelProvider, ProviderEvent};
 use crate::{Error, Result};
 
@@ -20,6 +21,9 @@ use super::{EmitterConfig, RunEmitter, ToolHost};
 
 /// Maximum tool calls executed from a single model turn; extra calls get an error result.
 const MAX_CALLS_PER_STEP: usize = 16;
+/// How much of arguments over `MAX_TOOL_ARG_BYTES` is kept: enough to recognize the call. The
+/// rest is useless (it's cut off mid-JSON) and would be stored and replayed on every step.
+const OVERSIZED_ARGS_KEPT_CHARS: usize = 1_000;
 /// How long a tool call may wait for the user's approval before it is auto-denied. Bounds
 /// the run slot a stalled prompt holds (e.g. when the webview is closed mid-approval).
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -257,6 +261,8 @@ struct Step {
     /// (thought signatures, reasoning items) to the content around it.
     blocks: Vec<ContentBlock>,
     calls: Vec<ToolCallInfo>,
+    /// Ids of calls whose arguments went over the size limit; they are never run.
+    oversized: HashSet<String>,
     stop_reason: StopReason,
 }
 
@@ -316,6 +322,7 @@ async fn stream_step<S: RunSink>(
     let mut step = Step {
         blocks: Vec::new(),
         calls: Vec::new(),
+        oversized: HashSet::new(),
         stop_reason: StopReason::EndTurn,
     };
     let mut produced = false;
@@ -360,8 +367,15 @@ async fn stream_step<S: RunSink>(
                 Some(ProviderEvent::Usage(usage)) => emitter.emit(RunEventPayload::Usage { usage }),
                 Some(ProviderEvent::ToolCall { id, name, arguments }) => {
                     produced = true;
-                    let arguments = serde_json::from_str::<Value>(&arguments)
-                        .unwrap_or(Value::String(arguments));
+                    let arguments = if arguments_too_large(&arguments) {
+                        step.oversized.insert(id.clone());
+                        let kept: String =
+                            arguments.chars().take(OVERSIZED_ARGS_KEPT_CHARS).collect();
+                        Value::String(format!("{kept}… [too large, cut off]"))
+                    } else {
+                        serde_json::from_str::<Value>(&arguments)
+                            .unwrap_or(Value::String(arguments))
+                    };
                     step.blocks.push(ContentBlock::ToolCall {
                         id: id.clone(),
                         name: name.clone(),
@@ -666,6 +680,16 @@ async fn run_loop<S: RunSink>(
                 .find(|(name, arguments, _)| *name == call.name && *arguments == call.arguments)
                 .map(|(_, _, content)| content.clone());
             let end = match earlier {
+                _ if step.oversized.contains(&call.id) => CallEnd::Emit {
+                    content: serde_json::json!([{ "type": "text", "text": format!(
+                        "Tool `{}` was not run: its arguments are too large (over {} MB). \
+                         Send less in one call.",
+                        call.name,
+                        MAX_TOOL_ARG_BYTES / (1024 * 1024)
+                    )}]),
+                    is_error: true,
+                    status: ToolCallStatus::Failed,
+                },
                 Some(content) => CallEnd::Refused { content },
                 None => {
                     execute_call(
@@ -1532,6 +1556,46 @@ mod tests {
             e.payload,
             RunEventPayload::ToolCall { .. } | RunEventPayload::ToolResult { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_call_is_refused_and_the_next_one_still_runs() {
+        let call = |id: &str, arguments: String| ProviderEvent::ToolCall {
+            id: id.into(),
+            name: "fs__read".into(),
+            arguments,
+        };
+        let first = vec![
+            // Whitespace alone would otherwise pass for "no arguments".
+            call("big", " ".repeat(MAX_TOOL_ARG_BYTES + 1)),
+            call("ok", "{}".into()),
+            ProviderEvent::Done(StopReason::ToolUse),
+        ];
+        let done = vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (req, _) = scripted_tool_run(vec![first, done], 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let results: Vec<_> = collect(rx)
+            .await
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                RunEventPayload::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                    ..
+                } => Some((call_id, content.to_string(), is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!((results[0].0.as_str(), results[0].2), ("big", true));
+        assert!(results[0].1.contains("too large"), "{}", results[0].1);
+        assert_eq!((results[1].0.as_str(), results[1].2), ("ok", false));
     }
 
     #[tokio::test]

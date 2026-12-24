@@ -34,6 +34,9 @@ under *Unreleased*.
   seconds after the command ends (#112).
 - **Commands**: a request to a site whose addresses don't respond now fails after at most 20
   seconds of trying to connect, instead of up to 40 (#170).
+- **Tools**: canvases close to the 512 KB limit, and large files written with `write_file`, no
+  longer fail with "malformed arguments". A tool call that really is too large (over 3 MB)
+  now tells the model so, and a response with more than 16 MB of them is stopped (#261).
 
 ### Security
 

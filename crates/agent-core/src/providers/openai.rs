@@ -27,9 +27,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::capabilities::looks_like_vision_model;
 use super::common::{
-    arguments_string, extract_error_message, is_chat_model, map_transport, own_opaque, pump_sse,
-    push_bounded, read_json, request_timeout, send_checked, spawn_stream, status_error, str_at,
-    CallIds, StreamEnd, MAX_TOOL_ARG_CHARS,
+    arguments_string, extract_error_message, finish_arguments, is_chat_model, map_transport,
+    own_opaque, pump_sse, read_json, request_timeout, send_checked, spawn_stream, status_error,
+    str_at, ArgumentBudget, CallIds, StreamEnd,
 };
 use super::registry::ProviderKind;
 use super::sse::SseEvent;
@@ -493,6 +493,7 @@ struct StreamState {
     dialect: &'static Dialect,
     open: std::collections::BTreeMap<u64, OpenItem>,
     call_ids: CallIds,
+    arguments: ArgumentBudget,
     /// A function call was cut off by the output limit and dropped.
     cut_call: bool,
     /// A terminal event was handled (`Done` or an error was produced).
@@ -505,6 +506,7 @@ impl StreamState {
             dialect,
             open: Default::default(),
             call_ids: CallIds::default(),
+            arguments: ArgumentBudget::default(),
             cut_call: false,
             finished: false,
         }
@@ -559,12 +561,12 @@ impl StreamState {
             }
             "response.function_call_arguments.delta" => {
                 if let Some(OpenItem::Call { arguments }) = self.open.get_mut(&index) {
-                    push_bounded(arguments, str_at(&v, "delta"), MAX_TOOL_ARG_CHARS);
+                    self.arguments.push(arguments, str_at(&v, "delta"))?;
                 }
             }
             "response.output_item.done" => {
                 let open = self.open.remove(&index);
-                self.close(v.get("item").unwrap_or(&Value::Null), open, out);
+                self.close(v.get("item").unwrap_or(&Value::Null), open, out)?;
             }
             "response.completed" | "response.incomplete" => {
                 let response = v.get("response").unwrap_or(&Value::Null);
@@ -625,36 +627,36 @@ impl StreamState {
         Ok(())
     }
 
-    fn close(&mut self, item: &Value, open: Option<OpenItem>, out: &mut Vec<ProviderEvent>) {
+    fn close(
+        &mut self,
+        item: &Value,
+        open: Option<OpenItem>,
+        out: &mut Vec<ProviderEvent>,
+    ) -> Result<()> {
         match str_at(item, "type") {
             "function_call" => {
                 let name = str_at(item, "name");
                 // A call cut off by the output limit has truncated arguments: never run it.
                 if name.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 if str_at(item, "status") == "incomplete" {
                     self.cut_call = true;
-                    return;
+                    return Ok(());
                 }
-                let mut arguments = String::new();
-                match (str_at(item, "arguments"), open) {
-                    (
-                        "",
-                        Some(OpenItem::Call {
-                            arguments: streamed,
-                        }),
-                    ) => arguments = streamed,
-                    (raw, _) => push_bounded(&mut arguments, raw, MAX_TOOL_ARG_CHARS),
+                let mut arguments = match open {
+                    Some(OpenItem::Call { arguments }) => arguments,
+                    _ => String::new(),
+                };
+                // The finished item repeats what was streamed.
+                let whole = str_at(item, "arguments");
+                if !whole.is_empty() {
+                    self.arguments.replace(&mut arguments, whole)?;
                 }
                 out.push(ProviderEvent::ToolCall {
                     id: self.call_ids.unique(str_at(item, "call_id").to_owned()),
                     name: name.to_owned(),
-                    arguments: if arguments.trim().is_empty() {
-                        "{}".into()
-                    } else {
-                        arguments
-                    },
+                    arguments: finish_arguments(arguments),
                 });
             }
             "reasoning" => {
@@ -675,6 +677,7 @@ impl StreamState {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
