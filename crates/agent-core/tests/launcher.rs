@@ -1806,6 +1806,83 @@ async fn an_empty_canvas_is_a_tool_error_and_stores_nothing() {
     assert_eq!(stored, 0);
 }
 
+/// Runs one turn in which the model calls `show_canvas` with `html`, then answers. Returns the
+/// stored result, whether it is an error, the stored arguments and the captured requests.
+async fn canvas_turn(
+    h: &Harness,
+    chat: ChatId,
+    html: &str,
+) -> (serde_json::Value, bool, serde_json::Value, Vec<String>) {
+    let call = tool_calls_sse(&[(
+        "show_canvas",
+        serde_json::json!({ "title": "Big", "html": html }),
+    )]);
+    let (model, requests) = scripted(h, vec![call, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat, Some(model), "make a big canvas"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let (content, is_error) = tool_result(&h.services.db, chat).await;
+    let arguments = messages(&h.services.db, chat)
+        .await
+        .iter()
+        .flat_map(|m| m.blocks.clone())
+        .find_map(|b| match b {
+            ContentBlock::ToolCall { arguments, .. } => Some(arguments),
+            _ => None,
+        })
+        .unwrap();
+    (content, is_error, arguments, requests.await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canvas_at_its_size_limit_is_stored_and_a_larger_one_says_why_not() {
+    const LIMIT: usize = 512 * 1024;
+    let h = harness();
+    let db = h.services.db.clone();
+    let new_chat = || db.call(|c| repo::create_chat(c, "t"));
+
+    // Exactly at the limit, with much of it escaped in JSON.
+    let html: String = "<p id=\"a\">\n\t".chars().cycle().take(LIMIT).collect();
+    let chat = new_chat().await.unwrap().id;
+    let (content, is_error, ..) = canvas_turn(&h, chat, &html).await;
+    assert!(!is_error, "{content}");
+    let id = artifact_of_kind(&content, "canvas");
+    let stored = db
+        .call(move |c| artifacts_repo::get(c, chat, id))
+        .await
+        .unwrap();
+    let ArtifactPayload::Canvas(spec) = stored.payload else {
+        panic!("a canvas")
+    };
+    assert!(spec.html == html, "stored as written");
+
+    // Over the canvas's limit: its own error.
+    let chat = new_chat().await.unwrap().id;
+    let (content, is_error, ..) = canvas_turn(&h, chat, &format!("{html}x")).await;
+    assert!(is_error);
+    assert!(content.to_string().contains("at most 512 KB"), "{content}");
+
+    // Over the limit for any call's arguments: an error naming the size, and only the start
+    // of the arguments is stored and replayed.
+    let chat = new_chat().await.unwrap().id;
+    let (content, is_error, arguments, requests) =
+        canvas_turn(&h, chat, &"x".repeat(LIMIT * 7)).await;
+    assert!(is_error);
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("too large (over 3 MB)"), "{text}");
+    assert!(arguments.as_str().unwrap().len() < 2_000);
+    let replayed = common::request_json(&requests[1])["messages"].to_string();
+    assert!(replayed.contains("too large (over 3 MB)"));
+    assert!(replayed.len() < 100_000, "{}", replayed.len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn inline_charts_work_without_native_tools() {
     let h = harness();

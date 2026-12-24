@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::{
     arguments_object, extract_error_message, is_chat_model, map_transport, own_opaque as opaque_of,
-    pump_sse, push_bounded, read_json, send_checked, spawn_stream, status_error, str_at, CallIds,
-    StreamEnd, MAX_TOOL_ARG_CHARS,
+    pump_sse, push_arguments, push_bounded, read_json, send_checked, spawn_stream, status_error,
+    str_at, CallIds, StreamEnd,
 };
 use super::sse::SseEvent;
 use super::{
@@ -641,9 +641,9 @@ impl StreamState {
                 let mut arguments = String::new();
                 match step.get("arguments") {
                     Some(a @ Value::Object(o)) if !o.is_empty() => {
-                        push_bounded(&mut arguments, &a.to_string(), MAX_TOOL_ARG_CHARS)
+                        push_arguments(&mut arguments, &a.to_string())
                     }
-                    Some(Value::String(s)) => push_bounded(&mut arguments, s, MAX_TOOL_ARG_CHARS),
+                    Some(Value::String(s)) => push_arguments(&mut arguments, s),
                     _ => {}
                 }
                 OpenStep::Call {
@@ -700,7 +700,7 @@ impl StreamState {
                 }),
                 "arguments_delta",
             ) => {
-                push_bounded(arguments, str_at(delta, "arguments"), MAX_TOOL_ARG_CHARS);
+                push_arguments(arguments, str_at(delta, "arguments"));
                 if id.is_empty() {
                     *id = str_at(delta, "id").to_owned();
                 }

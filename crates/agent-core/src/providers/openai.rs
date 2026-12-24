@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 use super::capabilities::looks_like_vision_model;
 use super::common::{
     arguments_string, extract_error_message, is_chat_model, map_transport, own_opaque, pump_sse,
-    push_bounded, read_json, request_timeout, send_checked, spawn_stream, status_error, str_at,
-    CallIds, StreamEnd, MAX_TOOL_ARG_CHARS,
+    push_arguments, read_json, request_timeout, send_checked, spawn_stream, status_error, str_at,
+    CallIds, StreamEnd,
 };
 use super::registry::ProviderKind;
 use super::sse::SseEvent;
@@ -559,7 +559,7 @@ impl StreamState {
             }
             "response.function_call_arguments.delta" => {
                 if let Some(OpenItem::Call { arguments }) = self.open.get_mut(&index) {
-                    push_bounded(arguments, str_at(&v, "delta"), MAX_TOOL_ARG_CHARS);
+                    push_arguments(arguments, str_at(&v, "delta"));
                 }
             }
             "response.output_item.done" => {
@@ -645,7 +645,7 @@ impl StreamState {
                             arguments: streamed,
                         }),
                     ) => arguments = streamed,
-                    (raw, _) => push_bounded(&mut arguments, raw, MAX_TOOL_ARG_CHARS),
+                    (raw, _) => push_arguments(&mut arguments, raw),
                 }
                 out.push(ProviderEvent::ToolCall {
                     id: self.call_ids.unique(str_at(item, "call_id").to_owned()),

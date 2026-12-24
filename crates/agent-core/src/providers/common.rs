@@ -16,8 +16,11 @@ use super::ProviderEvent;
 use crate::domain::ContentBlock;
 use crate::{Error, Result};
 
-/// A hostile or buggy server could stream unbounded tool arguments; adapters cap them here.
-pub const MAX_TOOL_ARG_CHARS: usize = 512_000;
+/// Most bytes of JSON text a tool call's arguments may take: a hostile or buggy server could
+/// stream them without end. Above every built-in tool's own limit, so those are what a model
+/// runs into: a full canvas fits even with every byte escaped as `\u00XX`, and so does ordinary
+/// text at `write_file`'s limit.
+pub const MAX_TOOL_ARG_BYTES: usize = 3 * 1024 * 1024 + 64 * 1024;
 /// Error bodies are only mined for a message; never buffer more than this.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Model listings can be large (aggregators list hundreds of models) but not unbounded.
@@ -234,6 +237,20 @@ pub fn push_bounded(buf: &mut String, s: &str, limit: usize) {
     }
 }
 
+/// Appends streamed tool-call arguments. Past `MAX_TOOL_ARG_BYTES` the rest is dropped, but
+/// `buf` is left a few bytes over the limit, which is how `arguments_too_large` knows.
+pub fn push_arguments(buf: &mut String, s: &str) {
+    if !arguments_too_large(buf) {
+        // Four spare bytes: a character that doesn't fit may leave up to three unused.
+        push_bounded(buf, s, MAX_TOOL_ARG_BYTES + 4);
+    }
+}
+
+/// Whether arguments collected with `push_arguments` went over the limit (and were cut off).
+pub fn arguments_too_large(arguments: &str) -> bool {
+    arguments.len() > MAX_TOOL_ARG_BYTES
+}
+
 /// The payload of an opaque block produced by the adapter of `family`.
 pub fn own_opaque<'a>(b: &'a ContentBlock, family: &str) -> Option<&'a Value> {
     match b {
@@ -394,6 +411,23 @@ mod tests {
         assert_eq!(s, "abé", "a 3-byte char that does not fit is not split");
         push_bounded(&mut s, "zz", 5);
         assert_eq!(s, "abéz");
+    }
+
+    #[test]
+    fn oversized_arguments_are_cut_and_recognized() {
+        let mut s = "a".repeat(MAX_TOOL_ARG_BYTES - 1);
+        push_arguments(&mut s, "b");
+        assert!(!arguments_too_large(&s), "exactly at the limit");
+        // Wide characters must not leave the cut text looking complete.
+        for wide in ["é", "€", "😀"] {
+            for used in 0..4 {
+                let mut s = "a".repeat(MAX_TOOL_ARG_BYTES - used);
+                push_arguments(&mut s, &wide.repeat(8));
+                push_arguments(&mut s, &wide.repeat(8));
+                assert!(arguments_too_large(&s), "{wide} {used}");
+                assert!(s.len() <= MAX_TOOL_ARG_BYTES + 4);
+            }
+        }
     }
 
     #[test]

@@ -41,8 +41,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::{
     arguments_object, extract_error_message, map_transport, own_opaque as opaque_of, pump_sse,
-    push_bounded, read_json, secret_header, send_checked, spawn_stream, status_error, str_at,
-    CallIds, StreamEnd, MAX_TOOL_ARG_CHARS,
+    push_arguments, push_bounded, read_json, secret_header, send_checked, spawn_stream,
+    status_error, str_at, CallIds, StreamEnd,
 };
 use super::sse::SseEvent;
 use super::{
@@ -621,7 +621,7 @@ impl StreamState {
                 );
             }
             (Some(OpenBlock::Call { arguments, .. }), "input_json_delta") => {
-                push_bounded(arguments, str_at(delta, "partial_json"), MAX_TOOL_ARG_CHARS);
+                push_arguments(arguments, str_at(delta, "partial_json"));
             }
             _ => {}
         }

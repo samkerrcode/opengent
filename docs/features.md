@@ -1561,7 +1561,8 @@ for the current chat or agent only — never to the global defaults.
 **How it works.** A denial is reported back to the model so it can continue without the
 tool. Calls with malformed arguments are rejected before you are asked.
 
-**Limits.** An unanswered approval is denied automatically after 15 minutes.
+**Limits.** An unanswered approval is denied automatically after 15 minutes. A call whose
+arguments take more than about 3 MB isn't run; the model is told they were too large.
 
 ### Tool loading
 

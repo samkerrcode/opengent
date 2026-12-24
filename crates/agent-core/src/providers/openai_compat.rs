@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::{
     arguments_string, extract_error_message, map_transport, normalize_call_ids, pump_sse,
-    read_json, request_timeout, send_checked, spawn_stream, status_error, PartialCall, StreamEnd,
-    MAX_TOOL_ARG_CHARS,
+    push_arguments, read_json, request_timeout, send_checked, spawn_stream, status_error,
+    PartialCall, StreamEnd,
 };
 use super::{
     listing, Capabilities, CompletionRequest, DiscoveredModel, ModelDiscovery, ModelProvider,
@@ -500,7 +500,7 @@ impl OpenAiCompatProvider {
 }
 
 /// A hostile or buggy server could stream a huge `index`; bound it (arguments are bounded by
-/// `MAX_TOOL_ARG_CHARS`).
+/// `push_arguments`).
 const MAX_STREAMED_CALLS: usize = 64;
 
 /// Folds one streamed `tool_calls` fragment into `calls`. Fragments are keyed by `index`;
@@ -534,12 +534,12 @@ fn merge_tool_call_delta(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
         }
         match f.arguments {
             Some(Value::String(s)) => {
-                let room = MAX_TOOL_ARG_CHARS.saturating_sub(call.arguments.len());
-                call.arguments.extend(s.chars().take(room));
+                push_arguments(&mut call.arguments, &s);
             }
             // Some servers send the arguments as an object rather than a JSON string.
-            Some(v @ Value::Object(_)) if call.arguments.len() < MAX_TOOL_ARG_CHARS => {
-                call.arguments = v.to_string();
+            Some(v @ Value::Object(_)) => {
+                call.arguments.clear();
+                push_arguments(&mut call.arguments, &v.to_string());
             }
             _ => {}
         }
@@ -744,6 +744,7 @@ async fn run_stream(
 mod tests {
     use super::*;
     use crate::domain::Message;
+    use crate::providers::common::{arguments_too_large, MAX_TOOL_ARG_BYTES};
 
     #[test]
     fn base_url_rules() {
@@ -925,9 +926,10 @@ mod tests {
         assert!(calls.is_empty());
         merge_tool_call_delta(
             &mut calls,
-            d(json!({"index": 0, "function": {"arguments": "y".repeat(MAX_TOOL_ARG_CHARS + 100)}})),
+            d(json!({"index": 0, "function": {"arguments": "y".repeat(MAX_TOOL_ARG_BYTES + 100)}})),
         );
-        assert_eq!(calls[0].arguments.len(), MAX_TOOL_ARG_CHARS);
+        assert!(arguments_too_large(&calls[0].arguments));
+        assert!(calls[0].arguments.len() <= MAX_TOOL_ARG_BYTES + 4);
     }
 
     #[test]
