@@ -121,7 +121,8 @@ mxc-sdk = { version = "=1.0.1", default-features = false, optional = true }
 # the `CREATE_NO_WINDOW` flag for `run_command` (already enabled through process-wrap).
 # `Win32_Storage_FileSystem`: a rename that never replaces (`MoveFileExW`), for the Windows
 # sandbox's git guard. `Win32_System_IO`: `CancelSynchronousIo`, to stop reading a command's
-# output (already enabled through process-wrap).
+# output (already enabled through process-wrap). `Win32_NetworkManagement_IpHelper`: which
+# process holds a connection to a command's network proxy.
 windows = { version = "=0.62.2", features = [
     "Data_Pdf",
     "Foundation",
@@ -130,6 +131,7 @@ windows = { version = "=0.62.2", features = [
     "Storage_Streams",
     "System_Profile",
     "UI",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Threading",

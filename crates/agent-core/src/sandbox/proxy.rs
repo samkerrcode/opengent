@@ -2,7 +2,9 @@
 //!
 //! It listens on `127.0.0.1` on a port of its own; the sandbox lets the command connect to
 //! that port and nothing else, and the command's environment points `HTTP_PROXY` /
-//! `HTTPS_PROXY` at it. It takes one request per connection:
+//! `HTTPS_PROXY` at it. Other programs can find the port too, so a connection is dropped
+//! before anything is read from it unless it comes from the command (`peer`). It takes one
+//! request per connection:
 //! - `CONNECT host:port` (HTTPS and any other TLS): checked, connected, then the bytes are
 //!   relayed both ways untouched;
 //! - an absolute-form request (`GET http://host/path HTTP/1.1`): checked, connected, sent on
@@ -24,8 +26,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +42,8 @@ use super::exec::Pause;
 use super::network::{
     address_kind, canonical_ip, is_local_host, AddressKind, DomainRule, Host, Target,
 };
+use super::peer::{self, Caller, CommandId};
+use super::Network;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -204,9 +209,20 @@ pub struct Report {
     pub malformed: u32,
 }
 
+/// Whose connections a proxy takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Callers {
+    /// Its command's only.
+    Command,
+    /// Anyone's: tests of the protocol, which connect without a sandbox.
+    #[cfg(test)]
+    Anyone,
+}
+
 /// A running proxy. Dropping it stops it too, without waiting.
 pub struct Proxy {
     port: u16,
+    id: CommandId,
     stop: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -218,6 +234,10 @@ type Decision = Arc<OnceCell<Result<(), Refusal>>>;
 struct Shared {
     /// The proxy's own port, which it never connects to.
     own_port: u16,
+    id: CommandId,
+    callers: Callers,
+    /// Whether a connection was dropped for its caller (logged once).
+    strangers: AtomicBool,
     gate: Arc<dyn Gate>,
     upstream: Arc<dyn Upstream>,
     pause: Arc<Pause>,
@@ -226,12 +246,25 @@ struct Shared {
 }
 
 impl Proxy {
-    /// Listens on `127.0.0.1` on a free port.
+    /// Listens on `127.0.0.1` on a free port, for the command started with
+    /// [`Self::network`].
     pub async fn start(gate: Arc<dyn Gate>, upstream: Arc<dyn Upstream>) -> io::Result<Self> {
+        Self::start_for(Callers::Command, gate, upstream).await
+    }
+
+    async fn start_for(
+        callers: Callers,
+        gate: Arc<dyn Gate>,
+        upstream: Arc<dyn Upstream>,
+    ) -> io::Result<Self> {
+        let id = CommandId::new();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             own_port: port,
+            id,
+            callers,
+            strangers: AtomicBool::new(false),
             gate,
             upstream,
             pause: Arc::new(Pause::default()),
@@ -242,6 +275,7 @@ impl Proxy {
         let task = tokio::spawn(serve(listener, shared.clone(), stop.clone()));
         Ok(Self {
             port,
+            id,
             stop,
             task: Some(task),
             shared,
@@ -250,6 +284,14 @@ impl Proxy {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The network policy of the command this proxy is for.
+    pub fn network(&self) -> Network {
+        Network::Proxy {
+            port: self.port,
+            id: self.id,
+        }
     }
 
     /// The URL commands are given (`HTTP_PROXY` and the like).
@@ -287,14 +329,16 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>, stop: CancellationTok
             _ = stop.cancelled() => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok((stream, caller)) => {
                     let Ok(permit) = permits.clone().try_acquire_owned() else {
                         continue;
                     };
                     let shared = shared.clone();
                     connections.spawn(async move {
                         let _permit = permit;
-                        handle(stream, &shared).await;
+                        if shared.admits(caller).await {
+                            handle(stream, &shared).await;
+                        }
                     });
                 }
                 // Out of file descriptors and the like: don't spin.
@@ -462,6 +506,35 @@ async fn finish(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite +
 }
 
 impl Shared {
+    /// Whether a connection from `caller` is the command's own. Anything that can't be found
+    /// out is a no.
+    async fn admits(&self, caller: SocketAddr) -> bool {
+        match self.callers {
+            Callers::Command => {}
+            #[cfg(test)]
+            Callers::Anyone => return true,
+        }
+        let SocketAddr::V4(caller) = caller else {
+            return false;
+        };
+        let id = self.id;
+        let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.own_port);
+        // Asks the system about its processes or connections: up to some milliseconds.
+        let found = tokio::task::spawn_blocking(move || peer::classify(id, caller, proxy))
+            .await
+            .unwrap_or(Caller::Unknown);
+        if found == Caller::Command {
+            return true;
+        }
+        if !self.strangers.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                caller = ?found,
+                "a connection to a command's network proxy didn't come from the command: refused"
+            );
+        }
+        false
+    }
+
     /// The gate's answer for `target`, asked once; requests for a target being decided wait
     /// for the same answer, with the command's clock paused.
     async fn decide(&self, target: &Target) -> Result<(), Refusal> {
@@ -765,7 +838,7 @@ fn trim_ows(mut v: &[u8]) -> &[u8] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncBufReadExt;
 
     /// Decides from a table; anything else is `NotAllowed`. Counts the checks it got.
@@ -879,7 +952,7 @@ pub(crate) mod tests {
             ("mixed.test", vec!["10.0.0.1".parse().unwrap(), loopback()]),
             ("nowhere.test", vec![]),
         ]));
-        let p = Proxy::start(gate.clone(), Arc::new(upstream))
+        let p = Proxy::start_for(Callers::Anyone, gate.clone(), Arc::new(upstream))
             .await
             .unwrap();
         (p, gate)
@@ -1089,7 +1162,8 @@ pub(crate) mod tests {
         // An address literal is checked the same way, whatever the gate says.
         let (status, _) = send(p.port(), b"CONNECT 10.1.2.3:443 HTTP/1.1\r\n\r\n").await;
         assert!(status.contains("not-allowed"), "{status}");
-        let proxy_public = Proxy::start(
+        let proxy_public = Proxy::start_for(
+            Callers::Anyone,
             Arc::new(TableGate::new(vec![("127.0.0.1", Ok(()))])),
             Arc::new(SystemUpstream),
         )
@@ -1143,6 +1217,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// This process isn't the proxy's command: dropped unread, unanswered and undecided.
+    #[tokio::test]
+    async fn other_programs_are_refused_before_their_request_is_read() {
+        let gate = Arc::new(TableGate::new(vec![("allowed.test", Ok(()))]));
+        let p = Proxy::start(gate.clone(), Arc::new(SystemUpstream))
+            .await
+            .unwrap();
+        for request in [
+            "CONNECT allowed.test:443 HTTP/1.1\r\n\r\n",
+            "nonsense\r\n\r\n",
+        ] {
+            let mut s = TcpStream::connect(("127.0.0.1", p.port())).await.unwrap();
+            // Either may fail: the connection can be reset already.
+            let _ = s.write_all(request.as_bytes()).await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out))
+                .await
+                .expect("the connection stays open");
+            assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        }
+        assert_eq!(gate.checks.load(Ordering::SeqCst), 0);
+        assert_eq!(p.stop().await, Report::default());
+    }
+
     #[tokio::test]
     async fn never_connects_to_itself_whatever_the_spelling() {
         /// Lets everything through, so only the proxy's own guard stands. (Windows sockets
@@ -1162,7 +1260,7 @@ pub(crate) mod tests {
             ("self.test", vec![loopback()]),
             ("mapped-self.test", vec![mapped]),
         ]));
-        let p = Proxy::start(Arc::new(OpenGate), Arc::new(upstream))
+        let p = Proxy::start_for(Callers::Anyone, Arc::new(OpenGate), Arc::new(upstream))
             .await
             .unwrap();
         let (status, _) = send(

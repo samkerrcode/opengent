@@ -21,7 +21,9 @@
 //!   kernel under any sandbox), and signals and process inspection only within the sandbox;
 //! - with a proxy ([`Network::Proxy`]): connections to that one port on loopback and
 //!   nowhere else (no DNS: the proxy resolves names), plus what TLS needs, macOS's
-//!   certificate trust services and Homebrew OpenSSL's certificate bundles.
+//!   certificate trust services and Homebrew OpenSSL's certificate bundles. Its profile also
+//!   allows looking up one service that doesn't exist, named after the command: how the
+//!   proxy tells the command's processes from other programs (`peer`).
 //!
 //! Seatbelt is undocumented and `sandbox-exec` is marked deprecated, so the profile is
 //! re-tested on every macOS release (docs/releasing.md); `probe` refuses to report
@@ -35,11 +37,14 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use super::peer::{self, Caller, CommandId};
 use super::{Confined, Launch, Network, Probe, SandboxBackend, SandboxPolicy};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -142,7 +147,8 @@ const BASE: &str = r#"(version 1)
 (allow ipc-posix-sem)
 "#;
 
-/// Added for a command with a proxy (`{PORT}` is the proxy's port, a number). Its own
+/// Added for a command with a proxy (`{PORT}` is the proxy's port, a number; `{SERVICE}` is
+/// [`CommandId::service`], letters, digits, `-` and `.`). Its own
 /// connections may go only to that port on loopback. TLS certificate checks of programs
 /// built on macOS's own TLS go through its trust services (`TrustEvaluationAgent` for
 /// SecureTransport, as `/usr/bin/curl` and Apple's git use it; `trustd.agent` for the
@@ -151,6 +157,9 @@ const BASE: &str = r#"(version 1)
 const PROXY: &str = r#"
 ; The command's network proxy, and no other address or port.
 (allow network-outbound (remote ip "localhost:{PORT}"))
+
+; Not a service: marks this command's processes, so that its proxy takes connections from them only.
+(allow mach-lookup (global-name "{SERVICE}"))
 
 ; TLS certificate checks.
 (allow mach-lookup
@@ -210,7 +219,8 @@ impl SandboxBackend for Seatbelt {
 
     /// A command given a proxy port must reach it and not another port on loopback: a macOS
     /// release that reads `remote ip` differently leaves commands without network rather
-    /// than with more of it.
+    /// than with more of it. So does one where the proxy can't tell the command's connections
+    /// from another program's.
     fn probe_network(&self) -> bool {
         match network_canary() {
             Ok(()) => true,
@@ -250,27 +260,37 @@ fn probe_with(exec: &Path) -> Probe {
     }
 }
 
-/// Run with `$1` = the proxy's port and `$2` = another listening port.
+/// Run with `$1` = the proxy's port and `$2` = another listening port. The stand-in proxy
+/// answers once it knows who connected.
 const NETWORK_CANARY: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 30
 (exec 4<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null && exit 31
+read -r -t 8 answer <&3
+[ "$answer" = command ] || exit 32
 exit 0
 "#;
 
 fn network_canary() -> Result<(), String> {
     let listen = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| Ok((l.local_addr()?.port(), l)))
+        TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| match l.local_addr()? {
+                SocketAddr::V4(address) => Ok((address, l)),
+                SocketAddr::V6(_) => Err(std::io::ErrorKind::AddrNotAvailable.into()),
+            })
             .map_err(|e| format!("couldn't listen on loopback ({e})"))
     };
-    // Kept open for the check: connections complete in the backlog, nothing is accepted.
-    let (proxy, _proxy) = listen()?;
+    let (proxy, listener) = listen()?;
+    // Kept open for the check: a connection would complete in the backlog.
     let (other, _other) = listen()?;
+    let id = CommandId::new();
     let policy = SandboxPolicy {
         read: vec![],
         read_write: vec![],
         deny: vec![],
         guard_repos: vec![],
-        network: Network::Proxy { port: proxy },
+        network: Network::Proxy {
+            port: proxy.port(),
+            id,
+        },
         local_ports: Vec::new(),
     };
     let mut launch = Launch {
@@ -279,18 +299,56 @@ fn network_canary() -> Result<(), String> {
             "-c".into(),
             NETWORK_CANARY.into(),
             "bash".into(),
-            proxy.to_string().into(),
-            other.to_string().into(),
+            proxy.port().to_string().into(),
+            other.port().to_string().into(),
         ],
         cwd: "/".into(),
         env: Default::default(),
     };
     rewrite(&mut launch, &policy)?;
-    match attempt(&launch.program, &launch.args, &launch.cwd)? {
-        Ran::Succeeded => Ok(()),
-        Ran::Failed { code: Some(30), .. } => Err("the proxy's port couldn't be reached".into()),
-        Ran::Failed { code: Some(31), .. } => Err("another loopback port could be reached".into()),
-        Ran::Failed { detail, .. } => Err(format!("its test command failed ({detail})")),
+    let over = AtomicBool::new(false);
+    let ran = std::thread::scope(|s| {
+        s.spawn(|| answer_canary(&listener, id, proxy, &over));
+        let ran = attempt(&launch.program, &launch.args, &launch.cwd);
+        over.store(true, Ordering::Relaxed);
+        ran
+    })?;
+    match ran {
+        Ran::Succeeded => {}
+        Ran::Failed { code, detail } => {
+            return Err(match code {
+                Some(30) => "the proxy's port couldn't be reached".into(),
+                Some(31) => "another loopback port could be reached".into(),
+                Some(32) => "a command's connection couldn't be told from another program's".into(),
+                _ => format!("its test command failed ({detail})"),
+            })
+        }
+    }
+    // This process is any other program: found, and not taken for the command.
+    let own = TcpStream::connect(proxy).and_then(|s| Ok((s.local_addr()?, s)));
+    match own {
+        Ok((SocketAddr::V4(from), _stream)) if peer::classify(id, from, proxy) == Caller::Other => {
+            Ok(())
+        }
+        _ => Err("another program's connection couldn't be told from a command's".into()),
+    }
+}
+
+/// Stands in for the proxy until `over`: tells whoever connects whether it is the command
+/// `id`, and not just any command.
+fn answer_canary(listener: &TcpListener, id: CommandId, proxy: SocketAddrV4, over: &AtomicBool) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while !over.load(Ordering::Relaxed) {
+        let Ok((mut stream, SocketAddr::V4(from))) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        let command = peer::classify(id, from, proxy) == Caller::Command
+            && peer::classify(CommandId::new(), from, proxy) == Caller::Other;
+        let answer: &[u8] = if command { b"command\n" } else { b"other\n" };
+        let _ = stream.write_all(answer);
     }
 }
 
@@ -415,9 +473,13 @@ impl Profile {
             "literal",
             &above,
         );
-        if let Network::Proxy { port } = policy.network {
-            // Numbers: nothing a policy holds is ever parsed as SBPL.
-            p.text.push_str(&PROXY.replace("{PORT}", &port.to_string()));
+        if let Network::Proxy { port, id } = policy.network {
+            // Numbers (the id in hex): nothing a policy holds is ever parsed as SBPL.
+            p.text.push_str(
+                &PROXY
+                    .replace("{PORT}", &port.to_string())
+                    .replace("{SERVICE}", &id.service()),
+            );
             if !policy.local_ports.is_empty() {
                 p.text
                     .push_str("\n; Services on this computer the user allowed, by port.\n");
@@ -1325,12 +1387,13 @@ mod tests {
 
     #[test]
     fn a_proxy_opens_one_loopback_port_and_the_tls_services() {
+        let id = CommandId::new();
         let mut policy = SandboxPolicy {
             read: vec![],
             read_write: vec![],
             deny: vec![],
             guard_repos: vec![],
-            network: Network::Proxy { port: 4567 },
+            network: Network::Proxy { port: 4567, id },
             local_ports: Vec::new(),
         };
         let proxied = Profile::build(&policy);
@@ -1348,6 +1411,10 @@ mod tests {
             proxied.text
         );
         assert!(proxied.text.contains("com.apple.trustd.agent"));
+        // The command's mark, and no other command's.
+        let mark = |id: CommandId| format!(r#"(global-name "{}")"#, id.service());
+        assert!(proxied.text.contains(&mark(id)), "{}", proxied.text);
+        assert!(!proxied.text.contains(&mark(CommandId::new())));
         policy.local_ports = vec![5432, 6379];
         let local = Profile::build(&policy);
         for port in [4567, 5432, 6379] {
@@ -1382,7 +1449,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut policy = h.policy();
-            policy.network = Network::Proxy { port: proxy.port() };
+            policy.network = proxy.network();
             (proxy, policy)
         }
 
@@ -1446,6 +1513,107 @@ mod tests {
             assert_eq!(report.reached.len(), 1, "{report:?}");
         }
 
+        /// Only the command's own processes use its proxy: not this one, not another command,
+        /// not a program in no sandbox or in a permissive one.
+        #[tokio::test]
+        async fn a_proxy_takes_connections_only_from_its_command() {
+            let h = Host::new();
+            let http = origin(true).await;
+            let allowed = || TableGate::new(vec![("allowed.test", Ok(()))]);
+            let (proxy, _) = proxied(&h, allowed()).await;
+            let (other, mut others) = proxied(&h, allowed()).await;
+            let get = |port: u16| {
+                format!("/usr/bin/curl -sS -m 20 -x http://127.0.0.1:{port} http://allowed.test:{http}/x")
+            };
+
+            // Another command, even one allowed to connect to this port.
+            others.local_ports = vec![proxy.port()];
+            let (exit, out) = h.run_with(&get(other.port()), &others).await;
+            assert_eq!(exit, Exit::Code(0), "control: {out}");
+            let (exit, out) = h.run_with(&get(proxy.port()), &others).await;
+            assert_ne!(exit, Exit::Code(0), "another command got through: {out}");
+            assert!(!out.contains("GET /x"), "{out}");
+
+            // Programs outside: no sandbox, and one that allows everything.
+            for sandbox in [None, Some("(version 1)(allow default)")] {
+                let mut command = match sandbox {
+                    None => tokio::process::Command::new("/bin/sh"),
+                    Some(profile) => {
+                        let mut c = tokio::process::Command::new(SANDBOX_EXEC);
+                        c.args(["-p", profile, "/bin/sh"]);
+                        c
+                    }
+                };
+                let out = command
+                    .args(["-c", &get(proxy.port())])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(!out.status.success(), "{sandbox:?} got through: {out:?}");
+                assert!(out.stdout.is_empty(), "{sandbox:?}: {out:?}");
+            }
+            assert_eq!(proxy.stop().await, Default::default());
+        }
+
+        /// Processes that end while they hold the connection don't make it a stranger's: an
+        /// exiting one has lost its sandbox already.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_command_that_forks_on_its_connection_is_still_recognised() {
+            let h = Host::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let SocketAddr::V4(proxy) = listener.local_addr().unwrap() else {
+                panic!("an IPv4 listener");
+            };
+            let id = CommandId::new();
+            let mut policy = h.policy();
+            policy.network = Network::Proxy {
+                port: proxy.port(),
+                id,
+            };
+            let asked = tokio::task::spawn_blocking(move || {
+                let (_stream, from) = listener.accept().unwrap();
+                let SocketAddr::V4(from) = from else {
+                    panic!("an IPv4 caller");
+                };
+                (0..100)
+                    .map(|_| peer::classify(id, from, proxy))
+                    .filter(|&c| c != Caller::Command)
+                    .count()
+            });
+            let script = format!(
+                "exec 3<>/dev/tcp/127.0.0.1/{}; while [ $SECONDS -lt 4 ]; do (:); done",
+                proxy.port()
+            );
+            let (exit, out) = h.run_with(&script, &policy).await;
+            assert_eq!(exit, Exit::Code(0), "{out}");
+            assert_eq!(asked.await.unwrap(), 0, "taken for another program");
+        }
+
+        /// A daemon that left the command's process tree (a new session, its parents gone) is
+        /// still the command's.
+        #[tokio::test]
+        async fn a_detached_daemon_uses_its_commands_proxy() {
+            let h = Host::new();
+            let http = origin(true).await;
+            let (proxy, policy) = proxied(&h, TableGate::new(vec![("allowed.test", Ok(()))])).await;
+            let script = format!(
+                r#"/usr/bin/perl -MPOSIX -e '
+                     exit 0 if fork; POSIX::setsid(); exit 0 if fork;
+                     select(undef, undef, undef, 0.3);
+                     open(STDOUT, ">", "daemon.tmp"); open(STDERR, ">&", STDOUT);
+                     print getppid(), "\n"; $| = 1; print "";
+                     system("/usr/bin/curl", "-sS", "-m", "20", "http://allowed.test:{http}/daemon");
+                     rename("daemon.tmp", "daemon.txt");'
+                   for i in $(seq 200); do [ -e daemon.txt ] && break; sleep 0.1; done
+                   cat daemon.txt"#
+            );
+            let (exit, out) = h.run_with(&script, &policy).await;
+            assert_eq!(exit, Exit::Code(0), "{out}");
+            assert!(out.starts_with("1\n"), "it isn't detached: {out}");
+            assert!(out.contains("GET /daemon HTTP/1.1"), "{out}");
+            drop(proxy);
+        }
+
         /// TLS through the proxy with macOS's curl (SecureTransport) and certificate checks.
         #[tokio::test]
         #[ignore = "needs the internet"]
@@ -1458,7 +1626,7 @@ mod tests {
             .await
             .unwrap();
             let mut policy = h.policy();
-            policy.network = Network::Proxy { port: proxy.port() };
+            policy.network = proxy.network();
             let (exit, out) = h
                 .run_with(
                     "/usr/bin/curl -sS -o /dev/null -w '%{http_code}' https://example.com/",

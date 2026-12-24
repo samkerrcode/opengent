@@ -856,7 +856,7 @@ Before the first command, the app checks once that the sandbox works: that it bl
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
 read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
-port and to no other. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
+port and to no other, and is told apart from other programs there. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
 *Unavailable* with the reason, and commands fall back to the opt-in above. If it's there but a
 check fails (a busy Mac can make a test command time out), *Sandbox* shows *Check failed* with
 the reason and commands are refused — they never fall back to running unsandboxed, even with
@@ -1201,6 +1201,10 @@ in the same list or another. To close a port a wider entry opens, block it (`10.
 use them too, and on Windows so are PowerShell's `Invoke-WebRequest` and
 `Invoke-RestMethod`. A program that ignores these variables gets no network.
 
+The proxy serves only its own command, including programs the command leaves running in the
+background while it works. Connections from anything else on this computer, other commands
+included, are closed before anything is read from them.
+
 For each request, the proxy decides the domain before it looks up its address — a DNS
 lookup can itself carry data out. Blocked domains come first, then Settings' and the chat's
 or agent's allowed domains, then your answers in this reply. An allowed name is then
@@ -1249,8 +1253,9 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
   services a task needs.
 - On macOS, HTTPS certificate checks go through the system's trust services, which run
   outside the sandbox and can contact Apple to check a certificate.
-- Other programs on this computer can connect to a command's proxy while it runs; they are
-  held to the same rules, and their requests can show questions in the chat.
+- On macOS, a command's proxy knows the command by its sandbox. A hostile program already
+  running as you could imitate that sandbox to use the proxy while the command runs; it
+  would be held to the same rules.
 - Commands run [without a sandbox](#commands) don't go through the proxy: they reach the
   network like any program you run.
 

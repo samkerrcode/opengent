@@ -29,7 +29,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::net::Ipv4Addr;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -39,7 +38,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, STILL_ACTIVE, WAIT_OBJECT_0};
@@ -66,6 +64,8 @@ use windows::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
 };
+
+use super::super::peer;
 
 /// Profile names: this prefix, the owning process's id, and a random part. Lowercase, as
 /// Windows names the profile's folder.
@@ -753,11 +753,13 @@ async fn admit(
 
 /// Joins one connection's pipes to the proxy until both directions have ended.
 async fn join(mut up: NamedPipeServer, mut down: NamedPipeServer, proxy_port: u16) {
-    let Ok(proxy) = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).await else {
+    // The proxy takes connections only from here: `_registered` is how it knows them. Dropped
+    // before `proxy`, whose port another program could get once it is closed.
+    let Ok((mut proxy, _registered)) = peer::connect(proxy_port).await else {
         return;
     };
     let _ = proxy.set_nodelay(true);
-    let (mut from_proxy, mut to_proxy) = proxy.into_split();
+    let (mut from_proxy, mut to_proxy) = proxy.split();
     // The command's end-of-file reaches the proxy as a half-close.
     let sent = async move {
         let _ = tokio::io::copy(&mut up, &mut to_proxy).await;
