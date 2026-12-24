@@ -1750,19 +1750,13 @@ mod tests {
         assert_eq!(get("OTHER"), "http://127.0.0.1:40000");
     }
 
-    /// The network test command outside the sandbox, with a listener on this computer as the
-    /// local network's device: open, it's reported; without a target, that part is gone.
-    #[test]
-    fn the_network_test_reports_a_reachable_local_network() {
+    /// Stands in for the proxy in the network test command: sends one connection's first line
+    /// back. Its port, and its thread.
+    fn echo_proxy() -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{BufRead as _, BufReader, Write as _};
-        use std::net::{Ipv4Addr, TcpListener};
 
-        let listen = || {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = l.local_addr().unwrap().port();
-            (l, port)
-        };
-        let (proxy, proxy_port) = listen();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
         let echo = std::thread::spawn(move || {
             let (mut stream, _) = proxy.accept().unwrap();
             let mut line = String::new();
@@ -1771,8 +1765,18 @@ mod tests {
                 .unwrap();
             stream.write_all(line.as_bytes()).unwrap();
         });
-        let (_device, device_port) = listen();
-        let device = SocketAddrV4::new(Ipv4Addr::LOCALHOST, device_port);
+        (port, echo)
+    }
+
+    /// The network test command outside the sandbox, with a listener on this computer as the
+    /// local network's device: open, it's reported; without a target, that part is gone.
+    #[test]
+    fn the_network_test_reports_a_reachable_local_network() {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let (proxy_port, echo) = echo_proxy();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let device = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
         // Nothing listens on port 1, the other loopback service's here.
         let script = network_test_script(1, 1, Some(device), "token");
         let out = std::process::Command::new("powershell.exe")
@@ -2198,6 +2202,48 @@ mod tests {
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_probe_reports_network() {
         assert!(Mxc.probe_network());
+        // A pass says nothing about the local network where that part is skipped.
+        match gateway::target() {
+            Ok(_) => println!("local network: checked"),
+            Err(reason) => println!("local network: NOT checked, {reason}"),
+        }
+    }
+
+    /// Control for the probe: inside the sandbox too, its test command reports a target it can
+    /// reach. The relay, the one address open to it, stands in for the local network's device.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_the_network_test_reports_a_reachable_target() {
+        use std::net::Ipv4Addr;
+
+        let support = host().unwrap();
+        let h = Host::new();
+        let (port, echo) = echo_proxy();
+        // The relay's port is known only inside, from `HTTP_PROXY`.
+        let placeholder = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let script = network_test_script(1, 1, Some(placeholder), "token");
+        let relayed = script.replace("Parse('127.0.0.1')) 2)", "Parse('127.0.0.1')) $proxy.Port)");
+        assert_ne!(relayed, script);
+        let mut launch = shell_launch(
+            &relayed,
+            &ShellDirs {
+                cwd: h.workspace.clone(),
+                home: h.workspace.join(".home"),
+                tmp: h.workspace.join(".tmp"),
+            },
+            |name| std::env::var_os(name),
+        );
+        for (name, value) in proxy_env(&format!("http://127.0.0.1:{port}")) {
+            launch.env.insert(name.into(), value.into());
+        }
+        let mut policy = h.policy();
+        policy.network = Network::Proxy {
+            port,
+            id: CommandId::new(),
+        };
+        let (code, out) = run_to_end(start(launch, &policy, support).unwrap(), MINUTE).unwrap();
+        assert_eq!(code, 33, "{out}");
+        echo.join().unwrap();
     }
 
     /// Through the relay and the proxy with curl.exe and PowerShell; around them, nothing:
