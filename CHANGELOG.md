@@ -20,6 +20,9 @@ under *Unreleased*.
   longer look like one. They show their version as `0.5.0+dev`, marked *Unreleased* in the
   sidebar, *Settings → About* (with the commit) and `opengent --version`, and a release
   candidate shows its tag, such as `0.5.1-rc.1` (#245).
+- **Commands**: commits made by commands now use the address of the project's GitHub account,
+  [opengent-bot](https://github.com/opengent-bot), so GitHub shows them with its name and
+  picture instead of an unknown email. Earlier commits keep the old address (#240).
 
 ### Fixed
 
