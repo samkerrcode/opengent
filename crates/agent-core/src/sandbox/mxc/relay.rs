@@ -152,6 +152,10 @@ pub(super) struct Relay {
 
 /// The next command's relay, bound to no proxy.
 static SPARE: Spare<Relay> = Spare::new(Relay::start_unless, SPARE_IDLE);
+/// The proxy port and profile of every claim, so a live test can tell its own relays from
+/// those of the tests running beside it in this process.
+#[cfg(test)]
+static CLAIMS: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
 
 impl Relay {
     /// A relay for one command, passing connections to `127.0.0.1:proxy_port`: the spare if
@@ -164,6 +168,11 @@ impl Relay {
             _ => Self::start()?,
         };
         relay.proxy_port.store(proxy_port, Ordering::SeqCst);
+        #[cfg(test)]
+        CLAIMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((proxy_port, relay.profile.clone()));
         Ok(relay)
     }
 
@@ -256,10 +265,27 @@ pub(super) fn close_spare() {
     SPARE.close(CLOSE_TIMEOUT);
 }
 
-/// Stops the spare relay, waiting first for one being started (up to [`READY_TIMEOUT`]).
+/// The profiles of the relays claimed for the proxy on `proxy_port`. Ask while that proxy
+/// still holds the port: another could get it afterwards.
 #[cfg(test)]
-pub(super) fn discard_spare() {
-    SPARE.discard(READY_TIMEOUT);
+pub(super) fn claimed_for(proxy_port: u16) -> Vec<String> {
+    CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(port, _)| *port == proxy_port)
+        .map(|(_, profile)| profile.clone())
+        .collect()
+}
+
+/// Stops the spare relay, waiting first for one being started (up to [`READY_TIMEOUT`]).
+/// Returns its profile's name, if there was one.
+#[cfg(test)]
+pub(super) fn discard_spare() -> Option<String> {
+    // Dropped here, after its name is copied.
+    SPARE
+        .discard(READY_TIMEOUT)
+        .map(|relay| relay.profile.clone())
 }
 
 /// The profile of the spare relay, if one is ready.

@@ -129,8 +129,9 @@ impl<T: Send + 'static> Spare<T> {
         self.lock().ready.as_ref().map(f)
     }
 
-    /// Discards the spare, waiting up to `wait` for one being made.
-    pub(super) fn discard(&self, wait: Duration) {
+    /// Takes the spare out of use, waiting up to `wait` for one being made. It ends when the
+    /// caller drops it.
+    pub(super) fn discard(&self, wait: Duration) -> Option<T> {
         let (mut state, _) = self
             .changed
             .wait_timeout_while(self.lock(), wait, |s| s.keeper == Keeper::Making)
@@ -138,14 +139,14 @@ impl<T: Send + 'static> Spare<T> {
         let spare = state.ready.take();
         drop(state);
         self.changed.notify_all();
-        drop(spare);
+        spare
     }
 
     /// Discards the spare, stops one being made (waiting up to `wait` for that) and makes no
     /// more.
     pub(super) fn close(&self, wait: Duration) {
         self.lock().closed = true;
-        self.discard(wait);
+        drop(self.discard(wait));
     }
 }
 
