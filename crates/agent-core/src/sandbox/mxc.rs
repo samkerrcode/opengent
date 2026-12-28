@@ -2716,22 +2716,25 @@ mod tests {
         assert_eq!(exit, Exit::Code(0), "{out}");
         assert!(out.contains("ECHOED 4194304 SAME"), "{out}");
 
+        // This test's own relays: others run beside it in this process (#227).
+        let mut relays = relay::claimed_for(port);
+        assert!(!relays.is_empty(), "no relay was claimed for this proxy");
+
         let report = proxy.stop().await;
         let refused: Vec<String> = report.refused.iter().map(|(t, _)| t.to_string()).collect();
         assert_eq!(refused, ["denied.test:80"]);
 
-        // The relay started for the next command, unclaimed, goes too.
-        tokio::task::spawn_blocking(relay::discard_spare)
+        // The relay started for the next command, unclaimed, goes too (unless another test
+        // claimed it: then it's that test's).
+        let spare = tokio::task::spawn_blocking(relay::discard_spare)
             .await
             .unwrap();
+        relays.extend(spare);
 
         let packages = dirs::data_local_dir().unwrap().join("Packages");
-        let mine = format!("opengent.commandrelay.{}.", std::process::id());
-        let left: Vec<String> = std::fs::read_dir(packages)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(&mine))
+        let left: Vec<String> = relays
+            .into_iter()
+            .filter(|profile| packages.join(profile).exists())
             .collect();
         assert!(left.is_empty(), "relay profiles left behind: {left:?}");
     }
