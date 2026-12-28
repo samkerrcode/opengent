@@ -38,7 +38,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,10 +217,10 @@ impl SandboxBackend for Seatbelt {
         Ok(Confined::Launch(launch))
     }
 
-    /// A command given a proxy port must reach it and not another port on loopback: a macOS
-    /// release that reads `remote ip` differently leaves commands without network rather
-    /// than with more of it. So does one where the proxy can't tell the command's connections
-    /// from another program's.
+    /// A command given a proxy port must reach it, and neither another port on loopback nor
+    /// a private network: a macOS release that reads `remote ip` differently leaves commands
+    /// without network rather than with more of it. So does one where the proxy can't tell the
+    /// command's connections from another program's.
     fn probe_network(&self) -> bool {
         match network_canary() {
             Ok(()) => true,
@@ -269,6 +269,49 @@ read -r -t 8 answer <&3
 exit 0
 "#;
 
+/// Run with `$1` = an address and `$2` = a port the sandbox must refuse. Only the kernel's own
+/// refusal (EPERM; the environment is empty, so its text is in English) counts: a connection
+/// refused by the other end, timed out or without a route got past the sandbox.
+const REFUSED_CANARY: &str = r#"message=$( { exec 3<>"/dev/tcp/$1/$2"; } 2>&1 ) && exit 33
+case "$message" in *"Operation not permitted"*) exit 0 ;; esac
+printf '%s\n' "$message" >&2
+exit 34
+"#;
+
+/// An address on a private network. Nothing needs to be there: Seatbelt refuses a connection
+/// before anything is sent, so its refusal is certain either way. This process never
+/// connects to the local network itself, which would make macOS 15 and later ask the user
+/// to let the app find devices on it.
+const PRIVATE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 80);
+
+fn bash(script: &str, args: [String; 2]) -> Launch {
+    let mut all: Vec<OsString> = vec!["-c".into(), script.into(), "bash".into()];
+    all.extend(args.map(OsString::from));
+    Launch {
+        program: "/bin/bash".into(),
+        args: all,
+        cwd: "/".into(),
+        env: Default::default(),
+    }
+}
+
+/// Whether the sandbox `confine` puts a command in refuses it a connection to `target`.
+fn refuses(
+    target: SocketAddrV4,
+    confine: impl FnOnce(&mut Launch) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut launch = bash(
+        REFUSED_CANARY,
+        [target.ip().to_string(), target.port().to_string()],
+    );
+    confine(&mut launch)?;
+    match attempt(&launch.program, &launch.args, &launch.cwd)? {
+        Ran::Succeeded => Ok(()),
+        Ran::Failed { code: Some(33), .. } => Err("it could be reached".into()),
+        Ran::Failed { detail, .. } => Err(format!("the sandbox didn't refuse it ({detail})")),
+    }
+}
+
 fn network_canary() -> Result<(), String> {
     let listen = || {
         TcpListener::bind("127.0.0.1:0")
@@ -293,18 +336,12 @@ fn network_canary() -> Result<(), String> {
         },
         local_ports: Vec::new(),
     };
-    let mut launch = Launch {
-        program: "/bin/bash".into(),
-        args: vec![
-            "-c".into(),
-            NETWORK_CANARY.into(),
-            "bash".into(),
-            proxy.port().to_string().into(),
-            other.port().to_string().into(),
-        ],
-        cwd: "/".into(),
-        env: Default::default(),
-    };
+    refuses(PRIVATE, |launch| rewrite(launch, &policy))
+        .map_err(|e| format!("a private network address isn't closed to commands: {e}"))?;
+    let mut launch = bash(
+        NETWORK_CANARY,
+        [proxy.port().to_string(), other.port().to_string()],
+    );
     rewrite(&mut launch, &policy)?;
     let over = AtomicBool::new(false);
     let ran = std::thread::scope(|s| {
@@ -728,6 +765,7 @@ fn attempt(program: &Path, args: &[OsString], cwd: &Path) -> Result<Ran, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::network::{address_kind, AddressKind};
     use crate::sandbox::{shell_launch, Exit, Limits, Sandbox, ShellDirs};
     use std::collections::BTreeMap;
     use std::os::unix::ffi::OsStrExt;
@@ -1383,6 +1421,38 @@ mod tests {
         assert_eq!(Seatbelt.probe(), Probe::Enforced);
         assert_eq!(Seatbelt.name(), "seatbelt");
         assert!(Seatbelt.probe_network());
+    }
+
+    /// Only Seatbelt's refusal passes the check. Loopback stands in for the local network, so
+    /// that nothing leaves this computer when the sandbox is open.
+    #[test]
+    fn the_private_network_check_takes_only_the_sandboxs_refusal() {
+        let under = |profile: &'static str| {
+            move |launch: &mut Launch| {
+                let program = std::mem::replace(&mut launch.program, SANDBOX_EXEC.into());
+                let mut args: Vec<OsString> = ["-p", profile, "--"].map(OsString::from).into();
+                args.push(program.into());
+                args.append(&mut launch.args);
+                launch.args = args;
+                Ok(())
+            }
+        };
+        const OPEN: &str = "(version 1)\n(allow default)\n";
+        const CLOSED: &str = "(version 1)\n(allow default)\n(deny network*)\n";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(target) = listener.local_addr().unwrap() else {
+            panic!("not IPv4");
+        };
+        let e = refuses(target, under(OPEN)).unwrap_err();
+        assert!(e.contains("could be reached"), "{e}");
+        assert_eq!(refuses(target, under(CLOSED)), Ok(()));
+        // Nothing listens on port 1: the connection fails, but not because of the sandbox.
+        let nobody = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let e = refuses(nobody, under(OPEN)).unwrap_err();
+        assert!(e.contains("Connection refused"), "{e}");
+        assert_eq!(refuses(nobody, under(CLOSED)), Ok(()));
+        // The address the check uses is what it says.
+        assert_eq!(address_kind((*PRIVATE.ip()).into()), AddressKind::Private);
     }
 
     #[test]

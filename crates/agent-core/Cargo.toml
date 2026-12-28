@@ -122,7 +122,8 @@ mxc-sdk = { version = "=1.0.1", default-features = false, optional = true }
 # `Win32_Storage_FileSystem`: a rename that never replaces (`MoveFileExW`), for the Windows
 # sandbox's git guard. `Win32_System_IO`: `CancelSynchronousIo`, to stop reading a command's
 # output (already enabled through process-wrap). `Win32_NetworkManagement_IpHelper`: which
-# process holds a connection to a command's network proxy.
+# process holds a connection to a command's network proxy, and the default gateway for the sandbox's
+# network check (whose route type also needs `Win32_Networking_WinSock`).
 windows = { version = "=0.62.2", features = [
     "Data_Pdf",
     "Foundation",
@@ -132,6 +133,7 @@ windows = { version = "=0.62.2", features = [
     "System_Profile",
     "UI",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Threading",

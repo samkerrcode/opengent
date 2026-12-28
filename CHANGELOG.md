@@ -38,6 +38,9 @@ under *Unreleased*.
   crashes during a command: a suspended PowerShell process, and folders in the chat's
   workspace and the temporary folder. Short `opengent run` calls left some of those folders
   too. Existing folders are removed at a later start (#146).
+- **Tools**: canvases close to the 512 KB limit, and large files written with `write_file`, no
+  longer fail with "malformed arguments". A tool call that really is too large (over 3 MB)
+  now tells the model so, and a response with more than 16 MB of them is stopped (#261).
 
 ### Security
 
@@ -48,6 +51,9 @@ under *Unreleased*.
 - **Commands**: a command's network proxy now takes connections only from that command
   (#171). Before, another program on the computer could find its port while the command ran,
   use the domains it was allowed and cause questions in the chat.
+- **Commands**: before giving commands network, the sandbox check now also makes sure a
+  command can't reach your local network directly (#168). If it can, commands get no network.
+  On Windows, the app makes one connection to your router for this, and sends it nothing.
 
 ## 0.5.0 — 2026-12-20
 
