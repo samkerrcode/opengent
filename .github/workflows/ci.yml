@@ -25,6 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
+    env:
+      # No debug info: about a quarter off the cargo steps on Windows, and half off the cache
+      # (#231). Panics still name their file and line; only backtraces lose them.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
 
@@ -59,9 +63,10 @@ jobs:
       # through cargo's real rerun logic; `cargo check` only, a few seconds after clippy.
       - run: npm run check:release-label
       # The dev-only canvas isolation harness, so it keeps building (and its tests pass) on
-      # both platforms.
-      - run: cargo clippy -p opengent-desktop --all-targets --locked --features isolation-harness -- -D warnings
-      - run: "cargo test -p opengent-desktop --lib --locked --features isolation-harness harness::"
+      # both platforms. `--workspace`, not `-p opengent-desktop`: selecting one package resolves
+      # other dependency features, so agent-core and some 30 crates would be built twice (#231).
+      - run: cargo clippy --workspace --all-targets --locked --features opengent-desktop/isolation-harness -- -D warnings
+      - run: "cargo test --workspace --lib --locked --features opengent-desktop/isolation-harness harness::"
       - run: cargo test --workspace --locked
       - name: Bindings drift check
         run: node scripts/check-bindings.mjs

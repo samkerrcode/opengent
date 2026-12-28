@@ -217,7 +217,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   the app) at a scratch data root. `crates/cli/tests/cli.rs` drives the real binary against in-process model/MCP mocks.
 - CI (`.github/workflows/ci.yml`): PRs run `verify`'s checks, the bindings drift check and `npm run build` on macOS +
   Windows; the release-profile `tauri:build -- --no-bundle` runs only on pushes to `main` (`release-build` job).
-  The Rust cache is saved from `main` only.
+  The Rust cache is saved from `main` only. The check job builds without debug info, and its cargo steps select
+  `--workspace`: `-p` resolves other dependency features and rebuilds what the other steps already built (#231).
 - Rust version is pinned in `rust-toolchain.toml` (CI and release install from it via `rustup toolchain install`);
   bump it in its own `chore/` PR.
 - Releases (`docs/releasing.md`): `.github/workflows/release.yml` builds a universal macOS `.dmg` and Windows
