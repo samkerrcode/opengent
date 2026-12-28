@@ -14,6 +14,8 @@ under *Unreleased*.
 
 ## Unreleased
 
+## 0.5.1 — 2026-12-28
+
 ### Changed
 
 - **Platform**: builds that aren't a release (built from source, CI and test installers) no
