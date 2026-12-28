@@ -376,7 +376,8 @@ impl OpenAiCompatProvider {
         Some(found)
     }
 
-    fn build_body(request: &CompletionRequest, include_usage: bool) -> Value {
+    /// Builds the chat completion body. Pure, so the mapping is unit-tested.
+    pub(crate) fn build_body(request: &CompletionRequest, include_usage: bool) -> Value {
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         if let Some(system) = &request.system {
             messages.push(json!({ "role": "system", "content": system }));

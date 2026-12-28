@@ -57,6 +57,20 @@ fn append_block(blocks: &mut Vec<ContentBlock>, text: &str, thinking: bool) {
     }
 }
 
+/// The newest stored call with this id, if it has no result yet. Some servers reuse ids
+/// from one step to the next.
+fn waiting_call<'a>(blocks: &'a mut [ContentBlock], id: &str) -> Option<&'a mut ContentBlock> {
+    blocks
+        .iter_mut()
+        .rev()
+        .find(|b| match b {
+            ContentBlock::ToolCall { id: i, .. } => i == id,
+            ContentBlock::ToolResult { call_id, .. } => call_id == id,
+            _ => false,
+        })
+        .filter(|b| matches!(b, ContentBlock::ToolCall { .. }))
+}
+
 impl<S: RunSink> RunRecorder<S> {
     pub fn new(inner: S, db: Db, message_id: String) -> Self {
         Self {
@@ -90,13 +104,18 @@ impl<S: RunSink> RunRecorder<S> {
             // Tool events are rare and a call can then sit in `pending approval` for a
             // long time: checkpoint immediately so a crash doesn't lose them.
             RunEventPayload::ToolCall { call } => {
-                p.blocks.push(ContentBlock::ToolCall {
+                let block = ContentBlock::ToolCall {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
                     server: call.server.clone(),
                     tool: Some(call.tool.clone()),
-                });
+                };
+                // Already in its place (`record_step`); the event adds where it is routed.
+                match waiting_call(&mut p.blocks, &call.id) {
+                    Some(stored) => *stored = block,
+                    None => p.blocks.push(block),
+                }
                 self.maybe_checkpoint(&mut p, true);
             }
             RunEventPayload::ToolResult {
@@ -188,6 +207,23 @@ impl<S: RunSink> RunSink for RunRecorder<S> {
             return;
         }
         p.blocks.push(block.clone());
+        self.maybe_checkpoint(&mut p, false);
+    }
+
+    /// Replaces what the step streamed, everything since the last result, with the step
+    /// itself. The first call's event follows at once and forces the write.
+    fn record_step(&self, blocks: &[ContentBlock]) {
+        let mut p = self.progress.lock().unwrap();
+        if p.finished {
+            return;
+        }
+        let start = p
+            .blocks
+            .iter()
+            .rposition(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            .map_or(0, |i| i + 1);
+        p.blocks.truncate(start);
+        p.blocks.extend_from_slice(blocks);
         self.maybe_checkpoint(&mut p, false);
     }
 }
@@ -388,6 +424,95 @@ mod tests {
                 ContentBlock::Text { text: "b".into() },
             ],
             "text never merges across provider state"
+        );
+    }
+
+    /// Calls made in one response run one after another, so their events interleave with
+    /// the results. Stored that way, the next turn would replay one step as several.
+    #[tokio::test]
+    async fn a_step_is_stored_as_the_model_gave_it() {
+        let db = Db::in_memory().unwrap();
+        let chat = db.call(|c| create_chat(c, "t")).await.unwrap();
+        let mid = db
+            .call(move |c| begin_assistant_message(c, chat.id, RunId::new(), "p", "m"))
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rec = RunRecorder::new(tx, db.clone(), mid);
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let call = |id: &str, server: Option<&str>| ContentBlock::ToolCall {
+            id: id.into(),
+            name: "fs__list".into(),
+            arguments: serde_json::json!({}),
+            server: server.map(str::to_owned),
+            tool: Some("fs__list".into()),
+        };
+        let result = |id: &str| ContentBlock::ToolResult {
+            call_id: id.into(),
+            content: serde_json::json!([]),
+            is_error: false,
+            status: Some(ToolCallStatus::Completed),
+        };
+        let run = |id: &str| {
+            rec.send(ev(
+                RunEventPayload::ToolCall {
+                    call: ToolCallInfo {
+                        id: id.into(),
+                        name: "fs__list".into(),
+                        server: Some("fs".into()),
+                        tool: "fs__list".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                },
+                0,
+            ));
+        };
+        let finish = |id: &str| {
+            rec.send(ev(
+                RunEventPayload::ToolResult {
+                    call_id: id.into(),
+                    content: serde_json::json!([]),
+                    is_error: false,
+                    status: ToolCallStatus::Completed,
+                },
+                0,
+            ));
+        };
+        // Two steps whose calls have the same ids, as some servers number them. The second
+        // is stopped during its first call.
+        for step in ["one", "two"] {
+            rec.send(ev(RunEventPayload::TextDelta { text: step.into() }, 0));
+            rec.record_step(&[text(step), call("0", None), text("and"), call("1", None)]);
+            run("0");
+            if step == "one" {
+                finish("0");
+                run("1");
+                finish("1");
+            }
+        }
+        rec.send(ev(RunEventPayload::Cancelled, 0));
+        drop(rec);
+        let m = db
+            .call(move |c| get_chat(c, chat.id))
+            .await
+            .unwrap()
+            .messages
+            .remove(0);
+        let fs = Some("fs");
+        assert_eq!(
+            m.blocks,
+            vec![
+                text("one"),
+                call("0", fs),
+                text("and"),
+                call("1", fs),
+                result("0"),
+                result("1"),
+                text("two"),
+                call("0", fs),
+                text("and"),
+                call("1", None),
+            ]
         );
     }
 

@@ -454,16 +454,8 @@ impl RunTools {
             pinned: HashSet::new(),
         };
         if on_demand {
-            for b in history.iter().flat_map(|m| &m.blocks) {
-                match b {
-                    ContentBlock::ToolCall { name, .. } => tools.touch(name),
-                    ContentBlock::ToolResult { content, .. } => {
-                        for name in loaded_names(content) {
-                            tools.touch(&name);
-                        }
-                    }
-                    _ => {}
-                }
+            for name in history.iter().flat_map(tools_used) {
+                tools.touch(&name);
             }
         }
         tools
@@ -503,11 +495,7 @@ impl RunTools {
         if self.pinned.contains(name) || !self.catalog.iter().any(|e| e.spec.name == name) {
             return;
         }
-        self.loaded.retain(|n| n != name);
-        self.loaded.push(name.to_owned());
-        if self.loaded.len() > MAX_LOADED_TOOLS {
-            self.loaded.remove(0);
-        }
+        touch_loaded(&mut self.loaded, name);
     }
 
     /// Definitions to send with the next request.
@@ -540,6 +528,35 @@ impl RunTools {
             .map(|e| e.def_tokens)
             .sum::<u32>();
         tokens
+    }
+
+    /// `definition_tokens` as it was at each message of `history`, when only the tools
+    /// loaded by then were offered. Empty when tools don't load on demand: it never changed.
+    pub fn definition_tokens_at(&self, history: &[Message]) -> Vec<u32> {
+        if !self.on_demand {
+            return Vec::new();
+        }
+        let mut always = definitions_tokens([&find_tools_spec(self.search_limit)]);
+        let mut loadable: HashMap<&str, u32> = HashMap::new();
+        for e in &self.catalog {
+            if self.pinned.contains(&e.spec.name) {
+                always += e.def_tokens;
+            } else {
+                loadable.insert(&e.spec.name, e.def_tokens);
+            }
+        }
+        let mut loaded = Vec::new();
+        history
+            .iter()
+            .map(|m| {
+                for name in tools_used(m) {
+                    if loadable.contains_key(name.as_str()) {
+                        touch_loaded(&mut loaded, &name);
+                    }
+                }
+                always + loaded.iter().map(|n| loadable[n.as_str()]).sum::<u32>()
+            })
+            .collect()
     }
 
     /// Marks a catalog tool as loaded so the next request offers its definition. Returns
@@ -631,6 +648,27 @@ impl RunTools {
             is_error: false,
         }
     }
+}
+
+/// Makes `name` the most recently used of the loaded tools, dropping the oldest over the limit.
+fn touch_loaded(loaded: &mut Vec<String>, name: &str) {
+    loaded.retain(|n| n != name);
+    loaded.push(name.to_owned());
+    if loaded.len() > MAX_LOADED_TOOLS {
+        loaded.remove(0);
+    }
+}
+
+/// Names of the tools a stored message called or loaded, in order.
+fn tools_used(m: &Message) -> Vec<String> {
+    m.blocks
+        .iter()
+        .flat_map(|b| match b {
+            ContentBlock::ToolCall { name, .. } => vec![name.clone()],
+            ContentBlock::ToolResult { content, .. } => loaded_names(content),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 fn loaded_names(content: &Value) -> Vec<String> {
@@ -775,6 +813,47 @@ pub(crate) mod tests {
             server_name: "Native tools".into(),
             tool: name.into(),
         }
+    }
+
+    #[test]
+    fn past_definition_costs_count_only_what_was_loaded_by_then() {
+        let mut namer = ToolNamer::new();
+        let catalog: Vec<ToolEntry> = (0..MAX_LOADED_TOOLS + 3)
+            .map(|i| entry("fs", &format!("t{i}"), &"d".repeat(30 * i), &mut namer))
+            .collect();
+        let names: Vec<String> = catalog.iter().map(|e| e.spec.name.clone()).collect();
+        let loads = |names: &[String]| Message {
+            role: Role::Assistant,
+            blocks: vec![ContentBlock::ToolResult {
+                call_id: "c".into(),
+                content: json!([{ "type": "loaded_tools", "names": names }]),
+                is_error: false,
+                status: None,
+            }],
+        };
+        let history = [
+            Message::text(Role::User, "hi"),
+            loads(&names[1..3]),
+            Message::text(Role::User, "more"),
+            // Past the limit: the oldest are no longer offered.
+            loads(&names[3..]),
+            Message::text(Role::User, "again"),
+        ];
+        let tools = |history: &[Message], on_demand| {
+            let host = Arc::new(NoopHost);
+            RunTools::new(host, catalog.clone(), on_demand, 5, history, 8192)
+                .with_pinned([names[0].clone()])
+        };
+        let at = tools(&history, true).definition_tokens_at(&history);
+        // What a run started at each message was offered.
+        let then: Vec<u32> = (1..=history.len())
+            .map(|n| tools(&history[..n], true).definition_tokens())
+            .collect();
+        assert_eq!(at, then);
+        assert!(at[0] < at[1] && at[1] == at[2] && at[2] < at[3], "{at:?}");
+        assert!(tools(&history, false)
+            .definition_tokens_at(&history)
+            .is_empty());
     }
 
     #[test]

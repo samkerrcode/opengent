@@ -14,6 +14,19 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Chat**: each request now repeats the one before it exactly and adds what is new, so
+  providers that cache prompts can reuse more of a long chat, and newer Claude models keep
+  their reasoning from turn to turn. Long tool results are no longer cut to 2,000 characters
+  on the next message. When a chat outgrows the model, old tool results and images are
+  reduced before any message is left out, in larger and rarer steps (#155).
+
+### Fixed
+
+- **Chat**: tool calls a model makes together are stored together, so later messages no
+  longer show them to the model as separate steps (#155).
+
 ## 0.5.1 — 2026-12-28
 
 ### Changed
