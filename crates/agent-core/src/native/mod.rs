@@ -30,10 +30,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::config::DataRoot;
-use crate::domain::ChatId;
+use crate::domain::{ChatId, ToolPolicy};
 use crate::mcp::{PermissionScope, ToolInfo};
 use crate::sandbox::{Probe, Sandbox, SandboxStatus};
-use crate::settings::NativeToolsSettings;
+use crate::settings::{CommandNetwork, NativeToolsSettings};
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
 use crate::Result;
@@ -248,6 +248,24 @@ impl NativeTools {
             let native = self.clone();
             std::thread::spawn(move || native.sandbox.sweep_checks());
         }
+    }
+
+    /// Gets ready in the background for the first command that may use the network, if
+    /// `settings` let commands use it. For a host that stays open: a short one would pay for
+    /// it (about two seconds of work on Windows) and likely end without a command.
+    pub fn warm_network(self: &Arc<Self>, settings: NativeToolsSettings) {
+        if !settings.enabled
+            || settings.network == CommandNetwork::Off
+            || settings.policy(command::RUN_COMMAND) == ToolPolicy::Block
+        {
+            return;
+        }
+        let native = self.clone();
+        std::thread::spawn(move || {
+            if native.commands_network(&settings) {
+                native.sandbox.warm_network();
+            }
+        });
     }
 
     /// Removes what commands left in chat workspaces when an earlier process was killed while
@@ -521,6 +539,91 @@ mod tests {
                 "network {network}, resolves {resolves}, opted in {}",
                 settings.allow_name_lookups
             );
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Says when it's asked to get ready.
+    struct Warmed(std::sync::mpsc::Sender<()>);
+
+    impl SandboxBackend for Warmed {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> std::result::Result<Confined, String> {
+            Err("not in this test".into())
+        }
+        fn probe_network(&self) -> bool {
+            true
+        }
+        fn network_resolves_names(&self) -> bool {
+            true
+        }
+        fn warm_network(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Nothing is started ahead for commands that can't use it, nor by the probe alone.
+    #[test]
+    fn the_network_is_warmed_only_where_commands_may_use_it() {
+        let tmp = std::env::temp_dir().join(format!("opengent-native-{}", uuid::Uuid::new_v4()));
+        let root = resolve_data_root(Some(&tmp)).unwrap();
+        let on = NativeToolsSettings {
+            enabled: true,
+            allow_name_lookups: true,
+            ..NativeToolsSettings::default()
+        };
+        let blocked = [(command::RUN_COMMAND.to_owned(), ToolPolicy::Block)];
+        for (what, settings, expected) in [
+            ("on", on.clone(), true),
+            (
+                "not opted in",
+                NativeToolsSettings {
+                    allow_name_lookups: false,
+                    ..on.clone()
+                },
+                false,
+            ),
+            (
+                "native tools off",
+                NativeToolsSettings {
+                    enabled: false,
+                    ..on.clone()
+                },
+                false,
+            ),
+            (
+                "network off",
+                NativeToolsSettings {
+                    network: CommandNetwork::Off,
+                    ..on.clone()
+                },
+                false,
+            ),
+            (
+                "commands blocked",
+                NativeToolsSettings {
+                    tool_policies: blocked.into(),
+                    ..on.clone()
+                },
+                false,
+            ),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let native = Arc::new(NativeTools::with_sandbox(
+                &root,
+                Sandbox::with_backend(Arc::new(Warmed(tx))),
+            ));
+            assert!(native.sandbox().network_available());
+            assert!(rx.try_recv().is_err(), "{what}: warmed by the probe");
+            native.warm_network(settings);
+            drop(native);
+            // Ends without a message once the backend is gone.
+            assert_eq!(rx.recv().is_ok(), expected, "{what}");
         }
         let _ = std::fs::remove_dir_all(tmp);
     }

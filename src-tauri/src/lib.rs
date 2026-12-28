@@ -162,6 +162,7 @@ pub fn run() {
                 // Stop every MCP server (and its process tree) before teardown.
                 if let Some(state) = app.try_state::<AppState>() {
                     state.services.mcp.shutdown();
+                    state.services.native.sandbox().shutdown();
                 }
             }
         });

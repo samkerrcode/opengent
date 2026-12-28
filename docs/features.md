@@ -1037,8 +1037,9 @@ the next command. Other differences from macOS:
   connect directly can't reach them.
 - Starting a relay takes about two seconds, so once a command has used one, the app starts
   the next command's relay in the background. Each relay still serves one command only; one
-  nobody uses within five minutes is stopped. The first command that may use the network
-  after the app starts, or after a pause, still waits for its relay.
+  nobody uses within five minutes is stopped, as it is when the app quits. If commands may
+  use the network, the app also starts one when it opens. The first such command of an
+  `opengent run`, or after a pause, still waits for its relay.
 
 **Limits.**
 

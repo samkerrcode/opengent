@@ -108,9 +108,11 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   that pipes each connection over two named pipes (DACL: that AC SID only) to a host `Bridge`, which checks the
   client PID and connects to the proxy; the command gets egress deny, host loopback off, inbound on and
   `allowedProxyPeer` = the relay profile, so it reaches only that listener, and the proxy variables are pointed
-  at the relay's port. Once a command has claimed a relay, the next one is started in the
-  background (`Relay::claim`; a spare is bound to no proxy until claimed, never reused, and
-  dropped after `SPARE_IDLE`). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  at the relay's port. The relay is claimed only once the request has passed its first check. Once a
+  proxied command has started, the next one's relay is started in the background (`mxc/spare.rs`: at most one
+  spare and one thread; a spare is bound to no proxy until claimed, never reused, and dropped after
+  `SPARE_IDLE` or by `Sandbox::shutdown`, which every host calls on a clean exit). The probe starts none; only the
+  app asks for one at startup (`NativeTools::warm_network`, if its settings let commands use the network). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
   ports, the default gateway and the internet are refused; the gateway (`mxc/gateway.rs`) only when the host itself
   connects to its port 80, else that part is skipped and logged, #168; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
   which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect

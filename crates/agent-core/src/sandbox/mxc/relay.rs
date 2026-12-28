@@ -23,16 +23,18 @@
 //! profiles left behind by a process that died are deleted by the next one to start a relay.
 //!
 //! Starting a relay takes most of two seconds (a new profile, then PowerShell in it), so
-//! once a command has claimed one, the next is started in the background: a spare, never
+//! once a command has started, the next one's is started in the background: a spare, never
 //! used before and bound to no proxy (its bridge drops every connection) until a command
-//! claims it. A spare nobody claims within [`SPARE_IDLE`] is discarded.
+//! claims it. A spare nobody claims within [`SPARE_IDLE`] is discarded, as it is when the
+//! process ends cleanly. The network check leaves none (a short command line run may never
+//! use it); a host that expects commands asks for one (`Sandbox::warm_network`).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -65,6 +67,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::super::peer;
+use super::spare::Spare;
 
 /// Profile names: this prefix, the owning process's id, and a random part. Lowercase, as
 /// Windows names the profile's folder.
@@ -73,6 +76,11 @@ pub(super) const PREFIX: &str = "opengent.commandrelay.";
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a spare relay waits to be claimed before it's discarded.
 const SPARE_IDLE: Duration = Duration::from_secs(5 * 60);
+/// How long an ending process waits for a spare that is still being started to stop. Its
+/// profile is left for the next process to delete if that isn't enough.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The error of a start that was given up.
+const STOPPED: &str = "its network relay was stopped while starting";
 /// How long a pipe client has to send its connection id.
 const ID_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections waiting for their other pipe, and connections held at once; past these,
@@ -142,34 +150,33 @@ pub(super) struct Relay {
     proxy_port: Arc<AtomicU16>,
 }
 
-/// The spare relay and its generation (so an idle timer discards only the one it was set
-/// for), and whether one is being started.
-static SPARE: Mutex<Option<(u64, Relay)>> = Mutex::new(None);
-static WARMING: AtomicBool = AtomicBool::new(false);
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The next command's relay, bound to no proxy.
+static SPARE: Spare<Relay> = Spare::new(Relay::start_unless, SPARE_IDLE);
 
 impl Relay {
     /// A relay for one command, passing connections to `127.0.0.1:proxy_port`: the spare if
-    /// one is ready, else a new one (which blocks until it listens). Either way, a new
-    /// spare is started in the background for the next command.
+    /// one is ready, else a new one (which blocks until it listens). Doesn't start the next
+    /// spare: see [`warm_spare`].
     pub(super) fn claim(proxy_port: u16) -> Result<Self, String> {
-        let spare = SPARE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .map(|(_, relay)| relay);
-        let relay = match spare {
+        let relay = match SPARE.take() {
             Some(relay) if relay.running() => relay,
             // Dropped here: one that stopped is no use.
             _ => Self::start()?,
         };
         relay.proxy_port.store(proxy_port, Ordering::SeqCst);
-        warm_spare();
         Ok(relay)
     }
 
     /// Starts a relay bound to no proxy yet. Blocks until it listens.
     pub(super) fn start() -> Result<Self, String> {
+        Self::start_unless(&|| false)
+    }
+
+    /// [`Relay::start`], given up (and cleaned up) soon after `stop` returns true.
+    fn start_unless(stop: &dyn Fn() -> bool) -> Result<Self, String> {
+        if stop() {
+            return Err(STOPPED.into());
+        }
         static PRUNED: Once = Once::new();
         PRUNED.call_once(prune_stale_profiles);
 
@@ -212,7 +219,7 @@ impl Relay {
         relay_pid.store(pid, Ordering::SeqCst);
         relay.job = Some(job);
         relay.process = Some(process);
-        relay.port = wait_ready(&ready, relay.process.as_ref().expect("just set"))?;
+        relay.port = wait_ready(&ready, relay.process.as_ref().expect("just set"), stop)?;
         Ok(relay)
     }
 
@@ -240,62 +247,25 @@ impl Relay {
 
 /// Starts a spare relay in the background, unless one is ready or being started. It is
 /// discarded after [`SPARE_IDLE`] if no command has claimed it.
-fn warm_spare() {
-    if SPARE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
-        || WARMING.swap(true, Ordering::SeqCst)
-    {
-        return;
-    }
-    let started = std::thread::Builder::new()
-        .name("command-relay-spare".into())
-        .spawn(|| {
-            let begun = Instant::now();
-            let relay = Relay::start();
-            let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
-            match relay {
-                Ok(relay) => {
-                    tracing::debug!(
-                        ms = begun.elapsed().as_millis(),
-                        "command sandbox: spare relay ready"
-                    );
-                    let old = SPARE
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .replace((generation, relay));
-                    WARMING.store(false, Ordering::SeqCst);
-                    drop(old);
-                }
-                Err(e) => {
-                    WARMING.store(false, Ordering::SeqCst);
-                    tracing::debug!(error = %e, "command sandbox: a spare relay didn't start");
-                    return;
-                }
-            }
-            std::thread::sleep(SPARE_IDLE);
-            let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
-            let idle = spare
-                .take_if(|(g, _)| *g == generation)
-                .map(|(_, relay)| relay);
-            drop(spare);
-            drop(idle);
-        });
-    if started.is_err() {
-        WARMING.store(false, Ordering::SeqCst);
-    }
+pub(super) fn warm_spare() {
+    SPARE.warm();
+}
+
+/// Stops the spare relay, or one being started, and starts no more: the process is ending.
+pub(super) fn close_spare() {
+    SPARE.close(CLOSE_TIMEOUT);
 }
 
 /// Stops the spare relay, waiting first for one being started (up to [`READY_TIMEOUT`]).
 #[cfg(test)]
 pub(super) fn discard_spare() {
-    let deadline = Instant::now() + READY_TIMEOUT;
-    while WARMING.load(Ordering::SeqCst) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner).take();
-    drop(spare);
+    SPARE.discard(READY_TIMEOUT);
+}
+
+/// The profile of the spare relay, if one is ready.
+#[cfg(test)]
+pub(super) fn spare_profile() -> Option<String> {
+    SPARE.peek(|relay| relay.profile.clone())
 }
 
 impl Drop for Relay {
@@ -316,8 +286,8 @@ impl Drop for Relay {
     }
 }
 
-/// Waits for the relay to write its port to `ready`, or to exit.
-fn wait_ready(ready: &Path, process: &OwnedHandle) -> Result<u16, String> {
+/// Waits for the relay to write its port to `ready`, to exit, or for `stop`.
+fn wait_ready(ready: &Path, process: &OwnedHandle, stop: &dyn Fn() -> bool) -> Result<u16, String> {
     let started = Instant::now();
     loop {
         // The port and a newline, written at once: anything else is a write in progress.
@@ -328,6 +298,9 @@ fn wait_ready(ready: &Path, process: &OwnedHandle) -> Result<u16, String> {
         }
         if unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) } == WAIT_OBJECT_0 {
             return Err("its network relay stopped while starting".into());
+        }
+        if stop() {
+            return Err(STOPPED.into());
         }
         if started.elapsed() > READY_TIMEOUT {
             return Err("its network relay didn't start".into());
@@ -776,6 +749,30 @@ mod tests {
             .join("Packages")
             .join(profile)
             .exists()
+    }
+
+    /// A relay told to stop while it starts does, and leaves no profile.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_a_stopped_start_leaves_no_profile() {
+        let mine = format!("{PREFIX}{}.", std::process::id());
+        let profiles = || {
+            std::fs::read_dir(dirs::data_local_dir().unwrap().join("Packages"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&mine))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = profiles();
+        // The second time it's asked: PowerShell is starting.
+        let asked = std::cell::Cell::new(0);
+        let started = Relay::start_unless(&|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        });
+        assert_eq!(started.err().as_deref(), Some(STOPPED));
+        assert_eq!(profiles(), before);
     }
 
     /// A profile whose process is gone is deleted; this process's own are kept.

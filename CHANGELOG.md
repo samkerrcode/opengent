@@ -23,6 +23,9 @@ under *Unreleased*.
 - **Commands**: commits made by commands now use the address of the project's GitHub account,
   [opengent-bot](https://github.com/opengent-bot), so GitHub shows them with its name and
   picture instead of an unknown email. Earlier commits keep the old address (#240).
+- **Commands**: on Windows, less background work for commands' network relays (#218). One is
+  started ahead only when commands may use the network, `opengent run` no longer starts one
+  before a command has needed it, and an unused one is removed when the app quits.
 
 ### Fixed
 

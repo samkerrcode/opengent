@@ -46,7 +46,7 @@
 //! those: `probe` and every run check the exact request spawned with the SDK (`v1::probe`,
 //! which shares the spawn's tier selection) and refuse it unless it runs in a BaseContainer
 //! without ACL changes. (A proxied run is also checked earlier with a stand-in relay port
-//! and profile, so it's refused before its relay is waited for.) A host without the
+//! and profile, so it's refused before it takes a relay.) A host without the
 //! BaseContainer API is `Unavailable`, which leaves the user's unsandboxed opt-in; a host with
 //! it whose check fails is `Failed`: commands are refused, opt-in or not, until a later check
 //! passes.
@@ -64,6 +64,7 @@ use mxc_sdk::v1;
 mod gateway;
 mod relay;
 mod repos;
+mod spare;
 
 use super::exec::plain;
 use super::{
@@ -111,7 +112,12 @@ impl SandboxBackend for Mxc {
 
     fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
         let support = host().map_err(HostError::into_reason)?;
-        Ok(Confined::Started(Box::new(start(launch, policy, support)?)))
+        let started = start(launch, policy, support)?;
+        if started.relay.is_some() {
+            // For the next command.
+            relay::warm_spare();
+        }
+        Ok(Confined::Started(Box::new(started)))
     }
 
     /// Runs a test command with a proxy: through its relay it must reach a listener standing
@@ -129,6 +135,14 @@ impl SandboxBackend for Mxc {
                 false
             }
         }
+    }
+
+    fn warm_network(&self) {
+        relay::warm_spare();
+    }
+
+    fn shutdown(&self) {
+        relay::close_spare();
     }
 
     /// The identity-scoped proxy mode comes with Windows' DNS client (see the module doc).
@@ -525,8 +539,8 @@ fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String)
 }
 
 /// Starts `launch` in a BaseContainer confined to `policy`. A proxied command gets a relay
-/// of its own (claimed while the request is checked: usually a spare started ahead), and
-/// its proxy variables point at it.
+/// of its own (usually a spare started ahead), claimed once the request has passed a first
+/// check, and its proxy variables point at it.
 fn start(
     mut launch: Launch,
     policy: &SandboxPolicy,
@@ -536,18 +550,6 @@ fn start(
         return Err("this sandbox doesn't allow unrestricted network access".into());
     }
     let begun = Instant::now();
-    let relay = match policy.network {
-        Network::Proxy { port, .. } => Some(std::thread::spawn(move || {
-            let started = Instant::now();
-            let relay = Relay::claim(port);
-            tracing::debug!(
-                ms = started.elapsed().as_millis(),
-                "command sandbox: relay claimed"
-            );
-            relay
-        })),
-        Network::Blocked | Network::Unrestricted => None,
-    };
     let home = dirs::home_dir()
         .and_then(|h| std::fs::canonicalize(h).ok())
         .map(|h| plain(&h));
@@ -579,24 +581,28 @@ fn start(
         denied = paths.deny.len(),
         "command sandbox: planned"
     );
-    // Refused early, while the relay starts: with `mxc-sdk` 1.0.1 the tier doesn't depend
-    // on the relay's port or profile name (a live test checks it after an SDK bump). The
-    // request spawned is checked again below, so a later SDK that reads them can't run it
-    // in a weaker tier.
-    let stand_in = relay.as_ref().map(|_| Peer::stand_in());
+    // Refused before it takes a relay, so a refusal doesn't use up the spare: with `mxc-sdk`
+    // 1.0.1 the tier doesn't depend on the relay's port or profile name (a live test checks
+    // it after an SDK bump). The request spawned is checked again below, so a later SDK that
+    // reads them can't run it in a weaker tier.
+    let stand_in = matches!(policy.network, Network::Proxy { .. }).then(Peer::stand_in);
     let checking = Instant::now();
     check(&request(&launch, &paths, stand_in.as_ref())?)?;
     tracing::debug!(
         ms = checking.elapsed().as_millis(),
         "command sandbox: checked"
     );
-    let relay = match relay {
-        Some(started) => Some(
-            started
-                .join()
-                .map_err(|_| "its network relay stopped unexpectedly".to_owned())??,
-        ),
-        None => None,
+    let relay = match policy.network {
+        Network::Proxy { port, .. } => {
+            let claiming = Instant::now();
+            let relay = Relay::claim(port)?;
+            tracing::debug!(
+                ms = claiming.elapsed().as_millis(),
+                "command sandbox: relay claimed"
+            );
+            Some(relay)
+        }
+        Network::Blocked | Network::Unrestricted => None,
     };
     let peer = relay.as_ref().map(|r| Peer {
         port: r.port(),
@@ -640,7 +646,7 @@ fn start(
     Ok(Contained {
         process,
         _folders: folders,
-        _relay: relay,
+        relay,
         guard,
     })
 }
@@ -1217,8 +1223,8 @@ struct Contained {
     process: v1::MxcProcess,
     /// Held, not used: the container's folder is removed when dropped.
     _folders: Option<ContainerFolders>,
-    /// Held, not used: stops when dropped.
-    _relay: Option<Relay>,
+    /// Held until the command has ended: stops when dropped.
+    relay: Option<Relay>,
     guard: Guard,
 }
 
@@ -2899,7 +2905,7 @@ mod tests {
                 Contained {
                     process,
                     _folders: None,
-                    _relay: None,
+                    relay: None,
                     guard: Guard::default(),
                 },
                 MINUTE,
@@ -2940,11 +2946,17 @@ mod tests {
 
         // Claims never hand out the same relay twice.
         let port = proxy.local_addr().unwrap().port();
-        let first = Relay::claim(port).unwrap();
         relay::discard_spare();
+        let first = Relay::claim(port).unwrap();
+        assert_eq!(
+            relay::spare_profile(),
+            None,
+            "a claim alone starts no spare"
+        );
+        relay::warm_spare();
+        let spare = wait_for_spare();
         let second = Relay::claim(port).unwrap();
-        // Ready by now unless its start failed: then the third is a new one anyway.
-        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(second.profile(), spare);
         let third = Relay::claim(port).unwrap();
         let profiles = [first.profile(), second.profile(), third.profile()];
         assert!(
@@ -2952,6 +2964,63 @@ mod tests {
             "{profiles:?}"
         );
         drop((first, second, third));
+        relay::discard_spare();
+    }
+
+    /// The profile of the spare relay, once it's ready.
+    fn wait_for_spare() -> String {
+        let deadline = Instant::now() + MINUTE;
+        loop {
+            if let Some(profile) = relay::spare_profile() {
+                return profile;
+            }
+            assert!(Instant::now() < deadline, "no spare relay");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The network check leaves no spare relay behind; a proxied command does; and one that
+    /// is refused leaves the spare for the next command, which gets it.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_only_commands_that_run_use_or_start_a_spare_relay() {
+        let support = host().unwrap();
+        relay::discard_spare();
+        network_test_run(support).unwrap();
+        assert_eq!(relay::spare_profile(), None);
+
+        let h = Host::new();
+        std::fs::create_dir_all(h.base.join(r"rw\.git")).unwrap();
+        let mut policy = h.policy();
+        policy.network = Network::Proxy {
+            port: 9,
+            id: CommandId::new(),
+        };
+        let launch = || {
+            shell_launch(
+                "'ok'",
+                &ShellDirs {
+                    cwd: h.workspace.clone(),
+                    home: h.workspace.join(".home"),
+                    tmp: h.workspace.join(".tmp"),
+                },
+                |name| std::env::var_os(name),
+            )
+        };
+        drop(Mxc.confine(launch(), &policy).unwrap());
+        let spare = wait_for_spare();
+
+        let unguarded = Support {
+            guard: false,
+            ..support
+        };
+        let refused = start(launch(), &policy, unguarded).err().expect("refused");
+        assert!(refused.contains("git"), "{refused}");
+        assert_eq!(relay::spare_profile().as_ref(), Some(&spare));
+
+        let next = start(launch(), &policy, support).unwrap();
+        assert_eq!(next.relay.as_ref().unwrap().profile(), spare);
+        drop(next);
         relay::discard_spare();
     }
 

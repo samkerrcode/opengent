@@ -1245,6 +1245,49 @@ async fn network_questions_are_refused_without_a_terminal() {
     );
 }
 
+/// Windows: a run whose command used the network ends without leaving a relay's AppContainer
+/// profile behind, its command's own or the spare started after it (#218). Run by hand, with
+/// nothing else using the sandbox: `cargo test -p opengent-cli --test cli -- --ignored`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Windows 11 24H2 or later"]
+async fn live_a_run_with_network_leaves_no_relay_profile() {
+    let app = App::new().await;
+    let model = app.model();
+    let settings = SettingsStore::load(&app.r.root).unwrap();
+    settings
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    settings.set_name_lookups(true).unwrap();
+    let child = app
+        .r
+        .cmd(&["run", "--json", "--model", &model, "call run_command"])
+        .env(agent_core::config::log_env_var(), "debug")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mine = format!("opengent.commandrelay.{}.", child.id());
+    let o = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    // The network check's and the command's.
+    let claimed = stderr(&o).matches("relay claimed").count();
+    assert_eq!(claimed, 2, "{}", stderr(&o));
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+    let left: Vec<String> = std::fs::read_dir(packages)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&mine))
+        .collect();
+    assert!(left.is_empty(), "{left:?}: {}", stderr(&o));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn charts_are_created_and_summarized_on_the_terminal() {
     let app = App::new().await;

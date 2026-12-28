@@ -197,6 +197,12 @@ pub trait SandboxBackend: Send + Sync {
     fn probe_network(&self) -> bool {
         false
     }
+    /// Gets ready in the background for a proxied command that is likely to come, where that
+    /// makes it start sooner. Only called after `probe_network` returned true.
+    fn warm_network(&self) {}
+    /// Ends what the backend keeps ready between commands: the process is about to exit. May
+    /// block briefly.
+    fn shutdown(&self) {}
     /// Whether a proxied command can also look up any domain name through the system's
     /// resolver, which this backend can't prevent (and a lookup can carry data out). Such a
     /// backend's network is used only after the user's opt-in.
@@ -428,6 +434,19 @@ impl Sandbox {
                 }
                 ok
             })
+    }
+
+    /// See [`SandboxBackend::warm_network`]. Probes (blocking) on first use; does nothing
+    /// where commands can't be given a proxy.
+    pub fn warm_network(&self) {
+        if self.network_available() {
+            self.backend.warm_network();
+        }
+    }
+
+    /// See [`SandboxBackend::shutdown`]. For a host that is ending cleanly.
+    pub fn shutdown(&self) {
+        self.backend.shutdown();
     }
 
     /// Whether a proxied command can also look up any domain name (see

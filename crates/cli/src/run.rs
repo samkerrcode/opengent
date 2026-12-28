@@ -182,6 +182,7 @@ async fn execute(
     let s = &session.services;
     let result = execute_in(&opts, s, interactive).await;
     s.mcp.shutdown();
+    s.native.sandbox().shutdown();
     result
 }
 
