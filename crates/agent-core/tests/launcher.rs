@@ -1061,6 +1061,11 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
 async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
     let h = harness();
     let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    // Without this, "no network" below could be a failed check instead of the default.
+    assert!(
+        h.services.native.sandbox().network_available(),
+        "the sandbox's network check failed on this computer"
+    );
     assert!(
         system.contains("Commands have no network access")
             && !system.contains("only through a proxy"),
@@ -1077,13 +1082,14 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
 /// allowed until the user says so.
 #[cfg(any(target_os = "macos", windows))]
 fn assert_asks_for_every_domain(system: &str) {
-    assert!(
-        system.contains("only through a proxy")
-            && system.contains("No domains are allowed yet.")
-            && system.contains("the user is asked while the command waits")
-            && !system.contains("no network access"),
-        "{system}"
-    );
+    for expected in [
+        "only through a proxy",
+        "No domains are allowed yet.",
+        "the user is asked while the command waits",
+    ] {
+        assert!(system.contains(expected), "no {expected:?} in: {system}");
+    }
+    assert!(!system.contains("no network access"), "{system}");
 }
 
 /// Runs a command in a new chat without the unsandboxed opt-in, checks that it can write in
