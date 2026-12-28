@@ -253,19 +253,18 @@ impl NativeTools {
     /// Gets ready in the background for the first command that may use the network, if
     /// `settings` let commands use it. For a host that stays open: a short one would pay for
     /// it (about two seconds of work on Windows) and likely end without a command.
-    pub fn warm_network(self: &Arc<Self>, settings: NativeToolsSettings) {
+    pub fn warm_network(self: &Arc<Self>, settings: &NativeToolsSettings) {
         if !settings.enabled
             || settings.network == CommandNetwork::Off
             || settings.policy(command::RUN_COMMAND) == ToolPolicy::Block
+            // The part of `commands_network` that needs no probe, so no thread waits for one
+            // in vain.
+            || (!settings.allow_name_lookups && self.sandbox.network_resolves_names())
         {
             return;
         }
         let native = self.clone();
-        std::thread::spawn(move || {
-            if native.commands_network(&settings) {
-                native.sandbox.warm_network();
-            }
-        });
+        std::thread::spawn(move || native.sandbox.warm_network());
     }
 
     /// Removes what commands left in chat workspaces when an earlier process was killed while
@@ -620,7 +619,7 @@ mod tests {
             ));
             assert!(native.sandbox().network_available());
             assert!(rx.try_recv().is_err(), "{what}: warmed by the probe");
-            native.warm_network(settings);
+            native.warm_network(&settings);
             drop(native);
             // Ends without a message once the backend is gone.
             assert_eq!(rx.recv().is_ok(), expected, "{what}");

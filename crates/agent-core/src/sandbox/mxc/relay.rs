@@ -76,8 +76,10 @@ pub(super) const PREFIX: &str = "opengent.commandrelay.";
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a spare relay waits to be claimed before it's discarded.
 const SPARE_IDLE: Duration = Duration::from_secs(5 * 60);
-/// How long an ending process waits for a spare that is still being started to stop. Its
-/// profile is left for the next process to delete if that isn't enough.
+/// How long an ending process waits for a spare that is still being started, or already being
+/// discarded, to be gone. Its profile is left for the next process to delete if that isn't
+/// enough. Stopping a ready spare isn't bounded by this: it takes about 12 ms (measured on
+/// Windows 11), and at worst the wait for its process in [`Relay`]'s drop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The error of a start that was given up.
 const STOPPED: &str = "its network relay was stopped while starting";

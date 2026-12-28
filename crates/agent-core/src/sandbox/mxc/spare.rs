@@ -33,6 +33,8 @@ enum Keeper {
     Making,
     /// Waiting for the spare to be taken or to have idled too long.
     Watching,
+    /// Discarding a spare that idled too long.
+    Discarding,
 }
 
 impl<T: Send + 'static> Spare<T> {
@@ -106,7 +108,7 @@ impl<T: Send + 'static> Spare<T> {
             );
             state.keeper = Keeper::Watching;
             self.changed.notify_all();
-            let (mut state, _) = self
+            (state, _) = self
                 .changed
                 .wait_timeout_while(state, self.idle, |s| {
                     s.keeper == Keeper::Watching && s.ready.is_some()
@@ -115,10 +117,20 @@ impl<T: Send + 'static> Spare<T> {
             if state.keeper == Keeper::Making {
                 continue;
             }
-            let idle = state.ready.take();
+            if let Some(idle) = state.ready.take() {
+                state.keeper = Keeper::Discarding;
+                drop(state);
+                // Not under the lock: it takes a while. `close` waits for it.
+                drop(idle);
+                state = self.lock();
+                if state.keeper == Keeper::Making {
+                    // Asked for another meanwhile.
+                    continue;
+                }
+            }
             state.keeper = Keeper::Gone;
             drop(state);
-            drop(idle);
+            self.changed.notify_all();
             return;
         }
     }
@@ -129,12 +141,14 @@ impl<T: Send + 'static> Spare<T> {
         self.lock().ready.as_ref().map(f)
     }
 
-    /// Takes the spare out of use, waiting up to `wait` for one being made. It ends when the
-    /// caller drops it.
+    /// Takes the spare out of use, waiting up to `wait` for one being made or already being
+    /// discarded. It ends when the caller drops it.
     pub(super) fn discard(&self, wait: Duration) -> Option<T> {
         let (mut state, _) = self
             .changed
-            .wait_timeout_while(self.lock(), wait, |s| s.keeper == Keeper::Making)
+            .wait_timeout_while(self.lock(), wait, |s| {
+                matches!(s.keeper, Keeper::Making | Keeper::Discarding)
+            })
             .unwrap_or_else(PoisonError::into_inner);
         let spare = state.ready.take();
         drop(state);
@@ -142,8 +156,8 @@ impl<T: Send + 'static> Spare<T> {
         spare
     }
 
-    /// Discards the spare, stops one being made (waiting up to `wait` for that) and makes no
-    /// more.
+    /// Discards the spare, stops one being made and makes no more. `wait` bounds the wait for
+    /// the keeper, not the drop of a spare that is ready.
     pub(super) fn close(&self, wait: Duration) {
         self.lock().closed = true;
         drop(self.discard(wait));
@@ -278,5 +292,126 @@ mod tests {
         assert!(begun.elapsed() < LONG / 2, "it was waited for");
         assert!(!ready(spare));
         assert!(spare.lock().keeper == Keeper::Gone);
+    }
+
+    #[test]
+    fn a_failed_make_allows_another() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SPARE: Spare<()> = Spare::new(
+            |_| match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("failed".into()),
+                _ => Ok(()),
+            },
+            LONG,
+        );
+        SPARE.warm();
+        wait_until("the keeper stayed", || {
+            CALLS.load(Ordering::SeqCst) == 1 && SPARE.lock().keeper == Keeper::Gone
+        });
+        assert!(SPARE.take().is_none());
+        SPARE.warm();
+        wait_until("no spare", || SPARE.peek(|_| ()).is_some());
+    }
+
+    /// Closing gives up on a spare that ignores the request to stop, and one that is finished
+    /// after that is discarded, not kept.
+    #[test]
+    fn a_spare_finished_after_closing_is_discarded() {
+        static MAKING: AtomicUsize = AtomicUsize::new(0);
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        static FINISH: Mutex<()> = Mutex::new(());
+        static SPARE: Spare<Item> = Spare::new(
+            |_| {
+                let number = MAKING.fetch_add(1, Ordering::SeqCst);
+                drop(FINISH.lock());
+                Ok(Item {
+                    number,
+                    dropped: &DROPPED,
+                })
+            },
+            LONG,
+        );
+        let hold = FINISH.lock().unwrap();
+        SPARE.warm();
+        wait_until("not started", || MAKING.load(Ordering::SeqCst) == 1);
+        // Returns although the spare can't be finished yet.
+        SPARE.close(Duration::from_millis(10));
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+        drop(hold);
+        wait_until("the keeper stayed", || SPARE.lock().keeper == Keeper::Gone);
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+        assert!(!ready(&SPARE));
+        SPARE.warm();
+        assert!(SPARE.lock().keeper == Keeper::Gone);
+        assert_eq!(MAKING.load(Ordering::SeqCst), 1);
+    }
+
+    /// While an idle spare is being discarded, closing waits for it and a new one is made by
+    /// the same keeper, afterwards.
+    #[test]
+    fn an_idle_spare_being_discarded_is_waited_for() {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        static DROPPING: AtomicUsize = AtomicUsize::new(0);
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        static FINISH: Mutex<()> = Mutex::new(());
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                DROPPING.fetch_add(1, Ordering::SeqCst);
+                drop(FINISH.lock());
+                DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static SPARE: Spare<Slow> = Spare::new(
+            |_| {
+                MADE.fetch_add(1, Ordering::SeqCst);
+                Ok(Slow)
+            },
+            Duration::from_millis(20),
+        );
+        let hold = FINISH.lock().unwrap();
+        SPARE.warm();
+        wait_until("kept", || DROPPING.load(Ordering::SeqCst) == 1);
+        SPARE.warm();
+        assert!(SPARE.lock().keeper == Keeper::Making);
+        assert_eq!(MADE.load(Ordering::SeqCst), 1, "a second keeper");
+        drop(hold);
+        wait_until("no second spare", || MADE.load(Ordering::SeqCst) == 2);
+
+        wait_until("kept", || DROPPED.load(Ordering::SeqCst) == 2);
+        wait_until("the keeper stayed", || SPARE.lock().keeper == Keeper::Gone);
+        let hold = FINISH.lock().unwrap();
+        SPARE.warm();
+        wait_until("kept", || DROPPING.load(Ordering::SeqCst) == 3);
+        std::thread::scope(|s| {
+            let closing = s.spawn(|| {
+                SPARE.close(LONG);
+                DROPPED.load(Ordering::SeqCst)
+            });
+            wait_until("not closed", || SPARE.lock().closed);
+            drop(hold);
+            assert_eq!(closing.join().unwrap(), 3, "closed before it was gone");
+        });
+    }
+
+    #[test]
+    fn takers_at_once_get_one_spare() {
+        let (spare, made, _) = spare!(0, LONG);
+        spare.warm();
+        wait_until("no spare", || ready(spare));
+        let start = std::sync::Barrier::new(16);
+        let taken = std::thread::scope(|s| {
+            let takers: Vec<_> = (0..16)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        spare.take()
+                    })
+                })
+                .collect();
+            takers.into_iter().filter_map(|t| t.join().unwrap()).count()
+        });
+        assert_eq!(taken, 1);
+        assert_eq!(made.load(Ordering::SeqCst), 1);
     }
 }

@@ -112,7 +112,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   proxied command has started, the next one's relay is started in the background (`mxc/spare.rs`: at most one
   spare and one thread; a spare is bound to no proxy until claimed, never reused, and dropped after
   `SPARE_IDLE` or by `Sandbox::shutdown`, which every host calls on a clean exit). The probe starts none; only the
-  app asks for one at startup (`NativeTools::warm_network`, if its settings let commands use the network). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  app asks for one at startup (`NativeTools::warm_network`, if its settings let commands use the network; called
+  once nothing in startup can fail any more, so exit always cleans it up). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
   ports, the default gateway and the internet are refused; the gateway (`mxc/gateway.rs`) only when the host itself
   connects to its port 80, else that part is skipped and logged, #168; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
   which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect

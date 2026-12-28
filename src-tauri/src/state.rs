@@ -153,7 +153,6 @@ impl AppState {
         prune_orphaned_scopes(&mcp, &db);
         // Rather than in the first (synchronous) status request.
         native.warm_sandbox();
-        native.warm_network(settings.get().native_tools);
         Ok(Self {
             data_root,
             secrets,
