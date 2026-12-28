@@ -108,6 +108,35 @@ fn only_a_process_that_is_alone_recovers_streaming_replies() {
     );
 }
 
+/// A host's own recovery (sweeping workspaces) must not overlap another process's run.
+#[test]
+fn a_hosts_recovery_runs_only_while_it_holds_the_data_root_alone() {
+    let r = root();
+    let lock_file = || std::fs::File::open(r.root.lock_path()).unwrap();
+    let mut recovered = false;
+    let (app, app_lock) = Db::open_root_with(&r.root, |db| {
+        recovered = true;
+        // The database is usable, and another process would have to wait.
+        db.call_blocking(|c| repo::list_chat_ids(c, None)).unwrap();
+        assert!(matches!(
+            lock_file().try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    })
+    .unwrap();
+    assert!(recovered && app_lock.was_alone());
+    // Others may open it now, but none of them recovers.
+    lock_file().try_lock_shared().unwrap();
+    let (cli, cli_lock) =
+        Db::open_root_with(&r.root, |_| panic!("recovered beside another process")).unwrap();
+    assert!(!cli_lock.was_alone());
+    drop((app, app_lock, cli, cli_lock));
+
+    // Nor does a process that can't open the database.
+    set_version(&r.root.database_path(), 999);
+    assert!(Db::open_root_with(&r.root, |_| panic!("recovered without a database")).is_err());
+}
+
 #[test]
 fn a_newer_schema_is_refused_by_both_open_paths() {
     let r = root();

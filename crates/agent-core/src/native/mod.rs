@@ -244,14 +244,19 @@ impl NativeTools {
             native.sandbox.network_available();
         });
         // Beside the probe, not after it: a short CLI run can end before that passes.
-        let native = self.clone();
-        std::thread::spawn(move || native.sandbox.sweep_checks());
+        if self.sandbox.leaves_folders() {
+            let native = self.clone();
+            std::thread::spawn(move || native.sandbox.sweep_checks());
+        }
     }
 
     /// Removes what commands left in chat workspaces when an earlier process was killed while
-    /// they ran. Only for a process that was alone on the data root when it opened it, before
-    /// it starts any run: then no earlier command can still be using a workspace.
+    /// they ran. Only from `Db::open_root_with`'s `recover`, while this process is alone on the
+    /// data root: then no command is using a workspace.
     pub fn sweep_command_leftovers(&self) {
+        if !self.sandbox.leaves_folders() {
+            return;
+        }
         let before = std::time::SystemTime::now();
         self.sandbox
             .sweep_homes(&workspace::command_homes(self), before);

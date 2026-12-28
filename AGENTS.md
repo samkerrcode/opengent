@@ -84,8 +84,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   grant are denied to hide their names; probe runs a test command once per process; live tests are `#[ignore]`d;
   Windows points a container's `TEMP`/`TMP`/`LOCALAPPDATA` at a `Packages\sandbox.{guid}` folder it makes under the
   launch's `LOCALAPPDATA`: `shell_launch`'s script sets them back and `mxc::ContainerFolders` removes the folder after, #217;
-  after a killed app (#146), `NativeTools::sweep_command_leftovers` does, called by a host only when
-  `ProcessLock::was_alone` and before any run, and only for folders holding nothing but what a container's start makes;
+  after a killed app (#146), `NativeTools::sweep_command_leftovers` does, called by a host only in
+  `Db::open_root_with`'s `recover` (alone on the data root, lock still exclusive), and only for folders holding nothing but what a container's start makes;
   `warm_sandbox` also sweeps the probes' folders in the temp dir once an hour old. The relay is created in its
   kill-on-close job, never assigned to it afterwards).
   Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
@@ -192,7 +192,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
   First-party arg parsing, no new deps. It shares the data root with a running app: every host opens the database with
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need
-  the exact schema) and the CLI loads `ProviderStore`/`McpStore`/`SettingsStore` with `load_read_only` (no writes, no
+  the exact schema; a host's own recovery goes in `Db::open_root_with`'s `recover`, run before the exclusive lock is
+  released, never behind a later `was_alone` check) and the CLI loads `ProviderStore`/`McpStore`/`SettingsStore` with `load_read_only` (no writes, no
   pins, no accepted instructions). "One run per chat" is enforced in the database by `chats::start_turn`.
   Runs get native tools through the shared launcher under the stored settings and permissions (no CLI flags).
   Results go to stdout only through `term::out` (never `print!`: it panics on a closed pipe), everything else through

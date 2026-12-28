@@ -203,6 +203,11 @@ pub trait SandboxBackend: Send + Sync {
     fn network_resolves_names(&self) -> bool {
         false
     }
+    /// Whether a killed app can leave folders behind that `sweep_homes` and `sweep_checks`
+    /// remove. Without it, callers skip both, and the work of finding the homes.
+    fn leaves_folders(&self) -> bool {
+        false
+    }
     /// Removes what commands left in `homes` when their app was killed before it could. Only
     /// for home folders no command was using at `before`, and only what's older than that.
     fn sweep_homes(&self, _homes: &[PathBuf], _before: SystemTime) {}
@@ -429,6 +434,11 @@ impl Sandbox {
     /// [`SandboxBackend::network_resolves_names`]). Only meaningful with network.
     pub fn network_resolves_names(&self) -> bool {
         self.backend.network_resolves_names()
+    }
+
+    /// See [`SandboxBackend::leaves_folders`].
+    pub fn leaves_folders(&self) -> bool {
+        self.backend.leaves_folders()
     }
 
     /// See [`SandboxBackend::sweep_homes`].

@@ -136,6 +136,10 @@ impl SandboxBackend for Mxc {
         true
     }
 
+    fn leaves_folders(&self) -> bool {
+        true
+    }
+
     fn sweep_homes(&self, homes: &[PathBuf], before: SystemTime) {
         for home in homes {
             sweep_container_folders(home, before);
@@ -792,9 +796,7 @@ fn remove_untouched_container(folder: &Path) -> std::io::Result<()> {
         for entry in entries {
             let entry = entry?;
             let (name, kind) = (entry.file_name(), entry.file_type()?);
-            let test_file = child.is_empty()
-                && kind.is_file()
-                && name.to_string_lossy().starts_with("__PSScriptPolicyTest_");
+            let test_file = child.is_empty() && kind.is_file() && is_policy_test_file(&name);
             if test_file {
                 files.push(entry.path());
             } else if !(kind.is_dir() && name == child) {
@@ -812,6 +814,18 @@ fn remove_untouched_container(folder: &Path) -> std::io::Result<()> {
         }
     }
     std::fs::remove_dir(folder)
+}
+
+/// `__PSScriptPolicyTest_<random>.ps1` or `.psm1`, the files PowerShell makes as it starts to
+/// see whether a policy restricts scripts; the random part is .NET's `GetRandomFileName`
+/// (8.3 letters and digits).
+fn is_policy_test_file(name: &OsStr) -> bool {
+    let part = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    name.to_str()
+        .and_then(|n| n.strip_prefix("__PSScriptPolicyTest_"))
+        .and_then(|n| n.strip_suffix(".ps1").or_else(|| n.strip_suffix(".psm1")))
+        .and_then(|random| random.split_once('.'))
+        .is_some_and(|(stem, ext)| part(stem, 8) && part(ext, 3))
 }
 
 /// A new name for a host check's test folder.
@@ -1746,7 +1760,10 @@ mod tests {
             }
         };
         make(&guid(1), &[]);
-        make(&guid(2), &[r"AC\Temp\__PSScriptPolicyTest_a.b.ps1"]);
+        make(
+            &guid(2),
+            &[r"AC\Temp\__PSScriptPolicyTest_oe1vyyzk.tc2.ps1"],
+        );
         // Killed before all of it was made.
         std::fs::create_dir_all(packages.join(guid(3))).unwrap();
 
@@ -1761,18 +1778,19 @@ mod tests {
         make(
             &guid(4),
             &[
-                r"AC\Temp\__PSScriptPolicyTest_a.b.ps1",
+                r"AC\Temp\__PSScriptPolicyTest_oe1vyyzk.tc2.ps1",
                 r"AC\Temp\notes.txt",
             ],
         );
         make(&guid(5), &["data.txt"]);
         make("Contoso.App", &[]);
         make(&guid(6), &[]);
+        make(&guid(7), &[r"AC\Temp\__PSScriptPolicyTest_notes.txt"]);
         sweep_container_folders(&home, later());
         let left: Vec<_> = container_folders(&packages).unwrap().into_iter().collect();
-        assert_eq!(left, [OsString::from(guid(4)), OsString::from(guid(5))]);
+        assert_eq!(left, [4, 5, 7].map(|n| OsString::from(guid(n))));
         for kept in [
-            guid(4) + r"\AC\Temp\__PSScriptPolicyTest_a.b.ps1",
+            guid(4) + r"\AC\Temp\__PSScriptPolicyTest_oe1vyyzk.tc2.ps1",
             guid(4) + r"\AC\Temp\notes.txt",
             guid(5) + r"\data.txt",
             r"Contoso.App\AC\Temp".to_owned(),
@@ -1782,6 +1800,21 @@ mod tests {
         // A home without any, or that isn't there.
         sweep_container_folders(&home.join("none"), later());
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn only_powershells_own_test_files_are_recognised() {
+        for (name, is) in [
+            ("__PSScriptPolicyTest_oe1vyyzk.tc2.ps1", true),
+            ("__PSScriptPolicyTest_oe1vyyzk.tc2.psm1", true),
+            ("__PSScriptPolicyTest_notes.txt", false),
+            ("__PSScriptPolicyTest_results.ps1", false),
+            ("__PSScriptPolicyTest_oe1vyyzk.tc2.ps1.bak", false),
+            ("__PSScriptPolicyTest_oe1vyyzk.tc2.old.ps1", false),
+            ("my__PSScriptPolicyTest_oe1vyyzk.tc2.ps1", false),
+        ] {
+            assert_eq!(is_policy_test_file(OsStr::new(name)), is, "{name}");
+        }
     }
 
     #[test]
@@ -2242,7 +2275,9 @@ mod tests {
 
     /// What a killed app leaves (#146): its command and relay end and Windows removes the
     /// container's profile; the relay's profiles go when the next process starts a relay,
-    /// and the container's folder in the workspace at the next start.
+    /// and the container's folder in the workspace at the next start. The kill comes once the
+    /// command runs, so this doesn't cover one while the relay is being created: there the
+    /// guarantee is that Windows creates it in its job (`relay::spawn_in_container`).
     #[test]
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_a_killed_app_leaves_nothing_behind() {
@@ -2318,7 +2353,8 @@ mod tests {
             relay_profiles() == 0
         });
 
-        // Nothing but the sweep removes this one.
+        // Nothing but the sweep removes this one (and hosts sweep only if this says so).
+        assert!(Mxc.leaves_folders());
         assert_eq!(container_folders(&in_home).unwrap(), containers);
         Mxc.sweep_homes(&[home], SystemTime::now());
         assert!(!in_home.exists(), "{:?}", container_folders(&in_home));

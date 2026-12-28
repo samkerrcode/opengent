@@ -20,7 +20,8 @@ pub struct ProcessLock {
 
 impl ProcessLock {
     /// Whether no other process had the data root open when this one started (so this one
-    /// ran migrations and startup recovery).
+    /// ran migrations and startup recovery). Others may have opened it since: what needs
+    /// this process to be alone belongs in `Db::open_root_with`.
     pub fn was_alone(&self) -> bool {
         self.alone
     }
@@ -46,6 +47,17 @@ impl Db {
     /// exactly its own (`open_secondary`). Either way it then holds a shared lock until the
     /// returned `ProcessLock` is dropped.
     pub fn open_root(root: &DataRoot) -> Result<(Self, ProcessLock)> {
+        Self::open_root_with(root, |_| {})
+    }
+
+    /// `open_root` for a host with startup recovery of its own: a process that is alone runs
+    /// `recover` while it still holds the lock exclusively, so no other process can open the
+    /// data root, let alone start a run in it, until that is done (it waits). Checking
+    /// `ProcessLock::was_alone` afterwards isn't enough: by then another may have.
+    pub fn open_root_with(
+        root: &DataRoot,
+        recover: impl FnOnce(&Self),
+    ) -> Result<(Self, ProcessLock)> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -54,7 +66,7 @@ impl Db {
             .open(root.lock_path())?;
         match file.try_lock() {
             Ok(()) => {
-                let db = Self::open(&root.database_path());
+                let db = Self::open(&root.database_path()).inspect(recover);
                 // std has no downgrade, so release and re-take shared. A process that gets
                 // the exclusive lock in between finds this one's startup already finished,
                 // and this one waits for it before running anything.

@@ -148,19 +148,16 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
     let secrets = secret_store();
     let providers = ProviderStore::load_read_only(root, secrets.clone(), http_client()?)?;
     let settings = SettingsStore::load_read_only(root)?;
-    let (db, lock) = Db::open_root(root)?;
+    let native = Arc::new(NativeTools::new(root));
+    let (db, lock) = Db::open_root_with(root, |_| native.sweep_command_leftovers())?;
     let mcp = McpManager::new(
         McpStore::load_read_only(root, secrets)?,
         http_client()?,
         handle.clone(),
         || {},
     );
-    let native = Arc::new(NativeTools::new(root));
     // Rather than on the async worker that first builds the tool catalog.
     native.warm_sandbox();
-    if lock.was_alone() {
-        native.sweep_command_leftovers();
-    }
     Ok(Session {
         services: RunServices {
             db,
