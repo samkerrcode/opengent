@@ -156,6 +156,12 @@ static SPARE: Spare<Relay> = Spare::new(Relay::start_unless, SPARE_IDLE);
 /// those of the tests running beside it in this process.
 #[cfg(test)]
 static CLAIMS: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
+/// Live tests run beside each other in this process and share its one spare. A test that
+/// claims a relay, or starts or discards the spare, holds this for reading; one that checks
+/// what becomes of the spare, for writing. Taken once per test, never in a helper: a second
+/// read waits for a waiting writer, which waits for the first.
+#[cfg(test)]
+pub(super) static SPARE_USE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 impl Relay {
     /// A relay for one command, passing connections to `127.0.0.1:proxy_port`: the spare if
@@ -194,6 +200,11 @@ impl Relay {
             std::process::id(),
             &uuid::Uuid::new_v4().simple().to_string()[..16]
         );
+        Self::start_as(profile, stop)
+    }
+
+    /// [`Relay::start_unless`] with a new profile named `profile`.
+    fn start_as(profile: String, stop: &dyn Fn() -> bool) -> Result<Self, String> {
         let sid = Sid::create(&profile)?;
         // From here on, dropping `relay` deletes the profile.
         let mut relay = Relay {
@@ -781,24 +792,15 @@ mod tests {
     #[test]
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_a_stopped_start_leaves_no_profile() {
-        let mine = format!("{PREFIX}{}.", std::process::id());
-        let profiles = || {
-            std::fs::read_dir(dirs::data_local_dir().unwrap().join("Packages"))
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with(&mine))
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let before = profiles();
-        // The second time it's asked: PowerShell is starting.
-        let asked = std::cell::Cell::new(0);
-        let started = Relay::start_unless(&|| {
-            asked.set(asked.get() + 1);
-            asked.get() > 1
+        // A name of its own: other tests' relays come and go in this process.
+        let profile = format!("{PREFIX}{}.stopped", std::process::id());
+        // First asked once PowerShell is starting.
+        let started = Relay::start_as(profile.clone(), &|| {
+            assert!(exists(&profile), "stopped before it had a profile");
+            true
         });
         assert_eq!(started.err().as_deref(), Some(STOPPED));
-        assert_eq!(profiles(), before);
+        assert!(!exists(&profile), "the profile is still there");
     }
 
     /// A profile whose process is gone is deleted; this process's own are kept.

@@ -2594,6 +2594,7 @@ mod tests {
     #[test]
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_probe_reports_network() {
+        let _spare = relay::SPARE_USE.blocking_read();
         assert!(Mxc.probe_network());
         // A pass says nothing about the local network where that part is skipped.
         match gateway::target() {
@@ -2609,6 +2610,7 @@ mod tests {
     fn live_the_network_test_reports_a_reachable_target() {
         use std::net::Ipv4Addr;
 
+        let _spare = relay::SPARE_USE.blocking_read();
         let support = host().unwrap();
         let h = Host::new();
         let (port, echo) = echo_proxy();
@@ -2651,6 +2653,7 @@ mod tests {
         use crate::sandbox::proxy::Proxy;
         use std::net::{IpAddr, Ipv4Addr};
 
+        let _spare = relay::SPARE_USE.read().await;
         let h = Host::new();
         let http = origin(true).await;
         let upstream = FakeUpstream(HashMap::from([(
@@ -2766,6 +2769,7 @@ mod tests {
         use crate::sandbox::proxy::Proxy;
         use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 
+        let _spare = relay::SPARE_USE.read().await;
         let wait: u64 = std::env::var("OPENGENT_TEST_INBOUND_WAIT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -2948,6 +2952,7 @@ mod tests {
         drop(relay);
 
         // Claims never hand out the same relay twice.
+        let _spare = relay::SPARE_USE.blocking_write();
         let port = proxy.local_addr().unwrap().port();
         relay::discard_spare();
         let first = Relay::claim(port).unwrap();
@@ -2987,6 +2992,7 @@ mod tests {
     #[test]
     #[ignore = "needs Windows 11 24H2 or later"]
     fn live_only_commands_that_run_use_or_start_a_spare_relay() {
+        let _spare = relay::SPARE_USE.blocking_write();
         let support = host().unwrap();
         relay::discard_spare();
         network_test_run(support).unwrap();
