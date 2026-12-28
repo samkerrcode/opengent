@@ -1047,22 +1047,51 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
-    run_command_is_sandboxed_without_the_opt_in("Operation not permitted").await;
+    let h = harness();
+    let system = a_sandboxed_command_is_confined(&h, "Operation not permitted").await;
+    assert_asks_for_every_domain(&system);
 }
 
-/// Windows: the same with a BaseContainer. Needs Windows 11 24H2 or later, so run by hand:
-/// `cargo test -p agent-core --test launcher -- --ignored sandboxed`.
+/// Windows: the same with a BaseContainer. Its commands could also look up any domain name,
+/// so they get no network until the user allows that. Needs Windows 11 24H2 or later, so
+/// run by hand: `cargo test -p agent-core --test launcher -- --ignored sandboxed`.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Windows 11 24H2 or later"]
 async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
-    run_command_is_sandboxed_without_the_opt_in("Access is denied").await;
+    let h = harness();
+    let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    assert!(
+        system.contains("Commands have no network access")
+            && !system.contains("only through a proxy"),
+        "{system}"
+    );
+
+    // With name lookups allowed, commands get the proxy and are as confined as before.
+    h.services.settings.set_name_lookups(true).unwrap();
+    let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    assert_asks_for_every_domain(&system);
 }
 
+/// The system prompt gives commands the proxy. Ask is the default network mode; nothing is
+/// allowed until the user says so.
 #[cfg(any(target_os = "macos", windows))]
-async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
-    let h = harness();
-    enable_native(&h);
+fn assert_asks_for_every_domain(system: &str) {
+    assert!(
+        system.contains("only through a proxy")
+            && system.contains("No domains are allowed yet.")
+            && system.contains("the user is asked while the command waits")
+            && !system.contains("no network access"),
+        "{system}"
+    );
+}
+
+/// Runs a command in a new chat without the unsandboxed opt-in, checks that it can write in
+/// the workspace but not read the app's data (`denial` is the system's error), and returns
+/// the system prompt.
+#[cfg(any(target_os = "macos", windows))]
+async fn a_sandboxed_command_is_confined(h: &Harness, denial: &str) -> String {
+    enable_native(h);
     assert!(h.services.native.sandbox().enforced());
     h.services
         .settings
@@ -1079,7 +1108,7 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
     );
     let db = h.services.db.clone();
     let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
-    let (model, requests) = scripted(&h, vec![CONFINED_RUN_CALL, DONE_TEXT]).await;
+    let (model, requests) = scripted(h, vec![CONFINED_RUN_CALL, DONE_TEXT]).await;
     let sink = Collector::default();
     launch(
         &h.services,
@@ -1099,13 +1128,6 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
         system.contains("in a sandbox") && !system.contains("not sandboxed"),
         "{system}"
     );
-    // Ask is the default network mode; nothing is allowed until the user says so.
-    assert!(
-        system.contains("only through a proxy")
-            && system.contains("No domains are allowed yet.")
-            && system.contains("the user is asked while the command waits"),
-        "{system}"
-    );
     let (content, is_error) = tool_result(&db, chat.id).await;
     assert!(!is_error, "{content}");
     let text = content.to_string();
@@ -1120,6 +1142,7 @@ async fn run_command_is_sandboxed_without_the_opt_in(denial: &str) {
         .workspace_path(chat.id)
         .join("made.txt")
         .is_file());
+    system
 }
 
 /// Commits made by a command need no identity: the app commits them, and authors them
