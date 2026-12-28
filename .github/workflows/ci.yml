@@ -36,10 +36,16 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      # Held at v2.9.2: from v2.9.3, a restore whose key doesn't match exactly deletes every
+      # artifact over a week old, so one manifest change rebuilds all dependencies
+      # (Swatinem/rust-cache#408).
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> target"
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A failed test on main still saves what it built, or every run until the next green
+          # one restores an older cache.
+          cache-on-failure: true
 
       - run: npm ci
       # Every tracked text file is LF and nothing but declared binaries reads as binary.
@@ -84,7 +90,8 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      # Held at v2.9.2, see the check job.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> target"
           key: release
