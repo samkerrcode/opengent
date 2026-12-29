@@ -37,6 +37,10 @@ under *Unreleased*.
   longer show them to the model as separate steps (#155).
 - **Tools**: when tools load on demand and the limit of 32 loaded tools is reached, using a
   built-in tool no longer makes the next message forget one of the loaded ones (#155).
+- **Providers**: a provider that takes more than 15 seconds to start replying, such as Gemini
+  under high demand, no longer fails with "timed out connecting". The app now waits for it as
+  long as it does between parts of a reply (90 seconds to 3¾ minutes, by provider type), and
+  the error says when a server was reached but didn't answer (#279).
 
 ## 0.5.1 — 2026-12-28
 

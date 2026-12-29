@@ -116,9 +116,9 @@ pub struct OpenAiConfig {
     /// appended.
     pub base_url: String,
     pub api_key: Option<String>,
-    pub connect_timeout: Duration,
-    /// Maximum silence between stream events. Generous: reasoning models can think for a
-    /// long time before the first event when summaries are sparse.
+    /// Maximum silence before the response starts and between stream events.
+    /// Generous: reasoning models can think for a long time before the first event when
+    /// summaries are sparse.
     pub idle_timeout: Duration,
     /// Which vendor's model catalog and opaque-state family this connection serves.
     pub dialect: &'static Dialect,
@@ -130,7 +130,6 @@ impl OpenAiConfig {
             id: id.into(),
             base_url: base_url.into(),
             api_key: None,
-            connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(180),
             dialect: &DIALECT,
         }
@@ -263,10 +262,7 @@ impl OpenAiProvider {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.config.base_url))
-            .timeout(request_timeout(
-                self.config.connect_timeout,
-                self.config.idle_timeout,
-            ));
+            .timeout(request_timeout(self.config.idle_timeout));
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }
@@ -436,7 +432,7 @@ impl ModelProvider for OpenAiProvider {
             .json(&Self::build_body(self.config.dialect, request));
         let config = self.config.clone();
         spawn_stream(tx.clone(), cancel.clone(), async move {
-            let resp = send_checked(req, &config.base_url, config.connect_timeout).await?;
+            let resp = send_checked(req, &config.base_url, config.idle_timeout).await?;
             let mut state = StreamState::new(config.dialect);
             let end = pump_sse(resp, config.idle_timeout, &cancel, &tx, |ev, out| {
                 state.handle(ev, out)

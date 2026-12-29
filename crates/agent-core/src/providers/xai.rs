@@ -36,11 +36,10 @@ pub struct XAiConfig {
     /// e.g. `https://api.x.ai/v1` — `/responses` and `/language-models` are appended.
     pub base_url: String,
     pub api_key: Option<String>,
-    pub connect_timeout: Duration,
-    /// Maximum silence between stream events. Same rationale as OpenAI's: reasoning models
-    /// can think for a long time before the first event. The whole-request deadline is 4×
-    /// this (`common::request_timeout`), so 225 s gives the 900 s xAI recommends for
-    /// high-effort reasoning.
+    /// Maximum silence before the response starts and between stream events. Same
+    /// rationale as OpenAI's: reasoning models can think for a long time before the first
+    /// event. The whole-request deadline is 4× this (`common::request_timeout`), so 225 s
+    /// gives the 900 s xAI recommends for high-effort reasoning.
     pub idle_timeout: Duration,
 }
 
@@ -50,7 +49,6 @@ impl XAiConfig {
             id: id.into(),
             base_url: base_url.into(),
             api_key: None,
-            connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(225),
         }
     }
@@ -220,7 +218,6 @@ impl XAiProvider {
     pub fn new(config: XAiConfig, http: reqwest::Client) -> Self {
         let mut c = OpenAiConfig::new(config.id, config.base_url);
         c.api_key = config.api_key;
-        c.connect_timeout = config.connect_timeout;
         c.idle_timeout = config.idle_timeout;
         c.dialect = &DIALECT;
         Self {

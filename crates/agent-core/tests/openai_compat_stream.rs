@@ -125,6 +125,63 @@ async fn connection_refused_is_friendly() {
     assert!(c.err.unwrap().contains("could not connect"));
 }
 
+/// A provider on `serve_late`, giving up after `idle` of silence.
+async fn late(delay: Option<Duration>, idle: Duration) -> OpenAiCompatProvider {
+    let origin = common::serve_late(OK_BODY, delay).await;
+    let mut config = OpenAiCompatConfig::new("t", format!("{origin}/v1"));
+    config.idle_timeout = idle;
+    OpenAiCompatProvider::new(config, agent_core::http::client().unwrap())
+}
+
+/// Longer than the 15 s allowed for connecting, which must not cover this wait (#279).
+#[tokio::test]
+async fn slow_response_headers_are_waited_for() {
+    let provider = late(Some(Duration::from_secs(16)), Duration::from_secs(60)).await;
+    let c = collect(&provider).await;
+    assert_eq!(c.err, None);
+    assert_eq!(c.text, "Hello → 世界");
+    assert_eq!(c.done, Some(StopReason::EndTurn));
+}
+
+#[tokio::test]
+async fn missing_response_headers_fail_without_blaming_the_connection() {
+    let provider = late(None, Duration::from_millis(300)).await;
+    let err = collect(&provider).await.err.unwrap();
+    assert!(
+        err.contains("no response from") && err.contains("300ms"),
+        "{err}"
+    );
+    assert!(!err.contains("connect"), "{err}");
+}
+
+#[tokio::test]
+async fn cancellation_stops_the_wait_for_response_headers() {
+    let provider = late(None, Duration::from_secs(60)).await;
+    let cancel = CancellationToken::new();
+    let mut rx = provider.stream(&request(), cancel.clone()).unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+    assert!(early.is_err(), "ended before the cancel: {early:?}");
+    cancel.cancel();
+    let end = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert!(matches!(end, Ok(None)), "{end:?}");
+}
+
+/// The server takes the TCP connection but never answers the TLS handshake, so connecting
+/// never finishes: the shared client's connect timeout ends it, not the longer idle timeout.
+#[tokio::test]
+async fn a_connection_that_never_completes_still_fails_early() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = OpenAiCompatProvider::new(
+        OpenAiCompatConfig::new("t", format!("https://127.0.0.1:{port}/v1")),
+        agent_core::http::client().unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let err = collect(&provider).await.err.unwrap();
+    assert!(err.contains("could not connect"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{err}");
+}
+
 #[tokio::test]
 async fn cancellation_stops_the_stream() {
     let base = serve_once("200 OK", OK_BODY, 8, Duration::from_millis(30)).await;

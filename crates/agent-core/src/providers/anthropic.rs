@@ -75,9 +75,9 @@ pub struct AnthropicConfig {
     /// e.g. `https://api.anthropic.com/v1` — `/messages` and `/models` are appended.
     pub base_url: String,
     pub api_key: Option<String>,
-    pub connect_timeout: Duration,
-    /// Maximum silence between stream events. Generous: deep thinking can pause the stream
-    /// for a long time before the first block arrives.
+    /// Maximum silence before the response starts and between stream events.
+    /// Generous: deep thinking can pause the stream for a long time before the first block
+    /// arrives.
     pub idle_timeout: Duration,
 }
 
@@ -87,13 +87,12 @@ impl AnthropicConfig {
             id: id.into(),
             base_url: base_url.into(),
             api_key: None,
-            connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(180),
         }
     }
 
     fn request_timeout(&self) -> Duration {
-        super::common::request_timeout(self.connect_timeout, self.idle_timeout)
+        super::common::request_timeout(self.idle_timeout)
     }
 }
 
@@ -403,7 +402,7 @@ impl ModelProvider for AnthropicProvider {
             .json(&Self::build_body(request));
         let config = self.config.clone();
         spawn_stream(tx.clone(), cancel.clone(), async move {
-            let resp = send_checked(req, &config.base_url, config.connect_timeout).await?;
+            let resp = send_checked(req, &config.base_url, config.idle_timeout).await?;
             let mut state = StreamState::default();
             let end = pump_sse(resp, config.idle_timeout, &cancel, &tx, |ev, out| {
                 state.handle(ev, out)

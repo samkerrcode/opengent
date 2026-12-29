@@ -32,8 +32,8 @@ pub struct OpenAiCompatConfig {
     /// Ask the server to append a final usage chunk. Most modern servers support it.
     pub include_usage: bool,
     pub context_window: Option<u32>,
-    pub connect_timeout: Duration,
-    /// Maximum silence between stream chunks before the run fails.
+    /// Maximum silence before the response starts and between stream chunks; then the
+    /// run fails.
     pub idle_timeout: Duration,
 }
 
@@ -45,7 +45,6 @@ impl OpenAiCompatConfig {
             api_key: None,
             include_usage: true,
             context_window: None,
-            connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(90),
         }
     }
@@ -142,10 +141,7 @@ impl OpenAiCompatProvider {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.config.base_url))
-            .timeout(request_timeout(
-                self.config.connect_timeout,
-                self.config.idle_timeout,
-            ));
+            .timeout(request_timeout(self.config.idle_timeout));
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }
@@ -654,7 +650,7 @@ async fn run_stream(
     tx: &mpsc::Sender<ProviderEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let resp = send_checked(req, &config.base_url, config.connect_timeout).await?;
+    let resp = send_checked(req, &config.base_url, config.idle_timeout).await?;
 
     let mut usage: Option<Usage> = None;
     let mut finish: Option<StopReason> = None;

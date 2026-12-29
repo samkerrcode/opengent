@@ -46,16 +46,23 @@ where
     });
 }
 
-/// Sends `req` within `connect_timeout` and fails on a non-success status with a readable,
-/// bounded error message.
+/// Sends `req` and fails on a non-success status with a readable, bounded error message.
+/// `idle_timeout` bounds the wait for the response headers, as `pump_sse` bounds each wait
+/// after them: a busy provider may accept a request long before it starts to answer. An
+/// unreachable server fails sooner, through the HTTP client's own connect timeout.
 pub async fn send_checked(
     req: reqwest::RequestBuilder,
     base_url: &str,
-    connect_timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<reqwest::Response> {
-    let resp = tokio::time::timeout(connect_timeout, req.send())
+    let resp = tokio::time::timeout(idle_timeout, req.send())
         .await
-        .map_err(|_| Error::Provider(format!("timed out connecting to {base_url}")))?
+        .map_err(|_| {
+            Error::Provider(format!(
+                "no response from {base_url} for {idle_timeout:?} — the provider may be \
+                 overloaded, try again later"
+            ))
+        })?
         .map_err(|e| map_transport(base_url, e))?;
     let status = resp.status();
     if !status.is_success() {
@@ -156,8 +163,8 @@ where
 
 /// Whole-request deadline for a streaming call: the idle timeout governs the stream itself,
 /// this only bounds the worst case.
-pub fn request_timeout(connect: Duration, idle: Duration) -> Duration {
-    idle.max(connect) * 4
+pub fn request_timeout(idle: Duration) -> Duration {
+    idle * 4
 }
 
 /// A tool call assembled from a stream, before it is emitted.

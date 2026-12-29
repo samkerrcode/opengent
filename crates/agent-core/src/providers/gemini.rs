@@ -68,9 +68,9 @@ pub struct GeminiConfig {
     /// are appended.
     pub base_url: String,
     pub api_key: Option<String>,
-    pub connect_timeout: Duration,
-    /// Maximum silence between stream chunks. Generous: Pro models can think for a long
-    /// time before the first step arrives when no thought summaries are streamed.
+    /// Maximum silence before the response starts and between stream chunks.
+    /// Generous: Pro models can think for a long time before the first step arrives when no
+    /// thought summaries are streamed.
     pub idle_timeout: Duration,
 }
 
@@ -80,13 +80,12 @@ impl GeminiConfig {
             id: id.into(),
             base_url: base_url.into(),
             api_key: None,
-            connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(180),
         }
     }
 
     fn request_timeout(&self) -> Duration {
-        super::common::request_timeout(self.connect_timeout, self.idle_timeout)
+        super::common::request_timeout(self.idle_timeout)
     }
 }
 
@@ -445,7 +444,7 @@ async fn run_interactions(
             )
             .json(&body),
         };
-        let end = match send_checked(req, &config.base_url, config.connect_timeout).await {
+        let end = match send_checked(req, &config.base_url, config.idle_timeout).await {
             Ok(resp) => {
                 match pump_sse(resp, config.idle_timeout, &cancel, tx, |ev, out| {
                     state.handle(ev, out)

@@ -10,6 +10,10 @@ use crate::{Error, Result};
 /// Re-exported so hosts can hold a client without depending on `reqwest` themselves.
 pub use reqwest::Client;
 
+/// Bounds DNS, TCP and TLS for every client. Waiting for the server's answer is not part of
+/// it: callers bound that themselves.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 static INIT: Once = Once::new();
 
 /// Installs the `ring` crypto provider for rustls. Idempotent; safe to call from tests.
@@ -27,7 +31,7 @@ fn builder() -> reqwest::ClientBuilder {
     init();
     reqwest::Client::builder()
         .user_agent(format!("{}/{}", product().slug, product().version))
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::none())
 }

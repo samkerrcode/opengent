@@ -67,6 +67,37 @@ pub async fn serve_once(
     }
 }
 
+/// Reads one request, then answers with `body` (200 OK) once `delay` has passed; with no
+/// `delay` it holds the connection open and never answers. Returns the origin.
+pub async fn serve_late(body: &'static [u8], delay: Option<Duration>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut req = Vec::new();
+        while !request_complete(&req) {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let Some(delay) = delay else {
+            // Until the client gives up.
+            let _ = sock.read(&mut buf).await;
+            return;
+        };
+        tokio::time::sleep(delay).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = sock.write_all(head.as_bytes()).await;
+        let _ = sock.write_all(body).await;
+    });
+    origin
+}
+
 /// Accepts one connection per entry, serving `responses[i]` (an SSE body, 200 OK) to request
 /// `i`. Returns the origin and every captured request (head + body).
 pub async fn serve_many(responses: Vec<&'static str>) -> (String, oneshot::Receiver<Vec<String>>) {
