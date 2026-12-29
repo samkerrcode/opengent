@@ -17,7 +17,9 @@ use crate::{Error, Result};
 
 use super::asks::{Ask, AskInbox, Question};
 use super::context::{render_turn, AttachmentContents};
-use super::tools::{cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS};
+use super::tools::{
+    cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS, LOADED_TOOLS_PART,
+};
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
 /// Maximum tool calls executed from a single model turn; extra calls get an error result.
@@ -780,6 +782,9 @@ async fn run_loop<S: RunSink>(
                 cancel.cancel();
             }
         }
+        if let Some(tools) = &mut tools {
+            tools.finish_step(&blocks);
+        }
         // Through the renderer that later turns use on the stored reply, so they repeat what
         // the next step is about to send (#155).
         completion.messages.extend(render_turn(
@@ -901,7 +906,7 @@ async fn execute_call<S: RunSink>(
                          available. Call it again with the correct arguments.",
                         call.name
                     )},
-                    { "type": "loaded_tools", "names": [call.name.clone()] },
+                    { "type": LOADED_TOOLS_PART, "names": [call.name.clone()] },
                 ]),
                 is_error: false,
                 status: ToolCallStatus::Completed,
@@ -1456,6 +1461,64 @@ mod tests {
         ));
         req.max_tool_steps = max_tool_steps;
         (req, requests)
+    }
+
+    /// Tools loaded during a run are offered after those before them, and the next turn, going
+    /// by the stored reply, offers the same in the same order (#156).
+    #[tokio::test]
+    async fn tools_loaded_by_a_run_are_the_ones_the_next_turn_offers() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let catalog: Vec<_> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|t| tool_tests::entry("fs", t, t, &mut namer))
+            .collect();
+        let tools = |history: &[Message]| {
+            let host = Arc::new(tool_tests::NoopHost);
+            RunTools::new(host, catalog.clone(), true, 5, history, 8192)
+        };
+        let calls = |calls: &[(&str, &str)]| {
+            let mut step: Vec<ProviderEvent> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, arguments))| ProviderEvent::ToolCall {
+                    id: format!("c{i}"),
+                    name: (*name).into(),
+                    arguments: (*arguments).into(),
+                })
+                .collect();
+            step.push(ProviderEvent::Done(StopReason::ToolUse));
+            step
+        };
+        let (mut req, requests) = scripted_tool_run(
+            vec![
+                // Loaded and called in one response.
+                calls(&[(FIND_TOOLS, r#"{"query":"gamma"}"#), ("fs__gamma", "{}")]),
+                // Called without a search: loaded on the spot.
+                calls(&[("fs__alpha", "{}"), ("fs__gamma", "{}")]),
+                vec![
+                    ProviderEvent::TextDelta("done".into()),
+                    ProviderEvent::Done(StopReason::EndTurn),
+                ],
+            ],
+            5,
+        );
+        req.tools = Some(tools(&[]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, tx)
+            .unwrap();
+        collect(rx).await;
+        let requests = requests.lock().unwrap();
+        let offered = |specs: &[crate::providers::ToolSpec]| -> Vec<String> {
+            specs.iter().map(|s| s.name.clone()).collect()
+        };
+        let sent: Vec<_> = requests.iter().map(|r| offered(&r.tools)).collect();
+        assert_eq!(sent[0], [FIND_TOOLS]);
+        assert_eq!(sent[1], [FIND_TOOLS, "fs__gamma"]);
+        assert_eq!(sent[2], [FIND_TOOLS, "fs__gamma", "fs__alpha"]);
+        let restored = tools(&requests[2].messages);
+        assert_eq!(offered(&restored.specs()), sent[2]);
     }
 
     /// The append-only invariant (#155) through the real path: what a run sends, stored by
@@ -2273,7 +2336,7 @@ mod tests {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|p| p.get("type").and_then(Value::as_str) == Some("loaded_tools")),
+                        .any(|p| p.get("type").and_then(Value::as_str) == Some(LOADED_TOOLS_PART)),
                     "result must carry the loaded_tools part for history restore"
                 );
             }

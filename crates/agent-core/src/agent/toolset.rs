@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::context::{server_instructions, tools_prompt, OfferedTools};
 use super::run_state::ToolState;
-use super::tools::{resolve_on_demand, RunTools, ToolFuture, ToolHost, ToolNamer, ToolOutput};
+use super::tools::{
+    resolve_on_demand, RunTools, ToolFuture, ToolHost, ToolNamer, ToolOutput, LOADED_TOOLS_PART,
+};
 use crate::domain::{Message, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope};
 use crate::native::{is_reserved_server, BuiltinHost};
@@ -131,7 +133,7 @@ impl ToolHost for CompositeHost {
     ) -> ToolFuture {
         if !is_reserved_server(server_id) {
             let call = self.mcp.call(server_id, tool, arguments, cancel);
-            return Box::pin(async move { without_artifact_parts(call.await) });
+            return Box::pin(async move { without_app_parts(call.await) });
         }
         match self.route(server_id) {
             Some(h) => h.call(server_id, tool, arguments, cancel),
@@ -142,14 +144,18 @@ impl ToolHost for CompositeHost {
     }
 }
 
-/// Only built-in tools may reference stored artifacts: an `artifact` part from an MCP server
-/// becomes a text stub, so a server can't make the UI show a chart it didn't create.
-fn without_artifact_parts(mut out: ToolOutput) -> ToolOutput {
+/// The parts only the app may write become text stubs in an MCP server's result: with an
+/// `artifact` part a server could make the UI show a chart it didn't create, and with a
+/// `loaded_tools` part decide which other servers' tools stay loaded.
+fn without_app_parts(mut out: ToolOutput) -> ToolOutput {
     if let Value::Array(parts) = &mut out.content {
         for p in parts.iter_mut() {
-            if p.get("type").and_then(Value::as_str) == Some(crate::artifacts::ARTIFACT_PART) {
-                *p = serde_json::json!({ "type": "text", "text": "[artifact part omitted]" });
-            }
+            let stub = match p.get("type").and_then(Value::as_str) {
+                Some(crate::artifacts::ARTIFACT_PART) => "[artifact part omitted]",
+                Some(LOADED_TOOLS_PART) => "[loaded tools part omitted]",
+                _ => continue,
+            };
+            *p = serde_json::json!({ "type": "text", "text": stub });
         }
     }
     out
@@ -161,15 +167,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn mcp_results_cannot_reference_artifacts() {
-        let out = without_artifact_parts(ToolOutput {
+    fn mcp_results_cannot_carry_the_apps_own_parts() {
+        let out = without_app_parts(ToolOutput {
             content: json!([
                 { "type": "text", "text": "hi" },
                 { "type": "artifact", "id": "x", "kind": "chart", "version": 1, "title": "t" },
+                { "type": "loaded_tools", "names": ["other__tool"] },
             ]),
             is_error: false,
         });
         assert_eq!(out.content[0]["text"], "hi");
         assert_eq!(out.content[1]["type"], "text");
+        assert_eq!(out.content[2]["type"], "text");
+        assert!(!out.content.to_string().contains("other__tool"));
     }
 }
