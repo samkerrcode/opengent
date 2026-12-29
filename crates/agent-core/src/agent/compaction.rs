@@ -79,13 +79,13 @@ pub fn plan(costs: &[MessageCost], limits: &Limits) -> Plan {
             no_images_before: first,
             tokens: 0,
         },
-        long_results: 0,
+        recoverable_results: 0,
         images: 0,
         image_bytes: 0,
     };
     for (i, c) in costs.iter().enumerate().skip(first) {
         p.plan.tokens += c.tokens;
-        p.long_results += c.result_savings;
+        p.recoverable_results += c.result_savings;
         p.images += c.images;
         p.image_bytes += c.image_bytes;
         if c.starts_turn {
@@ -99,7 +99,7 @@ struct Planner<'a> {
     costs: &'a [MessageCost],
     plan: Plan,
     /// What shortening the tool results still sent in full would save.
-    long_results: u64,
+    recoverable_results: u64,
     images: u64,
     image_bytes: u64,
 }
@@ -124,11 +124,13 @@ impl Planner<'_> {
         }
 
         let room = limits.tokens.saturating_sub(current.overhead);
-        // Old results may take half the room at most. A run adds its own results on top of
-        // where it starts, and nothing is trimmed until it ends.
+        // A run adds its own results on top of where it starts, and nothing is trimmed until
+        // it ends, so results are shortened early once that would free over half the room.
+        // This is no cap on what results take: only dropping turns could enforce one, and
+        // the conversation is worth more than that while everything fits.
         let results = room / 2;
-        if self.long_results > results {
-            while self.long_results > low(results) && self.plan.short_results_before < now {
+        if self.recoverable_results > results {
+            while self.recoverable_results > low(results) && self.plan.short_results_before < now {
                 self.shorten_results();
             }
         }
@@ -164,7 +166,7 @@ impl Planner<'_> {
     fn shorten_results(&mut self) {
         let c = &self.costs[self.plan.short_results_before];
         self.plan.tokens -= c.result_savings;
-        self.long_results -= c.result_savings;
+        self.recoverable_results -= c.result_savings;
         self.plan.short_results_before += 1;
     }
 
@@ -427,7 +429,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn old_results_never_hold_more_than_half_the_room() {
+    fn results_are_shortened_early_once_that_frees_over_half_the_room() {
         let costs = [
             user(10),
             tool_reply(300, 10),
@@ -438,6 +440,20 @@ pub(crate) mod tests {
         // 630 of 1,000 tokens: it fits, but a run needs room for its own results.
         let p = plan(&costs, &NO_IMAGES);
         assert_eq!(positions(&p), [0, 2, 0]);
+    }
+
+    /// The early limit is on what shortening would free, not on what results take.
+    #[test]
+    fn results_that_shortening_would_not_help_stay_while_they_fit() {
+        // Results take 600 of 1,000 tokens, but shortening them frees only 400.
+        let long = [user(10), tool_reply(600, 200), user(10)];
+        assert_eq!(positions(&plan(&long, &NO_IMAGES)), [0, 0, 0]);
+        // Many short results: nothing to free, and no turn is dropped for them.
+        let mut short: Vec<_> = (0..12)
+            .flat_map(|_| [user(10), tool_reply(60, 60)])
+            .collect();
+        short.push(user(10));
+        assert_eq!(positions(&plan(&short, &NO_IMAGES)), [0, 0, 0]);
     }
 
     #[test]

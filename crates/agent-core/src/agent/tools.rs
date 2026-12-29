@@ -16,7 +16,7 @@ use ts_rs::TS;
 
 use super::context::estimate_tokens;
 use crate::domain::{ContentBlock, Message, ToolPolicy};
-use crate::native::RESERVED_TOOL_NAMES;
+use crate::native::{is_reserved_server, RESERVED_TOOL_NAMES};
 use crate::providers::ToolSpec;
 
 /// Name of the built-in search tool offered in on-demand mode.
@@ -443,22 +443,28 @@ impl RunTools {
         history: &[Message],
         context_window: u32,
     ) -> Self {
-        let mut tools = Self {
+        let mut loaded = Vec::new();
+        if on_demand {
+            let loadable = loadable(&catalog);
+            for m in history {
+                replay_use(&mut loaded, m, &loadable);
+            }
+        }
+        let pinned = catalog
+            .iter()
+            .filter(|e| is_reserved_server(&e.server_id))
+            .map(|e| e.spec.name.clone())
+            .collect();
+        Self {
             host,
             catalog,
             on_demand,
             search_limit: search_limit.clamp(1, 20),
             result_cap: result_cap_for(context_window),
-            loaded: Vec::new(),
+            loaded,
             disabled: HashSet::new(),
-            pinned: HashSet::new(),
-        };
-        if on_demand {
-            for name in history.iter().flat_map(tools_used) {
-                tools.touch(&name);
-            }
+            pinned,
         }
-        tools
     }
 
     /// Registers the exposed names of user-disabled tools (see `is_disabled`).
@@ -469,13 +475,6 @@ impl RunTools {
 
     pub fn is_disabled(&self, name: &str) -> bool {
         self.disabled.contains(name)
-    }
-
-    /// Registers catalog entries that are always offered (see `pinned`).
-    pub fn with_pinned(mut self, names: impl IntoIterator<Item = String>) -> Self {
-        self.pinned.extend(names);
-        self.loaded.retain(|n| !self.pinned.contains(n));
-        self
     }
 
     pub fn is_on_demand(&self) -> bool {
@@ -536,24 +535,19 @@ impl RunTools {
         if !self.on_demand {
             return Vec::new();
         }
-        let mut always = definitions_tokens([&find_tools_spec(self.search_limit)]);
-        let mut loadable: HashMap<&str, u32> = HashMap::new();
-        for e in &self.catalog {
-            if self.pinned.contains(&e.spec.name) {
-                always += e.def_tokens;
-            } else {
-                loadable.insert(&e.spec.name, e.def_tokens);
-            }
-        }
+        let always = definitions_tokens([&find_tools_spec(self.search_limit)])
+            + self
+                .catalog
+                .iter()
+                .filter(|e| self.pinned.contains(&e.spec.name))
+                .map(|e| e.def_tokens)
+                .sum::<u32>();
+        let loadable = loadable(&self.catalog);
         let mut loaded = Vec::new();
         history
             .iter()
             .map(|m| {
-                for name in tools_used(m) {
-                    if loadable.contains_key(name.as_str()) {
-                        touch_loaded(&mut loaded, &name);
-                    }
-                }
+                replay_use(&mut loaded, m, &loadable);
                 always + loaded.iter().map(|n| loadable[n.as_str()]).sum::<u32>()
             })
             .collect()
@@ -656,6 +650,26 @@ fn touch_loaded(loaded: &mut Vec<String>, name: &str) {
     loaded.push(name.to_owned());
     if loaded.len() > MAX_LOADED_TOOLS {
         loaded.remove(0);
+    }
+}
+
+/// The catalog's tools that load on demand, with what their definitions cost. Built-in tools
+/// are always offered instead.
+fn loadable(catalog: &[ToolEntry]) -> HashMap<&str, u32> {
+    catalog
+        .iter()
+        .filter(|e| !is_reserved_server(&e.server_id))
+        .map(|e| (e.spec.name.as_str(), e.def_tokens))
+        .collect()
+}
+
+/// Brings `loaded` up to date with the tools a stored message used. The one replay behind
+/// both what a run offers and what past requests are costed at, so the two agree.
+fn replay_use(loaded: &mut Vec<String>, m: &Message, loadable: &HashMap<&str, u32>) {
+    for name in tools_used(m) {
+        if loadable.contains_key(name.as_str()) {
+            touch_loaded(loaded, &name);
+        }
     }
 }
 
@@ -818,10 +832,11 @@ pub(crate) mod tests {
     #[test]
     fn past_definition_costs_count_only_what_was_loaded_by_then() {
         let mut namer = ToolNamer::new();
-        let catalog: Vec<ToolEntry> = (0..MAX_LOADED_TOOLS + 3)
+        let mut catalog: Vec<ToolEntry> = (0..MAX_LOADED_TOOLS + 2)
             .map(|i| entry("fs", &format!("t{i}"), &"d".repeat(30 * i), &mut namer))
             .collect();
         let names: Vec<String> = catalog.iter().map(|e| e.spec.name.clone()).collect();
+        catalog.push(pinned_entry("read_file"));
         let loads = |names: &[String]| Message {
             role: Role::Assistant,
             blocks: vec![ContentBlock::ToolResult {
@@ -833,16 +848,27 @@ pub(crate) mod tests {
         };
         let history = [
             Message::text(Role::User, "hi"),
-            loads(&names[1..3]),
+            loads(&names[..2]),
             Message::text(Role::User, "more"),
             // Past the limit: the oldest are no longer offered.
-            loads(&names[3..]),
+            loads(&names[2..]),
             Message::text(Role::User, "again"),
+            // A built-in tool takes no slot, so using one drops nothing.
+            Message {
+                role: Role::Assistant,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: "r".into(),
+                    name: "read_file".into(),
+                    arguments: json!({}),
+                    server: None,
+                    tool: None,
+                }],
+            },
+            Message::text(Role::User, "and again"),
         ];
         let tools = |history: &[Message], on_demand| {
             let host = Arc::new(NoopHost);
             RunTools::new(host, catalog.clone(), on_demand, 5, history, 8192)
-                .with_pinned([names[0].clone()])
         };
         let at = tools(&history, true).definition_tokens_at(&history);
         // What a run started at each message was offered.
@@ -851,6 +877,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(at, then);
         assert!(at[0] < at[1] && at[1] == at[2] && at[2] < at[3], "{at:?}");
+        assert_eq!(at[3], at[6], "{at:?}");
+        for name in &names[2..] {
+            assert!(tools(&history, true).entry(name).is_some(), "{name}");
+        }
         assert!(tools(&history, false)
             .definition_tokens_at(&history)
             .is_empty());
@@ -862,8 +892,7 @@ pub(crate) mod tests {
         let mut catalog = vec![pinned_entry("read_file")];
         catalog.push(entry("fs", "read_file", "Read a file", &mut n));
         catalog.push(entry("fs", "list", "List files", &mut n));
-        let mut tools = RunTools::new(Arc::new(NoopHost), catalog.clone(), true, 5, &[], 8192)
-            .with_pinned(["read_file".to_owned()]);
+        let mut tools = RunTools::new(Arc::new(NoopHost), catalog.clone(), true, 5, &[], 8192);
         let names = |t: &RunTools| t.specs().into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(&tools), vec![FIND_TOOLS, "read_file"]);
         assert!(tools.entry("read_file").is_some());

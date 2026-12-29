@@ -1428,6 +1428,99 @@ mod tests {
         (req, requests)
     }
 
+    /// The append-only invariant (#155) through the real path: what a run sends, stored by
+    /// the recorder and read back, is what the next turn's request starts with.
+    #[tokio::test]
+    async fn the_next_turn_repeats_a_stored_run_exactly() {
+        use crate::agent::append_only_tests::ADAPTERS;
+        use crate::agent::context::{compile, PromptProfile, ToolContext};
+        use crate::agent::environment::EnvContext;
+        use crate::agent::RunRecorder;
+        use crate::storage::{chats, Db};
+
+        let text = |t: &str| ProviderEvent::TextDelta(t.into());
+        // Some servers number each response's calls from zero.
+        let call = |n: u32| ProviderEvent::ToolCall {
+            id: format!("call_{n}"),
+            name: "fs__read".into(),
+            arguments: format!("{{\"path\":\"{n}\",\"all\":true}}"),
+        };
+        let reasoning = |sig: &str| ProviderEvent::Opaque {
+            provider: crate::providers::anthropic::FAMILY,
+            data: serde_json::json!({
+                "block": { "type": "thinking", "thinking": "", "signature": sig }
+            }),
+        };
+        let step = |sig: &str| {
+            vec![
+                ProviderEvent::ReasoningDelta("hmm".into()),
+                reasoning(sig),
+                text("Let me "),
+                text("look."),
+                call(0),
+                text("And"),
+                call(1),
+                ProviderEvent::Done(StopReason::ToolUse),
+            ]
+        };
+        let last = vec![
+            reasoning("sig-3"),
+            text("Done."),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (mut req, requests) = scripted_tool_run(vec![step("sig-1"), step("sig-2"), last], 5);
+        let compiled = |history: &[Message]| {
+            compile(
+                "m",
+                history,
+                Some(100_000),
+                None,
+                &AttachmentContents::new(),
+                false,
+                &ToolContext::default(),
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            )
+            .request
+        };
+        let mut history = vec![Message::text(Role::User, "read both")];
+        req.completion = compiled(&history);
+
+        let db = Db::in_memory().unwrap();
+        let chat = db.call(|c| chats::create_chat(c, "t")).await.unwrap().id;
+        let reply = db
+            .call(move |c| chats::begin_assistant_message(c, chat, RunId::new(), "p", "m"))
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, RunRecorder::new(tx, db.clone(), reply))
+            .unwrap();
+        collect(rx).await;
+        let stored = db.call(move |c| chats::get_chat(c, chat)).await.unwrap();
+        history.push(Message {
+            role: Role::Assistant,
+            blocks: stored.messages[0].blocks.clone(),
+        });
+        history.push(Message::text(Role::User, "thanks"));
+
+        let mut requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        requests.push(compiled(&history));
+        for adapter in &ADAPTERS {
+            let sent: Vec<_> = requests.iter().map(|r| adapter.read(r)).collect();
+            for (n, pair) in sent.windows(2).enumerate() {
+                let same = pair[0].iter().zip(&pair[1]).take_while(|(a, b)| a == b);
+                assert_eq!(same.count(), pair[0].len(), "{} after {n}", adapter.name);
+                assert!(pair[1].len() > pair[0].len(), "{} after {n}", adapter.name);
+            }
+            if adapter.name == "anthropic" {
+                let all = sent[3].concat();
+                assert!(["sig-1", "sig-2", "sig-3"].iter().all(|s| all.contains(s)));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_fallback_that_takes_no_tools_is_offered_none() {
         let done = || {

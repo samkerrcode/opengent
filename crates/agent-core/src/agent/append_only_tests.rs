@@ -19,8 +19,8 @@ use crate::providers::xai::{self, XAiProvider};
 use crate::providers::CompletionRequest;
 
 /// A provider's request body, and the opaque state it stores with a reply.
-struct Adapter {
-    name: &'static str,
+pub(crate) struct Adapter {
+    pub name: &'static str,
     body: fn(&CompletionRequest) -> Value,
     /// Where the body holds the history.
     history: &'static str,
@@ -43,7 +43,7 @@ fn reasoning_item(n: u64) -> Value {
     json!({ "item": { "type": "reasoning", "summary": [], "encrypted_content": format!("e{n}") } })
 }
 
-const ADAPTERS: [Adapter; 5] = [
+pub(crate) const ADAPTERS: [Adapter; 5] = [
     Adapter {
         name: "anthropic",
         body: AnthropicProvider::build_body,
@@ -96,20 +96,20 @@ const ADAPTERS: [Adapter; 5] = [
 ];
 
 impl Adapter {
-    /// The history as the provider reads it. Anthropic's consecutive messages of one role
+    /// The history as the provider reads it, as the text that is sent. Anthropic's consecutive messages of one role
     /// are one message that grows, so its content blocks are compared instead. (Whole JSON
     /// bodies can't be: closing brackets follow the history.)
-    fn read(&self, request: &CompletionRequest) -> Vec<Value> {
+    pub fn read(&self, request: &CompletionRequest) -> Vec<String> {
         let body = (self.body)(request);
         let items = body[self.history].as_array().expect("history").clone();
         if self.name != "anthropic" {
-            return items;
+            return items.iter().map(Value::to_string).collect();
         }
         items
             .iter()
             .flat_map(|m| {
                 let blocks = m["content"].as_array().expect("content blocks");
-                blocks.iter().map(|b| json!([m["role"], b]))
+                blocks.iter().map(|b| json!([m["role"], b]).to_string())
             })
             .collect()
     }
@@ -320,7 +320,7 @@ fn check(adapter: &Adapter, seed: u64, window: u32, turns: usize) -> usize {
     };
     let forms = |p: Plan| (p.first_kept, p.short_results_before, p.no_images_before);
     let mut trims = 0;
-    let mut last: Option<(Vec<Message>, Vec<Value>, Plan)> = None;
+    let mut last: Option<(Vec<Message>, Vec<String>, Plan)> = None;
     for turn in 0..turns {
         let (requests, plan) = chat.turn();
         let trimmed = last

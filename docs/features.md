@@ -74,11 +74,11 @@ its real phases — generating, awaiting approval, calling a tool — as they ha
 **How it works.** The chat history is held locally and the model receives it on every turn.
 Each request repeats the one before it and adds what is new, so a provider that caches prompts
 can reuse the part it has already read. When the history no longer fits the model's context
-window, or old tool results take up more than half of the room for it, the chat is trimmed:
-long tool results are shortened and images left out, oldest first, and only if that isn't
-enough are the oldest turns left out, with an "older messages were left out" notice. Trimming
-frees about a third of the room at once, so it happens now and then rather than on every
-message, and what was left out stays out. Token usage is shown when the provider
+window, or shortening long tool results would free more than half of the room for it, the
+chat is trimmed: long tool results are shortened and images left out, oldest first, and only
+if that isn't enough are the oldest turns left out, with an "older messages were left out"
+notice. Trimming frees about a third of the room at once, so it happens now and then rather
+than on every message, and what was left out stays out. Token usage is shown when the provider
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
 

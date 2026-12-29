@@ -48,11 +48,9 @@ pub(crate) fn prepare(
         && resolve_on_demand(&collected.settings, &collected.entries, context_window);
     let mut catalog = Vec::new();
     let mut disabled = collected.disabled;
-    let mut pinned = Vec::new();
     let mut brief = None;
     let mut native_host = None;
     if let Some((host, entries, off, b)) = builtin {
-        pinned.extend(entries.iter().map(|e| e.spec.name.clone()));
         catalog.extend(entries);
         disabled.extend(off);
         brief = Some(b);
@@ -71,8 +69,7 @@ pub(crate) fn prepare(
         history,
         context_window,
     )
-    .with_disabled(disabled)
-    .with_pinned(pinned);
+    .with_disabled(disabled);
     let definition_tokens = tools.definition_tokens();
     let definition_tokens_at = tools.definition_tokens_at(history);
     let prompt = tools_prompt(&collected.briefs, brief.as_ref(), on_demand);

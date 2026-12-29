@@ -26,6 +26,8 @@ under *Unreleased*.
 
 - **Chat**: tool calls a model makes together are stored together, so later messages no
   longer show them to the model as separate steps (#155).
+- **Tools**: when tools load on demand and the limit of 32 loaded tools is reached, using a
+  built-in tool no longer makes the next message forget one of the loaded ones (#155).
 
 ## 0.5.1 — 2026-12-28
 

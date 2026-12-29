@@ -1073,8 +1073,11 @@ fn block_tokens(b: &ContentBlock) -> u32 {
     }
 }
 
+/// What a message costs besides its blocks.
+const MESSAGE_TOKENS: u32 = 4;
+
 fn message_tokens(m: &Message) -> u32 {
-    4 + m.blocks.iter().map(block_tokens).sum::<u32>()
+    MESSAGE_TOKENS + m.blocks.iter().map(block_tokens).sum::<u32>()
 }
 
 /// Cuts a tool result to its gist, for a turn old enough to give up room.
@@ -1084,12 +1087,8 @@ fn shorten_result(b: &mut ContentBlock) {
     }
 }
 
-/// What `shorten_result` saves on a block; 0 for anything but a long tool result.
-fn result_savings(b: &ContentBlock) -> u32 {
-    let full = match b {
-        ContentBlock::ToolResult { .. } => block_tokens(b),
-        _ => return 0,
-    };
+/// What `shorten_result` saves on a tool result that costs `full` tokens; 0 for a short one.
+fn result_savings(b: &ContentBlock, full: u32) -> u32 {
     // The estimate covers the whole block, so one this small has no text over the limit.
     if full <= SHORT_RESULT_CHARS as u32 / 3 {
         return 0;
@@ -1155,9 +1154,12 @@ pub fn compile(
     // is an empty group: empty content confuses providers.
     let mut groups: Vec<Vec<Message>> = Vec::with_capacity(history.len());
     let mut costs: Vec<MessageCost> = Vec::with_capacity(history.len());
+    // Which of each message's tool results shortening helps, in order. Kept from costing
+    // them, which serializes each one.
+    let mut long_results: Vec<Vec<bool>> = Vec::with_capacity(history.len());
     for (i, m) in history.iter().enumerate() {
         let group = render(i, ImageBudget::default());
-        let tokens = |g: &[Message]| g.iter().map(|m| u64::from(message_tokens(m))).sum();
+        let mut long = Vec::new();
         let mut cost = MessageCost {
             starts_turn: m.role == Role::User && !group.is_empty(),
             overhead: overhead(
@@ -1167,22 +1169,35 @@ pub fn compile(
                     .copied()
                     .unwrap_or(tools.definition_tokens),
             ),
-            tokens: tokens(&group),
+            tokens: group.len() as u64 * u64::from(MESSAGE_TOKENS),
             ..MessageCost::default()
         };
         for b in group.iter().flat_map(|m| &m.blocks) {
-            cost.result_savings += u64::from(result_savings(b));
-            if let ContentBlock::Image { data, .. } = b {
-                cost.images += 1;
-                cost.image_bytes += data.len() as u64;
+            let full = block_tokens(b);
+            cost.tokens += u64::from(full);
+            match b {
+                ContentBlock::ToolResult { .. } => {
+                    let savings = result_savings(b, full);
+                    cost.result_savings += u64::from(savings);
+                    long.push(savings > 0);
+                }
+                ContentBlock::Image { data, .. } => {
+                    cost.images += 1;
+                    cost.image_bytes += data.len() as u64;
+                }
+                _ => {}
             }
         }
         if cost.images > 0 {
-            let without: u64 = tokens(&render(i, ImageBudget::none()));
+            let without: u64 = render(i, ImageBudget::none())
+                .iter()
+                .map(|m| u64::from(message_tokens(m)))
+                .sum();
             cost.image_savings = cost.tokens.saturating_sub(without);
         }
         groups.push(group);
         costs.push(cost);
+        long_results.push(long);
     }
     // A share of the window is kept free for the reply.
     let plan = compaction::plan(
@@ -1205,12 +1220,14 @@ pub fn compile(
         if i < plan.no_images_before && costs[i].images > 0 {
             group = render(i, ImageBudget::none());
         }
-        if i < plan.short_results_before && costs[i].result_savings > 0 {
+        if i < plan.short_results_before {
             group
                 .iter_mut()
                 .flat_map(|m| &mut m.blocks)
-                .filter(|b| result_savings(b) > 0)
-                .for_each(shorten_result);
+                .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                .zip(&long_results[i])
+                .filter(|(_, long)| **long)
+                .for_each(|(b, _)| shorten_result(b));
         }
         messages.extend(group);
     }
