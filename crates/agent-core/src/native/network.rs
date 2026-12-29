@@ -132,18 +132,20 @@ impl RunNetwork {
         }
     }
 
-    /// What the system prompt says about the network, from `settings` and the scope's list
+    /// What the model is told about the network, from `settings` and the scope's list
     /// at run start; `None` when it's off.
     pub fn brief(&self, settings: &NativeToolsSettings) -> Option<NetworkBrief> {
         if settings.network == CommandNetwork::Off {
             return None;
         }
-        let mut allowed = settings.allowed_domains.clone();
-        for d in &self.start_domains {
-            if !allowed.contains(d) {
-                allowed.push(d.clone());
-            }
-        }
+        // The scope's own first: only the first few are shown to the model, and a domain just
+        // allowed for a chat or an agent should be among them.
+        let mut allowed = self.start_domains.clone();
+        allowed.sort();
+        let mut global = settings.allowed_domains.clone();
+        global.sort();
+        global.retain(|d| !allowed.contains(d));
+        allowed.append(&mut global);
         Some(NetworkBrief {
             allowed,
             asks: settings.network == CommandNetwork::Ask && self.asks.can_ask(),

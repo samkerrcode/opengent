@@ -527,30 +527,6 @@ impl RunTools {
         tokens
     }
 
-    /// `definition_tokens` as it was at each message of `history`, when only the tools
-    /// loaded by then were offered. Empty when tools don't load on demand: it never changed.
-    pub fn definition_tokens_at(&self, history: &[Message]) -> Vec<u32> {
-        if !self.on_demand {
-            return Vec::new();
-        }
-        let always = definitions_tokens([&find_tools_spec(self.search_limit)])
-            + self
-                .catalog
-                .iter()
-                .filter(|e| self.pinned.contains(&e.spec.name))
-                .map(|e| e.def_tokens)
-                .sum::<u32>();
-        let loadable = loadable(&self.catalog);
-        let mut loaded = Vec::new();
-        history
-            .iter()
-            .map(|m| {
-                replay_use(&mut loaded, m, &loadable);
-                always + loaded.iter().map(|n| loadable[n.as_str()]).sum::<u32>()
-            })
-            .collect()
-    }
-
     /// Marks a catalog tool as loaded so the next request offers its definition. Returns
     /// `false` when `name` isn't in the catalog.
     pub fn load(&mut self, name: &str) -> bool {
@@ -825,63 +801,6 @@ pub(crate) mod tests {
             server_name: "Native tools".into(),
             tool: name.into(),
         }
-    }
-
-    #[test]
-    fn past_definition_costs_count_only_what_was_loaded_by_then() {
-        let mut namer = ToolNamer::new();
-        let mut catalog: Vec<ToolEntry> = (0..MAX_LOADED_TOOLS + 2)
-            .map(|i| entry("fs", &format!("t{i}"), &"d".repeat(30 * i), &mut namer))
-            .collect();
-        let names: Vec<String> = catalog.iter().map(|e| e.spec.name.clone()).collect();
-        catalog.push(pinned_entry("read_file"));
-        let loads = |names: &[String]| Message {
-            role: Role::Assistant,
-            blocks: vec![ContentBlock::ToolResult {
-                call_id: "c".into(),
-                content: json!([{ "type": "loaded_tools", "names": names }]),
-                is_error: false,
-                status: None,
-            }],
-        };
-        let history = [
-            Message::text(Role::User, "hi"),
-            loads(&names[..2]),
-            Message::text(Role::User, "more"),
-            // Past the limit: the oldest are no longer offered.
-            loads(&names[2..]),
-            Message::text(Role::User, "again"),
-            // A built-in tool takes no slot, so using one drops nothing.
-            Message {
-                role: Role::Assistant,
-                blocks: vec![ContentBlock::ToolCall {
-                    id: "r".into(),
-                    name: "read_file".into(),
-                    arguments: json!({}),
-                    server: None,
-                    tool: None,
-                }],
-            },
-            Message::text(Role::User, "and again"),
-        ];
-        let tools = |history: &[Message], on_demand| {
-            let host = Arc::new(NoopHost);
-            RunTools::new(host, catalog.clone(), on_demand, 5, history, 8192)
-        };
-        let at = tools(&history, true).definition_tokens_at(&history);
-        // What a run started at each message was offered.
-        let then: Vec<u32> = (1..=history.len())
-            .map(|n| tools(&history[..n], true).definition_tokens())
-            .collect();
-        assert_eq!(at, then);
-        assert!(at[0] < at[1] && at[1] == at[2] && at[2] < at[3], "{at:?}");
-        assert_eq!(at[3], at[6], "{at:?}");
-        for name in &names[2..] {
-            assert!(tools(&history, true).entry(name).is_some(), "{name}");
-        }
-        assert!(tools(&history, false)
-            .definition_tokens_at(&history)
-            .is_empty());
     }
 
     #[test]

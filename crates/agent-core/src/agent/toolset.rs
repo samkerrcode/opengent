@@ -6,7 +6,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::context::tools_prompt;
+use super::context::{server_instructions, tools_prompt, OfferedTools};
+use super::run_state::ToolState;
 use super::tools::{resolve_on_demand, RunTools, ToolFuture, ToolHost, ToolNamer, ToolOutput};
 use crate::domain::{Message, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope};
@@ -17,10 +18,12 @@ pub(crate) struct Prepared {
     pub tools: RunTools,
     /// The system-prompt section.
     pub prompt: String,
+    /// The servers' notes, also for the system prompt.
+    pub server_instructions: String,
+    /// What the model is told about them that can change during the chat.
+    pub state: ToolState,
     /// The estimated cost of the definitions.
     pub definition_tokens: u32,
-    /// The same at each message of the history (`RunTools::definition_tokens_at`).
-    pub definition_tokens_at: Vec<u32>,
     /// At least one native file tool is offered.
     pub native: bool,
 }
@@ -44,8 +47,9 @@ pub(crate) fn prepare(
     if collected.entries.is_empty() && builtin.is_none() {
         return None;
     }
-    let on_demand = !collected.entries.is_empty()
-        && resolve_on_demand(&collected.settings, &collected.entries, context_window);
+    let mcp_tools = !collected.entries.is_empty();
+    let on_demand =
+        mcp_tools && resolve_on_demand(&collected.settings, &collected.entries, context_window);
     let mut catalog = Vec::new();
     let mut disabled = collected.disabled;
     let mut brief = None;
@@ -71,17 +75,17 @@ pub(crate) fn prepare(
     )
     .with_disabled(disabled);
     let definition_tokens = tools.definition_tokens();
-    let definition_tokens_at = tools.definition_tokens_at(history);
-    let prompt = tools_prompt(&collected.briefs, brief.as_ref(), on_demand);
+    let offered = OfferedTools::new(brief.as_ref(), mcp_tools, on_demand);
     let native = brief
         .as_ref()
         .and_then(|b| b.native.as_ref())
         .is_some_and(|n| n.tool_count > 0);
     Some(Prepared {
         tools,
-        prompt,
+        prompt: tools_prompt(&offered),
+        server_instructions: server_instructions(&collected.briefs),
+        state: ToolState::new(brief.as_ref(), &collected.briefs),
         definition_tokens,
-        definition_tokens_at,
         native,
     })
 }

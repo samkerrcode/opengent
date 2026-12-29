@@ -82,9 +82,17 @@ pub struct FallbackModel {
     pub provider_id: String,
     pub model: String,
     /// Set when the run offers tools but this model takes none (its server would reject
-    /// them): switching then drops the run's tools for good and sends this system prompt,
-    /// the run's own without its tools section.
-    pub system_without_tools: Option<String>,
+    /// them): switching then drops the run's tools for good and changes the request to match.
+    pub without_tools: Option<WithoutTools>,
+}
+
+/// What a request says in place of its tools.
+pub struct WithoutTools {
+    /// The run's system prompt without its tools section.
+    pub system: String,
+    /// The current user message saying that there are no tools now, and its place in the
+    /// request's messages (`CompiledContext::message_without_tools`).
+    pub message: Option<(usize, Message)>,
 }
 
 struct PendingApproval {
@@ -643,9 +651,12 @@ async fn run_loop<S: RunSink>(
                     });
                     provider = fb.provider;
                     completion.model = fb.model;
-                    if let Some(system) = fb.system_without_tools {
+                    if let Some(without) = fb.without_tools {
                         tools = None;
-                        completion.system = Some(system);
+                        completion.system = Some(without.system);
+                        if let Some((i, message)) = without.message {
+                            completion.messages[i] = message;
+                        }
                     }
                     continue;
                 }
@@ -1123,7 +1134,7 @@ mod tests {
             }),
             provider_id: "sim".into(),
             model: "backup".into(),
-            system_without_tools: None,
+            without_tools: None,
         })
     }
 
@@ -1552,6 +1563,7 @@ mod tests {
             let (mut req, _) = scripted_tool_run(Vec::new(), 5);
             req.provider = Arc::new(FailingProvider { after: "" });
             req.completion.system = Some("base + tools section".into());
+            let asked = req.completion.messages.clone();
             let backup = Arc::new(Mutex::new(Vec::new()));
             req.fallback = Some(FallbackModel {
                 provider: Arc::new(ScriptedProvider {
@@ -1560,7 +1572,10 @@ mod tests {
                 }),
                 provider_id: "local".into(),
                 model: "backup".into(),
-                system_without_tools: (!takes_tools).then(|| "base".to_owned()),
+                without_tools: (!takes_tools).then(|| WithoutTools {
+                    system: "base".into(),
+                    message: Some((0, Message::text(Role::User, "no tools; ping"))),
+                }),
             });
             let (tx, rx) = mpsc::unbounded_channel();
             RunCoordinator::new(1, Handle::current())
@@ -1579,9 +1594,14 @@ mod tests {
             if takes_tools {
                 assert_eq!(request.tools.len(), 1);
                 assert_eq!(request.system.as_deref(), Some("base + tools section"));
+                assert_eq!(request.messages, asked);
             } else {
                 assert!(request.tools.is_empty(), "{:?}", request.tools);
                 assert_eq!(request.system.as_deref(), Some("base"));
+                assert_eq!(
+                    request.messages,
+                    [Message::text(Role::User, "no tools; ping")]
+                );
             }
         }
     }
