@@ -1176,20 +1176,23 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
 async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
     let h = harness();
     let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
-    // Without this, "no network" below could be a failed check instead of the default.
-    assert!(
-        h.services.native.sandbox().network_available(),
-        "the sandbox's network check failed on this computer"
-    );
+    // "No network" below is the default, not a failed check: nothing has run one (#169).
+    assert_eq!(h.services.native.sandbox().network_checked(), None);
     assert!(
         system.contains("Commands have no network access")
             && !system.contains("only through a proxy"),
         "{system}"
     );
 
-    // With name lookups allowed, commands get the proxy and are as confined as before.
+    // With name lookups allowed, commands get the proxy and are as confined as before. The
+    // first one runs the network check.
     h.services.settings.set_name_lookups(true).unwrap();
     let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    assert_eq!(
+        h.services.native.sandbox().network_checked(),
+        Some(true),
+        "the sandbox's network check failed on this computer"
+    );
     assert_asks_for_every_domain(&system);
 }
 
