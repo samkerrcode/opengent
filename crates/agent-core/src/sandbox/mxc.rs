@@ -137,10 +137,6 @@ impl SandboxBackend for Mxc {
         }
     }
 
-    fn warm_network(&self) {
-        relay::warm_spare();
-    }
-
     fn shutdown(&self) {
         relay::close_spare();
     }

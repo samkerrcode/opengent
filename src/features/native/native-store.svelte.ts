@@ -24,6 +24,10 @@ class NativeStore {
   /** Allowed network domains per scope, keyed by `scopeKey`. */
   domains = $state<Record<string, string[]>>({});
   error = $state<string | null>(null);
+  /** Why the last network check didn't finish. Not its answer: a sandbox that can't hold
+   * commands to the proxy is `status.sandbox.network` false, and stays so. This can be retried. */
+  networkCheckError = $state<string | null>(null);
+  private networkCheck: Promise<void> | null = null;
   private reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   get enabled(): boolean {
@@ -35,6 +39,24 @@ class NativeStore {
       this.status = await commands.getNativeToolsStatus();
     } catch (e) {
       this.error = describeError(e);
+    }
+    this.scheduleReload();
+  }
+
+  /** Has the sandbox's network checked, if nothing has yet, and shows the result. Only for
+   * a view that needs the answer: it can take seconds and start test processes. Calls made
+   * meanwhile share the one request. */
+  checkNetwork(): Promise<void> {
+    this.networkCheck ??= this.runNetworkCheck().finally(() => (this.networkCheck = null));
+    return this.networkCheck;
+  }
+
+  private async runNetworkCheck() {
+    this.networkCheckError = null;
+    try {
+      this.status = await commands.checkCommandNetwork();
+    } catch (e) {
+      this.networkCheckError = describeError(e);
     }
     this.scheduleReload();
   }

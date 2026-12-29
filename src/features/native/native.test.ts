@@ -29,7 +29,7 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "none", enforced: false, failed: false, reason: "this build has no macOS sandbox backend yet", network: false, network_resolves_names: false },
+  sandbox: { backend: "none", enforced: false, failed: false, reason: "this build has no macOS sandbox backend yet", network: false, network_pending: false, network_resolves_names: false },
   commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
@@ -149,7 +149,7 @@ describe("search_files", () => {
   it("badges command calls only while no sandbox enforces them", () => {
     const call = { name: "run_command", tool: "run_command", server: "Native tools" };
     expect(unsandboxedCall(call, status)).toBe(true);
-    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, failed: false, reason: null, network: true, network_resolves_names: false } })).toBe(false);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, failed: false, reason: null, network: true, network_pending: false, network_resolves_names: false } })).toBe(false);
     // A sandbox that failed its check runs no commands at all: nothing runs unsandboxed.
     const failed = { ...status, sandbox: { ...status.sandbox, backend: "mxc", failed: true, reason: "a test command timed out" } };
     expect(unsandboxedCall(call, failed)).toBe(false);
@@ -188,8 +188,8 @@ describe("writtenPath", () => {
 });
 
 describe("network", () => {
-  const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false, failed = false) => ({
-    sandbox: { backend: "test", enforced, failed, reason: null, network, network_resolves_names },
+  const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false, failed = false, network_pending = false) => ({
+    sandbox: { backend: "test", enforced, failed, reason: null, network, network_pending, network_resolves_names },
   });
   const settings = (network: CommandNetwork, allow_name_lookups = false) => ({ network, allow_name_lookups });
 
@@ -203,6 +203,16 @@ describe("network", () => {
     // Where commands can also look up names, network waits for the user's opt-in.
     expect(networkState(sandbox(true, true, true), settings("ask"))).toBe("lookups");
     expect(networkState(sandbox(true, true, true), settings("ask", true))).toBe("ask");
+  });
+
+  it("is pending, never on, until the sandbox's network was checked", () => {
+    const pending = (resolves: boolean) => sandbox(true, false, resolves, false, true);
+    expect(networkState(pending(false), settings("ask"))).toBe("pending");
+    expect(networkState(pending(false), settings("allowed"))).toBe("pending");
+    // No network whatever the check would say.
+    expect(networkState(pending(false), settings("off"))).toBe("off");
+    expect(networkState(pending(true), settings("ask"))).toBe("lookups");
+    expect(networkState(pending(true), settings("ask", true))).toBe("pending");
   });
 
   it("names a host with its port only when it isn't HTTP's or HTTPS's", () => {

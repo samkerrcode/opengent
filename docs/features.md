@@ -870,16 +870,19 @@ ask you to grant that folder in the ⚒ Tools menu rather than try command after
 Before the first command, the app checks once that the sandbox works: that it blocks a
 program outright, and that a test layout like a real chat's holds (a granted file can be
 read, the workspace written; a file outside the grants, a file in a denied folder and a
-read-only folder can't be read or written; a protected `.git` folder can't be made), and that a command can connect to its proxy's
-port and to no other, nor to a private network address, and is told apart from other programs there. Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
+read-only folder can't be read or written; a protected `.git` folder can't be made). Only if `sandbox-exec` is missing (a future macOS could remove it) does *Sandbox* show
 *Unavailable* with the reason, and commands fall back to the opt-in above. If it's there but a
 check fails (a busy Mac can make a test command time out), *Sandbox* shows *Check failed* with
 the reason and commands are refused — they never fall back to running unsandboxed, even with
 **Run commands without a sandbox** on. The check runs again in the background, at most once a
 minute, while the app is open or when commands are next used; once it passes, *Settings* and the
 Tools menu update on their own and commands run sandboxed, with no restart needed. A check that
-passed holds until the app quits. If only the proxy check fails, commands run sandboxed with no
-network, and the reason is logged. A command is never run unsandboxed while the sandbox is on.
+passed holds until the app quits. A command is never run unsandboxed while the sandbox is on.
+
+Whether the sandbox can hold a command to its proxy is checked separately, once, when it's
+first needed (see [Network for commands](#network-for-commands)): that a command can connect
+to its proxy's port and to no other, nor to a private network address, and is told apart from
+other programs there. If that fails, commands run sandboxed with no network.
 
 What this means in practice: tools that come with macOS, the Xcode command line tools and
 Homebrew work, but programs installed in your home folder (nvm, pyenv, rustup, `~/.local`)
@@ -949,12 +952,13 @@ runs again in the background, at most once a minute, while the app is open or wh
 are next used; once it passes, *Settings* and the Tools menu update on their own and
 commands run sandboxed, with no restart needed. A run that started while the check had
 failed has no `run_command`; the next one does. A check that passed holds until the app
-quits. It also checks that a sandboxed command can reach a stand-in proxy through its relay
+quits. When the network is first needed (see [Network for commands](#network-for-commands)),
+it also checks, once, that a sandboxed command can reach a stand-in proxy through its relay
 (see below), with data going both ways, and can reach neither another service on this
 computer (IPv4 or IPv6), nor your router, nor the internet directly; if not, commands get no
-network, and the reason is logged. For the router, the app first connects to it once itself
+network. For the router, the app first connects to it once itself
 (port 80, sending nothing): if it doesn't answer, being refused would prove nothing, so that
-part is skipped, and that is logged. And it checks that git's configuration can be protected (see below) in a
+part is skipped, and that is logged. With the first test it also checks that git's configuration can be protected (see below) in a
 test repository; if not, a command with a read-write folder that holds a repository is refused
 (grant that folder read-only instead), and the reason is logged. Each command is checked again before it starts: Windows can also run sandboxed
 programs with weaker isolation that works by changing the permissions of your folders while
@@ -1050,9 +1054,8 @@ the next command. Other differences from macOS:
   connect directly can't reach them.
 - Starting a relay takes about two seconds, so once a command has used one, the app starts
   the next command's relay in the background. Each relay still serves one command only; one
-  nobody uses within five minutes is stopped, as it is when the app quits. If commands may
-  use the network, the app also starts one when it opens. The first such command of an
-  `opengent run`, or after a pause, still waits for its relay.
+  nobody uses within five minutes is stopped, as it is when the app quits. The first such
+  command after the app opens, of an `opengent run`, or after a pause waits for its relay.
 
 **Limits.**
 
@@ -1240,6 +1243,15 @@ and cloud metadata addresses (such as `169.254.169.254`), multicast and other
 special-purpose ranges are never reached, whatever the lists say. The connection goes to
 the address that was checked. HTTPS is passed through still encrypted, so the proxy sees
 the domain and port, never the content.
+
+The app checks that this computer's sandbox really holds a command to its proxy only when
+that is first needed: when the first command that may use the network starts, or when you
+open *Settings → Native tools*, where *Network* says it's checking until it's done. That
+command waits for the check (its time limit hasn't started yet), and the result holds until
+the app quits. No command has network before the check has passed. If it fails, commands run
+without network, *Network* in Settings says it isn't available, each command's result tells
+the model, and the reason is logged. If the check itself breaks off, Settings shows the error
+and **Try again**, and the next command that may use the network also starts it again. If commands never use the network, nothing is checked.
 
 A command's result tells the model which domains it reached and which were refused and
 why, and the model is told with your message which domains are allowed (up to 30, this

@@ -75,10 +75,12 @@ export function unsandboxedCall(
 
 /** What commands may reach on the network here: `unsandboxed` (no sandbox: nothing holds
  * them to a proxy, so no rule applies), `unavailable` (the sandbox can't hold them to one,
- * or it failed its check: no network), `lookups` (it can, but can't also stop them looking up domain names, and the
- * user hasn't allowed that: no network), else the mode from Settings. `null` until the
- * status and settings are known. Mirrors `NativeTools::commands_network`. */
-export type NetworkState = "unsandboxed" | "unavailable" | "lookups" | CommandNetwork;
+ * or it failed its check: no network), `lookups` (it can't also stop them looking up domain
+ * names, and the user hasn't allowed that: no network), `off` (in Settings), `pending`
+ * (whether the sandbox can hold them to a proxy hasn't been checked yet: no command has
+ * network before that passes), else the mode from Settings. `null` until the status and
+ * settings are known. Mirrors `NativeTools::commands_network`. */
+export type NetworkState = "unsandboxed" | "unavailable" | "lookups" | "pending" | CommandNetwork;
 
 export function networkState(
   status: Pick<NativeToolsStatus, "sandbox"> | null,
@@ -86,8 +88,9 @@ export function networkState(
 ): NetworkState | null {
   if (!status || !native) return null;
   if (!status.sandbox.enforced) return status.sandbox.failed ? "unavailable" : "unsandboxed";
-  if (!status.sandbox.network) return "unavailable";
+  if (!status.sandbox.network && !status.sandbox.network_pending) return "unavailable";
   if (status.sandbox.network_resolves_names && !native.allow_name_lookups) return "lookups";
+  if (native.network !== "off" && status.sandbox.network_pending) return "pending";
   return native.network;
 }
 

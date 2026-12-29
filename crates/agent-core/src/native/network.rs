@@ -37,7 +37,7 @@ pub(crate) struct RunNetwork {
     db: Db,
     scope: PermissionScope,
     asks: RunAsks,
-    /// The scope's allowed domains when the run started (for the system prompt; each
+    /// The scope's allowed domains when the run started (for the run state; each
     /// command reads the list anew).
     start_domains: Vec<String>,
     /// The user's answers in this run.

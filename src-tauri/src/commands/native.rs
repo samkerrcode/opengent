@@ -19,7 +19,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use crate::state::AGENTS_CHANGED_EVENT;
 use crate::AppState;
 
-/// Off the main thread: the first call may wait for the sandbox probes (test commands).
+/// Off the main thread: the first call may wait for the sandbox probe (test commands). It
+/// never starts the network's: that is reported as pending until a command has needed it or
+/// `check_command_network` was called.
 #[tauri::command]
 pub async fn get_native_tools_status(
     state: State<'_, AppState>,
@@ -27,6 +29,20 @@ pub async fn get_native_tools_status(
     let native = state.services.native.clone();
     let settings = state.services.settings.get().native_tools;
     super::blocking(move || Ok(native.status(&settings))).await
+}
+
+/// The status once it's known whether this computer's sandbox can hold commands to a proxy.
+/// For Settings, which shows that: the first call runs the check (it can take seconds).
+#[tauri::command]
+pub async fn check_command_network(state: State<'_, AppState>) -> Result<NativeToolsStatus, Error> {
+    let native = state.services.native.clone();
+    let settings = state.services.settings.clone();
+    super::blocking(move || {
+        native.sandbox().network_available();
+        // Read after the check, so a change made meanwhile isn't undone in the UI.
+        Ok(native.status(&settings.get().native_tools))
+    })
+    .await
 }
 
 /// Turns running commands without a sandbox on or off (Settings → Native tools). Turning it
@@ -105,8 +121,12 @@ pub async fn set_name_lookups(
     let settings = state.services.settings.clone();
     if allow && !settings.get().native_tools.allow_name_lookups {
         let native = state.services.native.clone();
-        let sandbox = super::blocking(move || Ok(native.sandbox().status())).await?;
-        if !sandbox.network_resolves_names {
+        let needed = super::blocking(move || {
+            let sandbox = native.sandbox();
+            Ok(sandbox.network_available() && sandbox.network_resolves_names())
+        })
+        .await?;
+        if !needed {
             return Err(Error::InvalidInput(
                 "commands' network doesn't need this on this computer".into(),
             ));

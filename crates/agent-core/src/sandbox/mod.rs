@@ -193,13 +193,11 @@ pub trait SandboxBackend: Send + Sync {
     fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String>;
     /// Whether this backend can confine a command's network to one loopback port
     /// ([`Network::Proxy`]) on this host. Only called after `probe` returned `Enforced`, on a
-    /// thread that may block; cached. Without it, commands get no network.
+    /// thread that may block, and only once something needs the answer (it can take seconds);
+    /// cached. Without it, commands get no network.
     fn probe_network(&self) -> bool {
         false
     }
-    /// Gets ready in the background for a proxied command that is likely to come, where that
-    /// makes it start sooner. Only called after `probe_network` returned true.
-    fn warm_network(&self) {}
     /// Ends what the backend keeps ready between commands: the process is about to exit. May
     /// block briefly.
     fn shutdown(&self) {}
@@ -289,10 +287,16 @@ pub struct SandboxStatus {
     /// Why enforcement is unavailable or failed; `None` when enforced.
     pub reason: Option<String>,
     /// Commands can be given network access to allowed domains through a proxy (the
-    /// sandbox lets them reach the proxy and nothing else). False when not enforced.
+    /// sandbox lets them reach the proxy and nothing else). False when not enforced, and
+    /// until that has been checked (`network_pending`).
     pub network: bool,
-    /// With `network`, commands can also look up any domain name (Windows), so network is
-    /// used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+    /// The sandbox is enforced, but whether it can hold commands to a proxy hasn't been
+    /// checked yet: that waits until a command or Settings needs to know. No command has
+    /// network before the check has passed.
+    pub network_pending: bool,
+    /// With `network` (or while that is pending), commands can also look up any domain name
+    /// (Windows), so network is used only once the user allows that
+    /// (`NativeToolsSettings::allow_name_lookups`).
     pub network_resolves_names: bool,
 }
 
@@ -310,6 +314,7 @@ pub struct Sandbox {
     /// waits for the same result. Shared with a background recheck.
     probe: Arc<Mutex<Option<Checked>>>,
     recheck_after: Duration,
+    /// Unset until something needs the network (`network_available`).
     network: OnceLock<bool>,
 }
 
@@ -421,7 +426,9 @@ impl Sandbox {
     }
 
     /// Whether enforced commands can be given a proxy ([`Network::Proxy`]). Probed on first
-    /// use (it may start test processes) and cached.
+    /// use (blocking: it may start test processes; callers wait for the same result) and
+    /// cached. Call it only for a command that would use the network, or to show the user
+    /// whether commands can: `network_checked` tells what is known without probing.
     pub fn network_available(&self) -> bool {
         self.enforced()
             && *self.network.get_or_init(|| {
@@ -436,12 +443,10 @@ impl Sandbox {
             })
     }
 
-    /// See [`SandboxBackend::warm_network`]. Probes (blocking) on first use; does nothing
-    /// where commands can't be given a proxy.
-    pub fn warm_network(&self) {
-        if self.network_available() {
-            self.backend.warm_network();
-        }
+    /// What `network_available` found, or `None` while nothing has needed it: then nobody
+    /// knows, and it must not be taken for a yes. Never probes the network.
+    pub fn network_checked(&self) -> Option<bool> {
+        self.network.get().copied()
     }
 
     /// See [`SandboxBackend::shutdown`]. For a host that is ending cleanly.
@@ -470,6 +475,8 @@ impl Sandbox {
         self.backend.sweep_checks();
     }
 
+    /// The sandbox as far as it has been checked. Probes the sandbox itself on first use,
+    /// never its network, which is reported as pending until `network_available` was called.
     pub fn status(&self) -> SandboxStatus {
         let probe = self.probe();
         let failed = matches!(probe, Probe::Failed { .. });
@@ -477,14 +484,18 @@ impl Sandbox {
             Probe::Enforced => None,
             Probe::Unavailable { reason } | Probe::Failed { reason } => Some(reason),
         };
-        let network = self.network_available();
+        let enforced = reason.is_none();
+        let checked = self.network_checked();
+        let network = enforced && checked == Some(true);
+        let network_pending = enforced && checked.is_none();
         SandboxStatus {
             backend: self.backend.name().into(),
-            enforced: reason.is_none(),
+            enforced,
             failed,
             reason,
             network,
-            network_resolves_names: network && self.network_resolves_names(),
+            network_pending,
+            network_resolves_names: (network || network_pending) && self.network_resolves_names(),
         }
     }
 
@@ -553,6 +564,7 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -850,6 +862,65 @@ mod tests {
         }
     }
 
+    /// Its network check says when it starts, then waits to be let go on.
+    struct SlowNetwork {
+        checks: AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        go_on: Mutex<std::sync::mpsc::Receiver<()>>,
+        result: bool,
+    }
+
+    impl SandboxBackend for SlowNetwork {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn probe_network(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.started.send(()).unwrap();
+            self.go_on.lock().unwrap().recv().unwrap();
+            self.result
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// Commands and Settings may need the network at once: they share one check, and the
+    /// status doesn't wait for it but says it's pending.
+    #[test]
+    fn callers_share_one_network_check_and_the_status_does_not_wait() {
+        for result in [true, false] {
+            let (started, has_started) = std::sync::mpsc::channel();
+            let (go_on, wait) = std::sync::mpsc::channel();
+            let backend = Arc::new(SlowNetwork {
+                checks: AtomicUsize::new(0),
+                started,
+                go_on: Mutex::new(wait),
+                result,
+            });
+            let sandbox = Sandbox::with_backend(backend.clone());
+            std::thread::scope(|s| {
+                let callers = [(); 2].map(|()| s.spawn(|| sandbox.network_available()));
+                has_started.recv().unwrap();
+                let status = sandbox.status();
+                // Let go before asserting: a panic here would wait for the callers forever.
+                go_on.send(()).unwrap();
+                // Lets a second check, if there is one, end as well.
+                drop(go_on);
+                assert!(status.network_pending && !status.network);
+                for caller in callers {
+                    assert_eq!(caller.join().unwrap(), result);
+                }
+            });
+            assert_eq!(backend.checks.load(Ordering::SeqCst), 1);
+            let status = sandbox.status();
+            assert!(!status.network_pending && status.network == result);
+        }
+    }
+
     #[tokio::test]
     async fn a_proxy_is_given_only_where_it_can_be_enforced() {
         let mut policy = SandboxPolicy::for_run(&std::env::temp_dir(), [], vec![]);
@@ -865,7 +936,7 @@ mod tests {
         // Blocked: no proxy variables.
         let backend = Arc::new(Networked::new(true));
         let sandbox = Sandbox::with_backend(backend.clone());
-        assert!(sandbox.status().network);
+        assert!(sandbox.network_available() && sandbox.status().network);
         sandbox
             .run(test_launch(echo), &policy, false, limits(), &cancel)
             .await
@@ -899,23 +970,32 @@ mod tests {
                 resolves: true,
                 ..Networked::new(network)
             }));
+            // Until that's checked, the limit is shown but the network isn't there.
+            let pending = sandbox.status();
+            assert!(pending.network_resolves_names && !pending.network);
+            assert_eq!(sandbox.network_available(), network);
             assert_eq!(sandbox.status().network_resolves_names, shown);
         }
 
         // A backend that can't hold a command to the proxy refuses it.
         let backend = Arc::new(Networked::new(false));
         let sandbox = Sandbox::with_backend(backend.clone());
-        assert!(sandbox.status().enforced && !sandbox.status().network);
+        let status = sandbox.status();
+        assert!(status.enforced && status.network_pending && !status.network);
+        // Nobody asked before this command: it is refused by its own check.
         let e = sandbox
             .run(test_launch(echo), &policy, false, limits(), &cancel)
             .await
             .unwrap_err();
         assert!(e.contains("not run"), "{e}");
         assert!(backend.seen.lock().unwrap().is_none());
+        assert_eq!(sandbox.network_checked(), Some(false));
+        assert!(!sandbox.status().network_pending);
 
         // Unsandboxed runs get no proxy variables (nothing would hold the command to it).
         let null = Sandbox::with_backend(Arc::new(NullBackend));
-        assert!(!null.status().network);
+        assert!(!null.network_available());
+        assert!(!null.status().network && !null.status().network_pending);
         let ran = null
             .run(
                 test_launch(if cfg!(windows) {

@@ -113,6 +113,7 @@ pub fn run() {
             commands::resolve_tool_approval,
             commands::resolve_tool_ask,
             commands::get_native_tools_status,
+            commands::check_command_network,
             commands::set_unsandboxed_commands,
             commands::set_name_lookups,
             commands::read_git_identity,
@@ -220,12 +221,6 @@ fn start(app: &mut tauri::App) -> Result<(), StartupError> {
     );
     // Bring up enabled MCP servers in the background; status flows via mcp-changed.
     state.services.mcp.autoconnect();
-    // Only now that startup can't fail: what this starts is cleaned up on exit through the
-    // managed state.
-    state
-        .services
-        .native
-        .warm_network(&state.services.settings.get().native_tools);
     app.manage(state);
     // Agent schedules: catch up on runs missed while closed/asleep, then keep ticking.
     scheduler::spawn(app.handle().clone());

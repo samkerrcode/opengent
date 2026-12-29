@@ -16,6 +16,11 @@ under *Unreleased*.
 
 ### Changed
 
+- **Commands**: the app and `opengent run` no longer check at startup whether the sandbox can
+  hold commands to the allowed domains. The first command that may use the network does, or
+  *Settings → Native tools* when you open it; until the check has passed, no command has
+  network. On Windows, the app also no longer starts a network relay when it opens, so the
+  first such command takes a few seconds longer to start (#169).
 - **Chat**: while a model writes a tool call, the reply now says so (*Creating canvas…*,
   *Writing file…*) instead of looking stuck on **Thinking…**, and three dots show that it is
   still working after a tool's result. `opengent run --json` has a new `tool_call_started`

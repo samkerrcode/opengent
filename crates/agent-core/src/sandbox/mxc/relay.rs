@@ -26,8 +26,8 @@
 //! once a command has started, the next one's is started in the background: a spare, never
 //! used before and bound to no proxy (its bridge drops every connection) until a command
 //! claims it. A spare nobody claims within [`SPARE_IDLE`] is discarded, as it is when the
-//! process ends cleanly. The network check leaves none (a short command line run may never
-//! use it); a host that expects commands asks for one (`Sandbox::warm_network`).
+//! process ends cleanly. The network check leaves none: it can also run for Settings, with no
+//! command to come.
 
 use std::collections::HashMap;
 use std::ffi::c_void;

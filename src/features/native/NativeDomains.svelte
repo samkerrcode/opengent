@@ -19,7 +19,11 @@
 
   $effect(() => {
     const s = scope;
-    untrack(() => void nativeStore.loadDomains(s));
+    untrack(() => {
+      void nativeStore.loadDomains(s);
+      // A command may have had the network checked since; reloading doesn't start the check.
+      if (nativeStore.status?.sandbox.network_pending) void nativeStore.load();
+    });
   });
 </script>
 
@@ -40,7 +44,8 @@
         Off in Settings → Native tools: commands get no network. These domains apply when it's turned on.
       {:else}
         Commands may reach the domains below{global ? `, and the ${global} allowed in Settings` : ""}, for {whose} runs.
-        {mode === "ask" ? "For any other domain you're asked while the command waits." : "Other domains are refused."}
+        {native?.network === "ask" ? "For any other domain you're asked while the command waits." : "Other domains are refused."}
+        {#if mode === "pending"}The first command that may use the network checks that the sandbox can hold it to this; until then none has network.{/if}
       {/if}
     </p>
     <DomainList

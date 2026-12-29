@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     describeError,
     type CommandNetwork,
@@ -46,10 +46,19 @@
   // they could also look up names, the user allowed that.
   const networkMode = $derived(networkState(nativeStore.status, native));
   const networkUsable = $derived(!!sandbox?.network && networkMode !== "lookups");
+  // Only while there's no answer: a command may have had the network checked since.
+  const checkError = $derived(sandbox?.network_pending ? nativeStore.networkCheckError : null);
 
   // Always fresh: the sandbox's status can change while the app runs (a failed check passes).
   onMount(() => {
     void nativeStore.load();
+  });
+
+  // This view shows whether commands can have network, so it's one of the two things that
+  // have it checked (the other is a command that may use it). Also when a failed sandbox
+  // check passes while this is open.
+  $effect(() => {
+    if (sandbox?.network_pending) untrack(() => void nativeStore.checkNetwork());
   });
 
   async function update(patch: SettingsPatch, setError: (e: string | null) => void) {
@@ -177,6 +186,7 @@
         >
           <Switch
             checked={native.allow_name_lookups}
+            disabled={sandbox.network_pending}
             onchange={(on) => void setNameLookups(on)}
             label="Allow network for commands"
           />
@@ -184,17 +194,24 @@
       {/if}
       <SettingRow
         label="Network"
-        description={!sandbox.network
-          ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
-          : !networkUsable
-            ? "Off until you allow network for commands above."
-            : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
-        error={networkError}
+        description={checkError
+          ? "Not known yet whether this computer's sandbox can keep commands to the allowed domains. No command has network until that has been checked."
+          : sandbox.network_pending
+            ? "Checking whether this computer's sandbox can keep commands to the allowed domains…"
+            : !sandbox.network
+              ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
+              : !networkUsable
+                ? "Off until you allow network for commands above."
+                : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
+        error={checkError ? `The check didn't finish: ${checkError}` : networkError}
         controlId="native-network"
       >
+        {#if checkError}
+          <button class="btn-outline btn-sm" onclick={() => void nativeStore.checkNetwork()}>Try again</button>
+        {/if}
         <select
           id="native-network"
-          value={networkUsable ? native.network : "off"}
+          value={networkUsable || networkMode === "pending" ? native.network : "off"}
           disabled={!networkUsable}
           onchange={(e) =>
             update({ native_tools: { network: e.currentTarget.value as CommandNetwork } }, (err) => (networkError = err))}
