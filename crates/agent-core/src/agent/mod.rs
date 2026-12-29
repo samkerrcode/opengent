@@ -12,6 +12,7 @@ mod emitter;
 pub mod environment;
 pub mod launcher;
 mod recorder;
+pub mod run_state;
 pub mod tools;
 mod toolset;
 
