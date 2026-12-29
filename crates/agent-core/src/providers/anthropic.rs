@@ -41,7 +41,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_object, extract_error_message, finish_arguments, map_transport,
+    announceable, arguments_object, extract_error_message, finish_arguments, map_transport,
     own_opaque as opaque_of, pump_sse, push_bounded, read_json, secret_header, send_checked,
     spawn_stream, status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
 };
@@ -595,7 +595,7 @@ impl StreamState {
             },
             "tool_use" => {
                 let name = str_at(block, "name").to_owned();
-                if !name.is_empty() {
+                if announceable(&name) {
                     out.push(ProviderEvent::ToolCallStarted { name: name.clone() });
                 }
                 OpenBlock::Call {

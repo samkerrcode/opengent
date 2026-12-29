@@ -17,7 +17,7 @@ use ts_rs::TS;
 use super::context::estimate_tokens;
 use crate::domain::{ContentBlock, Message, ToolPolicy};
 use crate::native::{is_reserved_server, RESERVED_TOOL_NAMES};
-use crate::providers::ToolSpec;
+use crate::providers::{ToolSpec, MAX_TOOL_NAME};
 
 /// Name of the built-in search tool offered in on-demand mode.
 pub const FIND_TOOLS: &str = "find_tools";
@@ -25,8 +25,6 @@ pub const FIND_TOOLS: &str = "find_tools";
 pub const MAX_TOOL_RESULT_CHARS: usize = 40_000;
 /// On-demand mode keeps at most this many loaded tools (most recently used win).
 const MAX_LOADED_TOOLS: usize = 32;
-/// Model-facing function names must match `^[a-zA-Z0-9_-]{1,64}$` (OpenAI and most others).
-const MAX_TOOL_NAME: usize = 64;
 
 /// How tool definitions are sent to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

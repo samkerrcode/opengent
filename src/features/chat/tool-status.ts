@@ -1,10 +1,12 @@
 import type { ArtifactToolsStatus, NativeToolsStatus } from "$lib/ipc/commands";
 import { isBuiltinCall } from "$features/native/native";
-import { isTerminal, turnText, type AssistantTurn, type WritingCall } from "$lib/state/run-reducer";
+import { isTerminal, type AssistantTurn, type WritingCall } from "$lib/state/run-reducer";
 
 /** What a tool call's card is headed with. */
 export function toolTitle(call: WritingCall): string {
   if (call.name === "find_tools") return "find_tools — search available tools";
+  // Not a tool of this run, or a name still arriving in pieces: there is only the one name.
+  if (call.server === null && call.name === call.tool) return call.name;
   return `${call.server ?? call.name} · ${call.tool}`;
 }
 
@@ -38,5 +40,5 @@ export function writingLabel(
 export function waitingForModel(turn: Pick<AssistantTurn, "phase" | "segments" | "writing">): boolean {
   if (isTerminal(turn.phase) || turn.writing) return false;
   if (turn.phase === "generating" && turn.segments.at(-1)?.kind === "tool") return true;
-  return turn.segments.every((s) => s.kind !== "tool") && !turnText(turn);
+  return !turn.segments.some((s) => s.kind === "tool" || (s.kind === "text" && s.text !== ""));
 }

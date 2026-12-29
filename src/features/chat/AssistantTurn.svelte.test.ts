@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, it } from "vitest";
-import { emptyTurn, type AssistantTurn as Turn, type ToolSegment } from "$lib/state/run-reducer";
+import type { RunEvent } from "$lib/generated/bindings/RunEvent";
+import { applyRunEvent, emptyTurn, type AssistantTurn as Turn, type ToolSegment } from "$lib/state/run-reducer";
 import AssistantTurn from "./AssistantTurn.svelte";
 
 let app: ReturnType<typeof mount> | undefined;
@@ -51,6 +52,37 @@ describe("AssistantTurn", () => {
     expect(dots()).toBe(true);
     const card = document.querySelector(".tool-card")!;
     expect(card.compareDocumentPosition(document.querySelector(".thinking")!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("shows one sign of progress at a time as a run goes on", () => {
+    const props = $state({ turn: emptyTurn(), chatId: "c", model: "m", onretry: () => {} });
+    app = mount(AssistantTurn, { target: document.body, props });
+    let seq = 0;
+    const send = (payload: RunEvent["payload"]) => {
+      props.turn = applyRunEvent(props.turn, { schema: 2, chat_id: "c", run_id: "r", seq: seq++, payload });
+      flushSync();
+    };
+    const cards = () => document.querySelectorAll(".tool-card").length;
+    const canvas = { name: "show_canvas", server: null, tool: "show_canvas" };
+
+    send({ type: "phase", phase: "generating" });
+    expect(dots()).toBe(true);
+    send({ type: "thinking_delta", text: "Plan" });
+    expect(thinking().open).toBe(true);
+    send({ type: "tool_call_started", ...canvas });
+    expect([thinking().open, status(), dots(), cards()]).toEqual([false, "Preparing show_canvas…", false, 0]);
+    send({ type: "usage", usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: null, cache_write_tokens: null } });
+    expect(status()).toBe("Preparing show_canvas…");
+    send({ type: "tool_call", call: { id: "c1", ...canvas, arguments: {} } });
+    send({ type: "phase", phase: "calling_tools" });
+    expect([status(), dots(), cards()]).toEqual([null, false, 1]);
+    send({ type: "tool_result", call_id: "c1", content: [], is_error: false, status: "completed" });
+    send({ type: "phase", phase: "generating" });
+    expect([status(), dots(), cards()]).toEqual([null, true, 1]);
+    send({ type: "text_delta", text: "Done." });
+    expect(dots()).toBe(false);
+    send({ type: "completed", stop_reason: "end_turn" });
+    expect([thinking().open, status(), dots(), cards()]).toEqual([false, null, false, 1]);
   });
 
   it("shows neither once the reply has ended", () => {

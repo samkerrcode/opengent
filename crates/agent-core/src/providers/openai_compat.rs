@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_string, extract_error_message, map_transport, normalize_call_ids, pump_sse,
-    read_json, request_timeout, send_checked, spawn_stream, status_error, ArgumentBudget,
+    announceable, arguments_string, extract_error_message, map_transport, normalize_call_ids,
+    pump_sse, read_json, request_timeout, send_checked, spawn_stream, status_error, ArgumentBudget,
     PartialCall, StreamEnd,
 };
 use super::{
@@ -503,9 +503,6 @@ impl OpenAiCompatProvider {
 /// A hostile or buggy server could stream a huge `index`; bound it (arguments are bounded by
 /// `ArgumentBudget`).
 const MAX_STREAMED_CALLS: usize = 64;
-/// Longest name worth announcing while its call streams: no offered tool has a longer one, and
-/// a name that keeps growing must not be sent on again with every fragment.
-const MAX_ANNOUNCED_NAME: usize = 64;
 
 /// Folds one streamed `tool_calls` fragment into `calls`. Fragments are keyed by `index`;
 /// servers that omit it are handled by treating a new `id` as a new call. Returns the call's
@@ -542,7 +539,7 @@ fn merge_tool_call_delta(
             } else if call.name != name {
                 call.name.push_str(&name);
             }
-            if call.name.len() > known && call.name.len() <= MAX_ANNOUNCED_NAME {
+            if call.name.len() > known && announceable(&call.name) {
                 announce = Some(call.name.clone());
             }
         }

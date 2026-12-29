@@ -91,6 +91,10 @@ pub enum ProviderEvent {
     Error(String),
 }
 
+/// Longest name a tool is offered under. Model-facing function names must match
+/// `^[a-zA-Z0-9_-]{1,64}$` (OpenAI and most others).
+pub const MAX_TOOL_NAME: usize = 64;
+
 /// Bound on buffered provider events before the producer is back-pressured.
 pub const PROVIDER_EVENT_BUFFER: usize = 256;
 

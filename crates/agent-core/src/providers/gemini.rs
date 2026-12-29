@@ -21,9 +21,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_object, extract_error_message, finish_arguments, is_chat_model, map_transport,
-    own_opaque as opaque_of, pump_sse, push_bounded, read_json, send_checked, spawn_stream,
-    status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
+    announceable, arguments_object, extract_error_message, finish_arguments, is_chat_model,
+    map_transport, own_opaque as opaque_of, pump_sse, push_bounded, read_json, send_checked,
+    spawn_stream, status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
 };
 use super::sse::SseEvent;
 use super::{
@@ -654,7 +654,7 @@ impl StreamState {
                     _ => {}
                 }
                 let name = str_at(step, "name").to_owned();
-                if !name.is_empty() {
+                if announceable(&name) {
                     out.push(ProviderEvent::ToolCallStarted { name: name.clone() });
                 }
                 OpenStep::Call {

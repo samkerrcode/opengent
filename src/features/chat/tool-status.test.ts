@@ -31,6 +31,10 @@ describe("writingLabel", () => {
     expect(label(call("find_tools"))).toBe(`Preparing ${toolTitle(call("find_tools"))}…`);
   });
 
+  it("names a tool it doesn't know once", () => {
+    expect(label(call("fs__re"))).toBe("Preparing fs__re…");
+  });
+
   it("doesn't take a connection's tool for a built-in", () => {
     expect(label(call("x__show_canvas", "x", "show_canvas"))).toBe("Preparing x · show_canvas…");
   });
@@ -47,6 +51,8 @@ describe("waitingForModel", () => {
     expect(waitingForModel(turn({ segments: [text] }))).toBe(false);
     expect(waitingForModel(turn({ segments: [tool, text] }))).toBe(false);
     expect(waitingForModel(turn({ segments: [tool], writing: call("x") }))).toBe(false);
+    // Even blank text shows the streaming caret.
+    expect(waitingForModel(turn({ segments: [tool, { kind: "text", text: "\n" }] }))).toBe(false);
     // The card itself says it is running or waiting for approval.
     expect(waitingForModel(turn({ segments: [tool], phase: "calling_tools" }))).toBe(false);
     expect(waitingForModel(turn({ segments: [tool], phase: "awaiting_approval" }))).toBe(false);
