@@ -22,9 +22,14 @@ instructions: ServerInstructions | null, tools: Array<ToolInfo>,
  */
 tools_cached: boolean, 
 /**
- * Recent stderr lines for stdio servers that failed to start.
+ * Recent stderr lines of a stdio server's current or last start, also while it is
+ * connecting and after it failed.
  */
 stderr_tail: Array<string>, 
+/**
+ * How long the connect in progress has been running.
+ */
+connecting_secs: number | null, 
 /**
  * Browser sign-in connections: tokens are stored (as of the last connect or sign-in).
  */

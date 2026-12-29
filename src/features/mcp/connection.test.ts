@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { authForm, authInput, blankAuth, redirectUri, statusText } from "./connection";
+import { authForm, authInput, blankAuth, elapsed, redirectUri, statusText } from "./connection";
 
 describe("statusText", () => {
   it("words the sign-in states", () => {
@@ -7,6 +7,12 @@ describe("statusText", () => {
     expect(statusText({ enabled: true, status: { kind: "authorizing" } })).toBe("waiting for browser…");
     expect(statusText({ enabled: true, status: { kind: "connected", tool_count: 3 } })).toBe("3 tools");
     expect(statusText({ enabled: false, status: { kind: "needs_auth", reason: null } })).toBe("disabled");
+  });
+});
+
+describe("elapsed", () => {
+  it("switches to minutes after 59 seconds", () => {
+    expect([0, 59, 60, 125].map(elapsed)).toEqual(["0s", "59s", "1m 00s", "2m 05s"]);
   });
 });
 

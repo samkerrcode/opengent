@@ -24,10 +24,11 @@ pub fn list_mcp_servers(state: State<'_, AppState>) -> Vec<McpServerView> {
 }
 
 /// Validates and persists a server config (secrets to the keychain) and returns its id. An
-/// enabled server reconnects when `connect` is set ("Save & test" — awaited, so the result
-/// is known on return) or, in the background, when the save changed how it is reached; a
-/// plain save that only renames or edits permissions keeps the live session. Disabled
-/// servers never connect. Status changes arrive via `mcp-changed`.
+/// enabled server reconnects in the background when the save changed how it is reached; a
+/// plain save that only renames or edits permissions keeps the live session. With `connect`
+/// the caller connects next, through `reconnect_mcp_server`: a new server's id has to reach
+/// the UI first, so it can show the start and cancel it. Disabled servers never connect.
+/// Status changes arrive via `mcp-changed`.
 /// A new stdio server, or a change to what one launches (command, args, cwd, env), must be
 /// confirmed through a native dialog first: it runs arbitrary code, so it can't be driven
 /// silently by the webview.
@@ -72,11 +73,11 @@ pub async fn save_mcp_server(
     }
     let changed = state.services.mcp.store().connection_changed(&input);
     let config = state.services.mcp.store().save(input)?;
-    if config.enabled {
+    if config.enabled && changed {
         if connect {
-            // "Save & test" waits for the outcome so the UI can report it.
-            state.services.mcp.connect(&config.id).await;
-        } else if changed {
+            // Nothing keeps running under the old settings meanwhile.
+            state.services.mcp.disconnect(&config.id);
+        } else {
             let id = config.id.clone();
             let manager: Arc<McpManager> = state.services.mcp.clone();
             tauri::async_runtime::spawn(async move {
@@ -115,13 +116,19 @@ pub async fn set_mcp_server_enabled(
     Ok(())
 }
 
+/// (Re)connects a server and returns once it connected, failed or was cancelled, so the UI
+/// can report the outcome. A local server's first start can take minutes.
 #[tauri::command]
 pub async fn reconnect_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), Error> {
     let manager = state.services.mcp.clone();
-    tauri::async_runtime::spawn(async move {
-        manager.connect(&id).await;
-    });
+    manager.connect(&id).await;
     Ok(())
+}
+
+/// Stops a connect in progress, including what a local server has started so far.
+#[tauri::command]
+pub fn cancel_mcp_connect(state: State<'_, AppState>, id: String) {
+    state.services.mcp.cancel_connect(&id);
 }
 
 /// Starts a browser sign-in for an OAuth connection in the background. The authorization
