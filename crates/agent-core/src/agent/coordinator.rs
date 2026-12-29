@@ -16,6 +16,7 @@ use crate::providers::{opaque_within_limit, CompletionRequest, ModelProvider, Pr
 use crate::{Error, Result};
 
 use super::asks::{Ask, AskInbox, Question};
+use super::context::{render_turn, AttachmentContents};
 use super::tools::{cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS};
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
@@ -42,6 +43,12 @@ pub trait RunSink: Send + 'static {
     /// Persist-only content that must not reach the UI (provider continuation state). Called
     /// in stream order relative to `send`. Default: dropped (sinks without storage).
     fn record(&self, _block: &ContentBlock) {}
+
+    /// Persist-only: a finished step whose tool calls are about to run, with everything it
+    /// streamed (already sent or recorded) and its calls in the order the model gave them.
+    /// The calls' own events come one at a time as they run, each after the previous
+    /// call's result, which would store one step as several. Default: dropped.
+    fn record_step(&self, _blocks: &[ContentBlock]) {}
 }
 
 impl RunSink for mpsc::UnboundedSender<RunEvent> {
@@ -256,9 +263,9 @@ impl RunCoordinator {
 
 /// One generation step of the agent loop.
 struct Step {
-    /// Text, provider-opaque state and tool calls in stream order — the assistant message
-    /// replayed on the next step. Order matters to providers that bind continuation state
-    /// (thought signatures, reasoning items) to the content around it.
+    /// Text, reasoning, provider-opaque state and tool calls in stream order: what is stored
+    /// and, rendered, replayed on the next step. Order matters to providers that bind
+    /// continuation state (thought signatures, reasoning items) to the content around it.
     blocks: Vec<ContentBlock>,
     calls: Vec<ToolCallInfo>,
     /// Ids of calls whose arguments went over the size limit; they are never run.
@@ -286,6 +293,15 @@ impl Step {
             _ => self.blocks.push(ContentBlock::Text { text: t.to_owned() }),
         }
     }
+
+    fn push_thinking(&mut self, t: &str) {
+        match self.blocks.last_mut() {
+            Some(ContentBlock::Thinking { text }) => text.push_str(t),
+            _ => self
+                .blocks
+                .push(ContentBlock::Thinking { text: t.to_owned() }),
+        }
+    }
 }
 
 /// How a generation step ended.
@@ -299,10 +315,11 @@ enum StepEnd {
     Failed { message: String, produced: bool },
 }
 
-/// Streams a single completion.
+/// Streams a single completion. `tools` only names the calls being written.
 async fn stream_step<S: RunSink>(
     provider: &Arc<dyn ModelProvider>,
     completion: &CompletionRequest,
+    tools: Option<&RunTools>,
     emitter: &mut RunEmitter<S>,
     cancel: &CancellationToken,
 ) -> StepEnd {
@@ -361,10 +378,21 @@ async fn stream_step<S: RunSink>(
                     if saw_thinking || !text.trim().is_empty() {
                         saw_thinking = true;
                         produced = true;
+                        step.push_thinking(&text);
                         emitter.push_thinking(&text);
                     }
                 }
                 Some(ProviderEvent::Usage(usage)) => emitter.emit(RunEventPayload::Usage { usage }),
+                // Only a passing status, so a failure from here on can still go to the
+                // fallback: nothing it would repeat has been shown.
+                Some(ProviderEvent::ToolCallStarted { name }) => {
+                    let entry = tools.and_then(|t| t.entry(&name));
+                    emitter.emit(RunEventPayload::ToolCallStarted {
+                        server: entry.map(|e| e.server_name.clone()),
+                        tool: entry.map_or_else(|| name.clone(), |e| e.tool.clone()),
+                        name,
+                    });
+                }
                 Some(ProviderEvent::ToolCall { id, name, arguments }) => {
                     produced = true;
                     let arguments = if arguments_too_large(&arguments) {
@@ -592,7 +620,15 @@ async fn run_loop<S: RunSink>(
         // `find_tools` loads them, and a "always allow" decision can unblock a tool mid-run.
         completion.tools = tools.as_ref().map(|t| t.specs()).unwrap_or_default();
 
-        let step = match stream_step(&provider, &completion, &mut emitter, &cancel).await {
+        let step = match stream_step(
+            &provider,
+            &completion,
+            tools.as_ref(),
+            &mut emitter,
+            &cancel,
+        )
+        .await
+        {
             StepEnd::Done(step) => step,
             StepEnd::Cancelled => return,
             StepEnd::Failed { message, produced } => {
@@ -631,19 +667,11 @@ async fn run_loop<S: RunSink>(
         }
         tool_steps += 1;
 
-        // Persist the assistant step in the working transcript, in stream order.
-        let blocks = step
-            .blocks
-            .into_iter()
-            .filter(|b| !matches!(b, ContentBlock::Text { text } if text.trim().is_empty()))
-            .collect();
-        completion.messages.push(Message {
-            role: Role::Assistant,
-            blocks,
-        });
+        // Stored before any call runs, in stream order. The results follow it below.
+        emitter.record_step(&step.blocks);
+        let mut blocks = step.blocks;
 
         // Execute the calls in order; each emits ToolCall → (statuses) → ToolResult.
-        let mut results = Vec::new();
         let mut first_execute = true;
         // Calls refused in this step, by name and arguments. A host may let a refused call
         // through when the model sends it again after reading why (`ToolHost::refusal`);
@@ -661,7 +689,7 @@ async fn run_loop<S: RunSink>(
                 let content = serde_json::json!([{ "type": "text", "text": format!(
                     "Too many tool calls in one step (max {MAX_CALLS_PER_STEP}); this call was not executed."
                 )}]);
-                results.push(ContentBlock::ToolResult {
+                blocks.push(ContentBlock::ToolResult {
                     call_id: call.id.clone(),
                     content: content.clone(),
                     is_error: true,
@@ -725,7 +753,7 @@ async fn run_loop<S: RunSink>(
                     status,
                 } => (content, is_error, status),
             };
-            results.push(ContentBlock::ToolResult {
+            blocks.push(ContentBlock::ToolResult {
                 call_id: call.id.clone(),
                 content: content.clone(),
                 is_error,
@@ -741,10 +769,16 @@ async fn run_loop<S: RunSink>(
                 cancel.cancel();
             }
         }
-        completion.messages.push(Message {
-            role: Role::Tool,
-            blocks: results,
-        });
+        // Through the renderer that later turns use on the stored reply, so they repeat what
+        // the next step is about to send (#155).
+        completion.messages.extend(render_turn(
+            &Message {
+                role: Role::Assistant,
+                blocks,
+            },
+            &AttachmentContents::new(),
+            false,
+        ));
         // Budget used up: stop before asking the model again, so no tool call it requests
         // is dropped and the stored reply ends on complete tool results — a new user turn
         // ("Continue") then replays cleanly on every provider.
@@ -1413,6 +1447,99 @@ mod tests {
         (req, requests)
     }
 
+    /// The append-only invariant (#155) through the real path: what a run sends, stored by
+    /// the recorder and read back, is what the next turn's request starts with.
+    #[tokio::test]
+    async fn the_next_turn_repeats_a_stored_run_exactly() {
+        use crate::agent::append_only_tests::ADAPTERS;
+        use crate::agent::context::{compile, PromptProfile, ToolContext};
+        use crate::agent::environment::EnvContext;
+        use crate::agent::RunRecorder;
+        use crate::storage::{chats, Db};
+
+        let text = |t: &str| ProviderEvent::TextDelta(t.into());
+        // Some servers number each response's calls from zero.
+        let call = |n: u32| ProviderEvent::ToolCall {
+            id: format!("call_{n}"),
+            name: "fs__read".into(),
+            arguments: format!("{{\"path\":\"{n}\",\"all\":true}}"),
+        };
+        let reasoning = |sig: &str| ProviderEvent::Opaque {
+            provider: crate::providers::anthropic::FAMILY,
+            data: serde_json::json!({
+                "block": { "type": "thinking", "thinking": "", "signature": sig }
+            }),
+        };
+        let step = |sig: &str| {
+            vec![
+                ProviderEvent::ReasoningDelta("hmm".into()),
+                reasoning(sig),
+                text("Let me "),
+                text("look."),
+                call(0),
+                text("And"),
+                call(1),
+                ProviderEvent::Done(StopReason::ToolUse),
+            ]
+        };
+        let last = vec![
+            reasoning("sig-3"),
+            text("Done."),
+            ProviderEvent::Done(StopReason::EndTurn),
+        ];
+        let (mut req, requests) = scripted_tool_run(vec![step("sig-1"), step("sig-2"), last], 5);
+        let compiled = |history: &[Message]| {
+            compile(
+                "m",
+                history,
+                Some(100_000),
+                None,
+                &AttachmentContents::new(),
+                false,
+                &ToolContext::default(),
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            )
+            .request
+        };
+        let mut history = vec![Message::text(Role::User, "read both")];
+        req.completion = compiled(&history);
+
+        let db = Db::in_memory().unwrap();
+        let chat = db.call(|c| chats::create_chat(c, "t")).await.unwrap().id;
+        let reply = db
+            .call(move |c| chats::begin_assistant_message(c, chat, RunId::new(), "p", "m"))
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, RunRecorder::new(tx, db.clone(), reply))
+            .unwrap();
+        collect(rx).await;
+        let stored = db.call(move |c| chats::get_chat(c, chat)).await.unwrap();
+        history.push(Message {
+            role: Role::Assistant,
+            blocks: stored.messages[0].blocks.clone(),
+        });
+        history.push(Message::text(Role::User, "thanks"));
+
+        let mut requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        requests.push(compiled(&history));
+        for adapter in &ADAPTERS {
+            let sent: Vec<_> = requests.iter().map(|r| adapter.read(r)).collect();
+            for (n, pair) in sent.windows(2).enumerate() {
+                let same = pair[0].iter().zip(&pair[1]).take_while(|(a, b)| a == b);
+                assert_eq!(same.count(), pair[0].len(), "{} after {n}", adapter.name);
+                assert!(pair[1].len() > pair[0].len(), "{} after {n}", adapter.name);
+            }
+            if adapter.name == "anthropic" {
+                let all = sent[3].concat();
+                assert!(["sig-1", "sig-2", "sig-3"].iter().all(|s| all.contains(s)));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_fallback_that_takes_no_tools_is_offered_none() {
         let done = || {
@@ -1556,6 +1683,79 @@ mod tests {
             e.payload,
             RunEventPayload::ToolCall { .. } | RunEventPayload::ToolResult { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn a_call_being_written_is_announced_by_its_display_name() {
+        let started = |name: &str| ProviderEvent::ToolCallStarted { name: name.into() };
+        let steps = vec![
+            vec![
+                ProviderEvent::ReasoningDelta("plan".into()),
+                started("fs__read"),
+                ProviderEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "fs__read".into(),
+                    arguments: "{}".into(),
+                },
+                ProviderEvent::Done(StopReason::ToolUse),
+            ],
+            // Not a tool of this run: named as the model wrote it.
+            vec![started("nope"), ProviderEvent::Done(StopReason::MaxTokens)],
+        ];
+        let (req, requests) = scripted_tool_run(steps, 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let payloads: Vec<_> = collect(rx).await.into_iter().map(|e| e.payload).collect();
+        let at = |p: &RunEventPayload| payloads.iter().position(|x| x == p).unwrap();
+        let read = at(&RunEventPayload::ToolCallStarted {
+            name: "fs__read".into(),
+            server: Some("fs".into()),
+            tool: "read".into(),
+        });
+        // Reasoning still buffered is sent first, so the status always follows it.
+        assert!(
+            at(&RunEventPayload::ThinkingDelta {
+                text: "plan".into()
+            }) < read
+        );
+        let call = payloads
+            .iter()
+            .position(|p| matches!(p, RunEventPayload::ToolCall { .. }))
+            .unwrap();
+        assert!(read < call);
+        at(&RunEventPayload::ToolCallStarted {
+            name: "nope".into(),
+            server: None,
+            tool: "nope".into(),
+        });
+        // Never part of what the model is sent.
+        let sent = format!("{:?}", requests.lock().unwrap()[1].messages);
+        assert_eq!(sent.matches("ToolCall {").count(), 1, "{sent}");
+    }
+
+    /// A call that was only announced has shown nothing a retry would repeat.
+    #[tokio::test]
+    async fn a_failure_while_a_call_is_written_still_goes_to_the_fallback() {
+        let broken = vec![
+            ProviderEvent::ToolCallStarted {
+                name: "fs__read".into(),
+            },
+            ProviderEvent::Error("connection reset".into()),
+        ];
+        let (mut req, _) = scripted_tool_run(vec![broken], 5);
+        req.fallback = fallback();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.payload, RunEventPayload::ModelSwitched { .. })));
+        assert!(matches!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed { .. }
+        ));
     }
 
     #[tokio::test]

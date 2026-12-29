@@ -21,6 +21,22 @@ under *Unreleased*.
   *Settings → Native tools* when you open it; until the check has passed, no command has
   network. On Windows, the app also no longer starts a network relay when it opens, so the
   first such command takes a few seconds longer to start (#169).
+- **Chat**: while a model writes a tool call, the reply now says so (*Creating canvas…*,
+  *Writing file…*) instead of looking stuck on **Thinking…**, and three dots show that it is
+  still working after a tool's result. `opengent run --json` has a new `tool_call_started`
+  event for it (#212).
+- **Chat**: each request now repeats the one before it exactly and adds what is new, so
+  providers that cache prompts can reuse more of a long chat, and newer Claude models keep
+  their reasoning from turn to turn. Long tool results are no longer cut to 2,000 characters
+  on the next message. When a chat outgrows the model, old tool results and images are
+  reduced before any message is left out, in larger and rarer steps (#155).
+
+### Fixed
+
+- **Chat**: tool calls a model makes together are stored together, so later messages no
+  longer show them to the model as separate steps (#155).
+- **Tools**: when tools load on demand and the limit of 32 loaded tools is reached, using a
+  built-in tool no longer makes the next message forget one of the loaded ones (#155).
 
 ## 0.5.1 — 2026-12-28
 

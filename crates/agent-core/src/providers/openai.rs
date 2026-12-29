@@ -27,9 +27,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::capabilities::looks_like_vision_model;
 use super::common::{
-    arguments_string, extract_error_message, finish_arguments, is_chat_model, map_transport,
-    own_opaque, pump_sse, read_json, request_timeout, send_checked, spawn_stream, status_error,
-    str_at, ArgumentBudget, CallIds, StreamEnd,
+    announceable, arguments_string, extract_error_message, finish_arguments, is_chat_model,
+    map_transport, own_opaque, pump_sse, read_json, request_timeout, send_checked, spawn_stream,
+    status_error, str_at, ArgumentBudget, CallIds, StreamEnd,
 };
 use super::registry::ProviderKind;
 use super::sse::SseEvent;
@@ -530,9 +530,17 @@ impl StreamState {
                 if self.open.len() < MAX_OPEN_ITEMS {
                     let item = v.get("item").unwrap_or(&Value::Null);
                     let open = match str_at(item, "type") {
-                        "function_call" => OpenItem::Call {
-                            arguments: String::new(),
-                        },
+                        "function_call" => {
+                            let name = str_at(item, "name");
+                            if announceable(name) {
+                                out.push(ProviderEvent::ToolCallStarted {
+                                    name: name.to_owned(),
+                                });
+                            }
+                            OpenItem::Call {
+                                arguments: String::new(),
+                            }
+                        }
                         "reasoning" => OpenItem::Reasoning { parts: 0 },
                         _ => OpenItem::Other,
                     };

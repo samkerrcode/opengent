@@ -171,6 +171,7 @@ async fn tool_turn_round_trips_into_next_request_steps() {
     let c = common::collect(&p, &request()).await;
     assert_eq!(c.err, None);
     assert_eq!(c.done, Some(StopReason::ToolUse));
+    assert_eq!(c.started, ["fs__read", "fs__read"]);
     assert_eq!(c.calls.len(), 2);
 
     // Rebuild the stored assistant message in stream order. `collect` groups kinds, so

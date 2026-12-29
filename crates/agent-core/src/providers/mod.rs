@@ -64,6 +64,13 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Reasoning/thinking content for models that expose it (e.g. OpenAI `reasoning_content`).
     ReasoningDelta(String),
+    /// The model began writing a call to `name`: its arguments are still streaming, which can
+    /// take a while for a large file or canvas. A status only: the call may still be cut off,
+    /// and one announced again (its name came in pieces) replaces the last. Carries no id
+    /// because an adapter may settle a call's id only when it is complete.
+    ToolCallStarted {
+        name: String,
+    },
     /// A complete tool call, emitted once its streamed fragments are assembled (before
     /// `Done`). `arguments` is the raw JSON text from the model and may be malformed.
     ToolCall {
@@ -83,6 +90,10 @@ pub enum ProviderEvent {
     Done(StopReason),
     Error(String),
 }
+
+/// Longest name a tool is offered under. Model-facing function names must match
+/// `^[a-zA-Z0-9_-]{1,64}$` (OpenAI and most others).
+pub const MAX_TOOL_NAME: usize = 64;
 
 /// Bound on buffered provider events before the producer is back-pressured.
 pub const PROVIDER_EVENT_BUFFER: usize = 256;

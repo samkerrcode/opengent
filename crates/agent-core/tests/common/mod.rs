@@ -141,6 +141,8 @@ pub fn request_json(raw: &str) -> serde_json::Value {
 pub struct Collected {
     pub text: String,
     pub thinking: String,
+    /// Names of the calls announced while their arguments streamed.
+    pub started: Vec<String>,
     pub calls: Vec<(String, String, String)>,
     /// (family, data) in stream order.
     pub opaque: Vec<(&'static str, serde_json::Value)>,
@@ -163,6 +165,10 @@ pub async fn collect(provider: &dyn ModelProvider, request: &CompletionRequest) 
             ProviderEvent::ReasoningDelta(t) => {
                 c.thinking.push_str(&t);
                 "thinking"
+            }
+            ProviderEvent::ToolCallStarted { name } => {
+                c.started.push(name);
+                "tool_started"
             }
             ProviderEvent::ToolCall {
                 id,

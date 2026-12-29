@@ -190,8 +190,10 @@ createServer(async (req, res) => {
     const i = index++;
     send("content_block_start", { index: i, content_block: { type: "tool_use", id: `toolu_${Date.now().toString(36)}`, name, input: {} } });
     const args = JSON.stringify({ text: "hello from the mock Anthropic model" });
-    send("content_block_delta", { index: i, delta: { type: "input_json_delta", partial_json: args.slice(0, 12) } });
-    send("content_block_delta", { index: i, delta: { type: "input_json_delta", partial_json: args.slice(12) } });
+    for (const partial_json of args.match(/[^]{1,12}/g)) {
+      await sleep();
+      send("content_block_delta", { index: i, delta: { type: "input_json_delta", partial_json } });
+    }
     send("content_block_stop", { index: i });
     return finish("tool_use");
   }

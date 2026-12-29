@@ -33,6 +33,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/launcher.rs` – `launcher::launch` is the single run entry point for every host
   (interactive chats, `scheduler.rs` background runs, future CLI/SDK). Hosts pass already-created `RunServices`
   (owned by `AppState`) and a `RunSink`; startup policy (opening the DB, connecting MCP, runtime) stays in the host.
+- `crates/agent-core/src/agent/compaction.rs` – trim points (#155): requests are append-only between them (tested on
+  every adapter's body by `append_only_tests.rs`). `compaction::plan` is pure and linear, stores nothing, and
+  replays the whole chat, deciding only at user messages; an input of a past decision (`MessageCost`) must come from
+  the chat up to that message, never from later turns (hence `RunTools::definition_tokens_at`). It shortens old tool
+  results and leaves out old images before dropping turns; anything new that can be re-fetched (#124) should be one
+  more such step. A run's steps and the stored reply go through the one renderer, `context::render_turn`, and the
+  recorder stores a step's calls in the model's order before they run (`RunSink::record_step`).
 - `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
   `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
   `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted

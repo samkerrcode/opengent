@@ -283,7 +283,7 @@ events the desktop app receives:
 ```
 
 `seq` counts up from 0 without gaps. `schema` changes if the shape of an event changes
-incompatibly. `payload.type` is one of:
+incompatibly. New event types can appear without that, so skip any you don't know. `payload.type` is one of:
 
 | Type | Fields | Meaning |
 |---|---|---|
@@ -293,6 +293,7 @@ incompatibly. `payload.type` is one of:
 | `usage` | `usage` | Token counts reported by the provider |
 | `notice` | `message` | Something worth knowing about how the run was prepared, e.g. trimmed history |
 | `model_switched` | `provider_id`, `model`, `reason` | An agent fell back to its second model |
+| `tool_call_started` | `name`, `server`, `tool` | The model is writing a tool call. Only a status, without a call id: a later one replaces it (the name can arrive in pieces), and a `tool_call` may never follow. Track calls by `tool_call` and `tool_result` |
 | `tool_call` | `call` | The model asked for a tool: id, server, tool, arguments |
 | `tool_status` | `call_id`, `status` | The call is `pending_approval` or running |
 | `tool_result` | `call_id`, `content`, `is_error`, `status` | How the call ended |

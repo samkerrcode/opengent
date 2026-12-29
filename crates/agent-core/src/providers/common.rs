@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::sse::{SseEvent, SseParser};
-use super::ProviderEvent;
+use super::{ProviderEvent, MAX_TOOL_NAME};
 use crate::domain::ContentBlock;
 use crate::{Error, Result};
 
@@ -223,6 +223,13 @@ pub fn secret_header(
 /// `v[key]` as a string, or `""`.
 pub fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Whether a call to `name` is worth announcing (`ProviderEvent::ToolCallStarted`) while it is
+/// written. No offered tool has a longer name, and one that keeps growing must not be sent on
+/// again with every fragment. The finished call is reported whatever its name.
+pub fn announceable(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_TOOL_NAME
 }
 
 /// Appends at most `limit` total bytes (on a char boundary); a hostile server must not grow
@@ -437,6 +444,13 @@ mod tests {
             ids.iter().collect::<std::collections::HashSet<_>>().len(),
             3
         );
+    }
+
+    #[test]
+    fn only_names_a_tool_could_have_are_announced() {
+        assert!(!announceable(""));
+        assert!(announceable(&"x".repeat(64)));
+        assert!(!announceable(&"x".repeat(65)));
     }
 
     #[test]

@@ -7,7 +7,10 @@
   import ToolCallCard from "./ToolCallCard.svelte";
   import ArtifactView from "$features/artifacts/ArtifactView.svelte";
   import { artifactRefs } from "$features/artifacts/artifacts";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
+  import { nativeStore } from "$features/native/native-store.svelte";
   import { cutOffDetail, isCutOff } from "./cut-off";
+  import { waitingForModel, writingLabel } from "./tool-status";
 
   // `oncontinue` is set only where continuing makes sense (the chat's last reply, no run active).
   let {
@@ -31,9 +34,11 @@
 
   const live = $derived(!isTerminal(turn.phase));
   const fullText = $derived(turnText(turn));
+  // The segment the model is adding to: the last one, until it starts writing a tool call.
+  const growing = (i: number) => turn.writing === null && i === turn.segments.length - 1;
   // A thinking segment is done as soon as the model moves on to text or a tool call —
   // collapsing then, instead of at run completion, keeps the response in view while it streams.
-  const thinkingLive = (i: number) => live && i === turn.segments.length - 1;
+  const thinkingLive = (i: number) => live && growing(i);
 
   // The thinking body is height-capped and scrolls internally. While it streams, follow the
   // tail after each rendered update unless the user scrolled up inside it (returning to its
@@ -71,7 +76,7 @@
   // through {@const} in the markup: `turn` is a new object on every delta, and an inline
   // call would re-run every segment's render attachment each time.
   const cutShort = $derived(live || turn.phase === "cancelled" || turn.phase === "failed" || truncated);
-  const partialAt = (i: number) => cutShort && i === turn.segments.length - 1;
+  const partialAt = (i: number) => cutShort && growing(i);
   const usageText = $derived.by(() => {
     const u = turn.usage;
     if (!u) return null;
@@ -159,7 +164,7 @@
             </details>
           {/if}
         {:else if seg.kind === "text"}
-          {@const last = live && i === turn.segments.length - 1}
+          {@const last = live && growing(i)}
           {@const partial = partialAt(i)}
           <div class="markdown" {@attach markdownView(seg.text, { partial, caret: last, deferred: last })}></div>
         {:else if seg.kind === "tool"}
@@ -171,7 +176,12 @@
           {/if}
         {/if}
       {/each}
-      {#if live && !fullText && turn.segments.every((s) => s.kind !== "tool")}
+      {#if live && turn.writing}
+        <div class="writing" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="writing-label">{writingLabel(turn.writing, nativeStore.status, artifactStore.status)}</span>
+        </div>
+      {:else if waitingForModel(turn)}
         <div class="thinking" aria-hidden="true"><span></span><span></span><span></span></div>
       {/if}
       {#if turn.error}
@@ -337,6 +347,34 @@
   .thinking span:nth-child(3) {
     animation-delay: 0.4s;
   }
+  /* Sized like a tool card's header, which takes its place. */
+  .writing {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-sunken);
+    color: var(--fg-muted);
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+  .writing-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .spinner {
+    flex: none;
+    width: 11px;
+    height: 11px;
+    border: 2px solid var(--border-strong);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
   .error {
     display: flex;
     align-items: center;
@@ -440,6 +478,7 @@
   @media (prefers-reduced-motion: reduce) {
     .avatar.live,
     .phase.live::before,
+    .spinner,
     .thinking span {
       animation: none;
     }

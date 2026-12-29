@@ -132,6 +132,10 @@ function validateResponsesRequest(body) {
   return null;
 }
 
+/** Tool arguments in pieces, sent at the model's pace: `mock-slow` leaves time to see the
+ * status shown while a call is written ("use tool show_canvas"). */
+const pieces = (args) => args.match(/[^]{1,24}/g) ?? [];
+
 async function handleResponses(req, res, body) {
   const invalid = validateResponsesRequest(body);
   if (invalid) return apiError(res, 400, invalid);
@@ -195,8 +199,10 @@ async function handleResponses(req, res, body) {
     const call_id = `call_${Date.now().toString(36)}`;
     const args = toolArguments(name, userText, "hello from the mock OpenAI model");
     send("response.output_item.added", { output_index: i, item: { id: `fc_${i}`, type: "function_call", call_id, name, arguments: "", status: "in_progress" } });
-    send("response.function_call_arguments.delta", { output_index: i, item_id: `fc_${i}`, delta: args.slice(0, 10) });
-    send("response.function_call_arguments.delta", { output_index: i, item_id: `fc_${i}`, delta: args.slice(10) });
+    for (const delta of pieces(args)) {
+      await sleep();
+      send("response.function_call_arguments.delta", { output_index: i, item_id: `fc_${i}`, delta });
+    }
     send("response.function_call_arguments.done", { output_index: i, item_id: `fc_${i}`, arguments: args });
     send("response.output_item.done", { output_index: i, item: { id: `fc_${i}`, type: "function_call", call_id, name, arguments: args, status: "completed" } });
     send("response.completed", { response: { id: "resp_mock", status: "completed", usage: usage(12) } });
@@ -290,16 +296,14 @@ createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       await streamWords(`Calling the \`${name}\` tool now.`);
       const argsJson = toolArguments(name, last, "hello from the mock model");
-      res.write(
-        `data: ${JSON.stringify({
-          id: "x",
-          choices: [{
-            index: 0,
-            delta: { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name, arguments: argsJson } }] },
-            finish_reason: "tool_calls",
-          }],
-        })}\n\n`,
-      );
+      const sendDelta = (delta, finish_reason = null) =>
+        res.write(`data: ${JSON.stringify({ id: "x", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      sendDelta({ tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name, arguments: "" } }] });
+      for (const piece of pieces(argsJson)) {
+        await new Promise((r) => setTimeout(r, delay));
+        sendDelta({ tool_calls: [{ index: 0, function: { arguments: piece } }] });
+      }
+      sendDelta({}, "tool_calls");
       res.write(`data: ${JSON.stringify({ id: "x", choices: [], usage: { prompt_tokens: 50, completion_tokens: 12 } })}\n\n`);
       res.write("data: [DONE]\n\n");
       res.end();

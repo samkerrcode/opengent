@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    arguments_string, extract_error_message, map_transport, normalize_call_ids, pump_sse,
-    read_json, request_timeout, send_checked, spawn_stream, status_error, ArgumentBudget,
+    announceable, arguments_string, extract_error_message, map_transport, normalize_call_ids,
+    pump_sse, read_json, request_timeout, send_checked, spawn_stream, status_error, ArgumentBudget,
     PartialCall, StreamEnd,
 };
 use super::{
@@ -376,7 +376,8 @@ impl OpenAiCompatProvider {
         Some(found)
     }
 
-    fn build_body(request: &CompletionRequest, include_usage: bool) -> Value {
+    /// Builds the chat completion body. Pure, so the mapping is unit-tested.
+    pub(crate) fn build_body(request: &CompletionRequest, include_usage: bool) -> Value {
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         if let Some(system) = &request.system {
             messages.push(json!({ "role": "system", "content": system }));
@@ -504,12 +505,13 @@ impl OpenAiCompatProvider {
 const MAX_STREAMED_CALLS: usize = 64;
 
 /// Folds one streamed `tool_calls` fragment into `calls`. Fragments are keyed by `index`;
-/// servers that omit it are handled by treating a new `id` as a new call.
+/// servers that omit it are handled by treating a new `id` as a new call. Returns the call's
+/// name when this fragment brought it, or more of it (some servers send it in pieces).
 fn merge_tool_call_delta(
     calls: &mut Vec<PartialCall>,
     budget: &mut ArgumentBudget,
     d: ToolCallDelta,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let idx = d.index.unwrap_or_else(|| {
         let new_id = d.id.as_deref().filter(|s| !s.is_empty());
         match (new_id, calls.last()) {
@@ -519,7 +521,7 @@ fn merge_tool_call_delta(
         }
     });
     if idx >= MAX_STREAMED_CALLS {
-        return Ok(());
+        return Ok(None);
     }
     if calls.len() <= idx {
         calls.resize_with(idx + 1, PartialCall::default);
@@ -528,12 +530,17 @@ fn merge_tool_call_delta(
     if let Some(id) = d.id.filter(|s| !s.is_empty()) {
         call.id = id;
     }
+    let mut announce = None;
     if let Some(f) = d.function {
         if let Some(name) = f.name.filter(|s| !s.is_empty()) {
+            let known = call.name.len();
             if call.name.is_empty() {
                 call.name = name;
             } else if call.name != name {
                 call.name.push_str(&name);
+            }
+            if call.name.len() > known && announceable(&call.name) {
+                announce = Some(call.name.clone());
             }
         }
         match f.arguments {
@@ -547,7 +554,7 @@ fn merge_tool_call_delta(
             _ => {}
         }
     }
-    Ok(())
+    Ok(announce)
 }
 
 #[derive(Deserialize, Default)]
@@ -677,7 +684,9 @@ async fn run_stream(
                 out.push(ProviderEvent::TextDelta(text));
             }
             for d in choice.delta.tool_calls.into_iter().flatten() {
-                merge_tool_call_delta(&mut calls, &mut budget, d)?;
+                if let Some(name) = merge_tool_call_delta(&mut calls, &mut budget, d)? {
+                    out.push(ProviderEvent::ToolCallStarted { name });
+                }
             }
             if let Some(reason) = choice.finish_reason {
                 finish = Some(match reason.as_str() {
@@ -885,8 +894,28 @@ mod tests {
         assert!(plain.get("tools").is_none());
     }
 
-    fn merge(calls: &mut Vec<PartialCall>, d: ToolCallDelta) {
-        merge_tool_call_delta(calls, &mut ArgumentBudget::default(), d).unwrap();
+    fn merge(calls: &mut Vec<PartialCall>, d: ToolCallDelta) -> Option<String> {
+        merge_tool_call_delta(calls, &mut ArgumentBudget::default(), d).unwrap()
+    }
+
+    #[test]
+    fn a_call_is_announced_when_its_name_arrives_or_grows() {
+        let named = |name: &str| {
+            serde_json::from_value::<ToolCallDelta>(
+                json!({"index":0,"function":{"name":name,"arguments":"{"}}),
+            )
+            .unwrap()
+        };
+        let mut calls = Vec::new();
+        assert_eq!(merge(&mut calls, named("")), None);
+        assert_eq!(merge(&mut calls, named("show_")).as_deref(), Some("show_"));
+        assert_eq!(
+            merge(&mut calls, named("canvas")).as_deref(),
+            Some("show_canvas")
+        );
+        // Servers that repeat the whole name with every fragment announce the call once.
+        assert_eq!(merge(&mut calls, named("show_canvas")), None);
+        assert_eq!(merge(&mut calls, named(&"x".repeat(64))), None, "too long");
     }
 
     #[test]

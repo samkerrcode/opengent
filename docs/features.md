@@ -72,8 +72,13 @@ its real phases — generating, awaiting approval, calling a tool — as they ha
 - Click a chat's title to rename it.
 
 **How it works.** The chat history is held locally and the model receives it on every turn.
-When the history no longer fits the model's context window, the oldest turns are left out and
-the reply shows an "older messages trimmed" notice. Token usage is shown when the provider
+Each request repeats the one before it and adds what is new, so a provider that caches prompts
+can reuse the part it has already read. When the history no longer fits the model's context
+window, or shortening long tool results would free more than half of the room for it, the
+chat is trimmed: long tool results are shortened and images left out, oldest first, and only
+if that isn't enough are the oldest turns left out, with an "older messages were left out"
+notice. Trimming frees about a third of the room at once, so it happens now and then rather
+than on every message, and what was left out stays out. Token usage is shown when the provider
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
 
@@ -91,8 +96,11 @@ incomplete, so it was dropped instead of run), or *The model was still thinking 
 cut off* (the reply has reasoning but no answer). The notice is saved with the reply and is
 still there after a reload or restart.
 
-**Limits.** One reply at a time per chat. Trimming is by whole turns; there is no
-summarization of older history yet.
+**Limits.** One reply at a time per chat. Turns are left out whole; there is no
+summarization of older history yet. Trimming happens when you send a message, not during a
+reply, so a reply that runs many tools with large results can still outgrow the window.
+Switching to a model with another context window, or changing the tools or an agent's
+instructions, can move the point where the chat is trimmed.
 
 ### Rich rendering
 
@@ -184,14 +192,14 @@ screenshot of the page instead.
 
 One request carries at most 100 images and about 16 MiB of image data, counting attached
 images and PDF pages together, so a chat full of PDFs stays within what providers accept.
-The newest messages keep theirs; once the allowance is spent, pages from older messages are
-left out and the model is told which attachments were omitted. Attach a file again to bring
-it back into view.
+A new message always gets the room it needs: when the allowance is spent, the images of the
+oldest messages are left out, with some to spare for the next ones, and the model is told
+which attachments were omitted. They stay out; attach a file again to bring it back into view.
 
 **Limits.** 20 files per message. Text files and images: 2 MiB each. PDFs: 32 MiB each.
 Each image counts as roughly 1,500 tokens of context, and so does each PDF page — a 20-page
-PDF is about 30,000 tokens, re-sent with every message while it is in the chat's history,
-so long PDFs need a model with a large context window. Only the first 20 pages of a PDF are
+PDF is about 30,000 tokens, re-sent with every message until the chat is trimmed, so long
+PDFs need a model with a large context window. Only the first 20 pages of a PDF are
 sent; split a longer document to cover the rest. Rendering stops early if a PDF takes more
 than 30 seconds, keeping the pages finished by then; the time is checked between pages, so
 a single very complex page can take longer. Password-protected and damaged PDFs are skipped
@@ -297,8 +305,8 @@ lets an agent's fallback model take over.
 **Limits.** API keys only — no Bedrock, Vertex or OAuth. Anthropic's built-in tools (web
 search, code execution), citations, batch and prompt caching aren't offered (caching is
 [Phase 6](../README.md#roadmap)). Thinking budgets can't be set. A dropped connection fails
-the turn. On the Claude 5.1 generation, trimming old history can discard earlier reasoning —
-the turn still succeeds, with less continuity. Zero data retention is arranged with Anthropic
+the turn. On the Claude 5.1 generation, trimming the chat or changing its tools or folders can
+discard earlier reasoning — the turn still succeeds, with less continuity. Zero data retention is arranged with Anthropic
 per organization; see [SECURITY.md](../SECURITY.md#data-handling-by-provider).
 
 #### xAI
@@ -473,8 +481,8 @@ time in front, for example `[Sun 2026-11-22 14:35]`, taken from when the message
 shown in the time zone rules in effect at that moment, so a clock change doesn't alter earlier
 messages. A scheduled run's prompt carries the time the schedule fired. The stamps are added only
 to what the model receives: they aren't saved in the chat or shown in it. Because the system
-prompt has no clock and earlier messages never change, requests stay cache-friendly from turn to
-turn. With the setting off nothing is collected and requests are exactly as they would be
+prompt has no clock and a message's stamp never changes, requests stay cache-friendly from turn
+to turn. With the setting off nothing is collected and requests are exactly as they would be
 without this feature.
 
 **Limits.** No hostname, username, home folder, locale, screen or hardware details are sent. If
@@ -1606,6 +1614,9 @@ and the model retries.
 ### Tool calls in a reply
 
 **What.** Tool calls appear as cards inside the reply, with status, arguments and result.
+While the model is still writing a call, which can take a while for a canvas or a large file,
+a line in its place says so: *Creating canvas…*, *Writing file…*, or *Preparing* and the
+tool's name.
 
 **How to use.** A reply that uses up its tool steps ends with *Stopped at the tool step limit
 before the model finished* and a **Continue** button. Continue sends "Continue the task." in
@@ -1616,9 +1627,13 @@ agent editor's *Tools* section.
 **How it works.** The model can call tools, read the results and continue, repeatedly, within
 one reply. A *tool step* is one model turn whose tool calls are run. When a reply has used
 its steps, it ends after that step's results, before the model is asked again, so no call
-it requested is left unrun. The explanation is saved with the reply and is still there after
-a reload or restart. Results are shortened before they are stored and sent back to the model;
-older results are shortened further on later turns. A cancelled or timed-out call is
+it requested is left unrun. A step's calls run once the model has finished writing all of them,
+so the line names the call being written now, and the cards follow. It shows only the tool, not
+the arguments, and isn't saved. After a result, three dots show that the model is working on
+what comes next. The explanation is saved with the reply and is still there after
+a reload or restart. Very long results are shortened before they are stored and sent back to
+the model; later turns repeat them as they are until the chat is trimmed (see
+[Chat](#chat)), which shortens the oldest further. A cancelled or timed-out call is
 cancelled on the server too.
 
 **Limits.**
@@ -1627,7 +1642,7 @@ cancelled on the server too.
 |---|---|
 | Tool steps per reply | 25 by default; 1–100 in Settings or per agent. Scheduled runs of an agent without its own limit use at most 8 |
 | Calls per step | 16, run one after another |
-| Tool result kept | Up to 40k characters or a quarter of the context window; 2k on later turns |
+| Tool result kept | Up to 40k characters or a quarter of the context window; 2k once the chat is trimmed |
 | Images and other binary results | Passed to the model as a text placeholder |
 
 ---

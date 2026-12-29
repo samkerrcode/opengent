@@ -186,6 +186,7 @@ async fn tool_call_streams_and_replays_with_its_thinking_block() {
     let c = common::collect(&p, &request()).await;
     assert_eq!(c.err, None);
     assert_eq!(c.thinking, "Check the file first.");
+    assert_eq!(c.started, ["fs__read"]);
     assert_eq!(c.calls.len(), 1);
     assert_eq!(c.calls[0].0, "toolu_1");
     assert_eq!(c.calls[0].1, "fs__read");
@@ -193,7 +194,14 @@ async fn tool_call_streams_and_replays_with_its_thinking_block() {
     assert_eq!(c.done, Some(StopReason::ToolUse));
     assert_eq!(
         c.order,
-        ["thinking", "opaque", "tool_call", "usage", "done"]
+        [
+            "thinking",
+            "opaque",
+            "tool_started",
+            "tool_call",
+            "usage",
+            "done"
+        ]
     );
 
     // What the coordinator stores, in stream order, plus the tool result — then the next

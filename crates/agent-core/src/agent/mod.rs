@@ -2,7 +2,10 @@
 //! cancellation and per-chat exclusivity; tool calls loop model → policy → approval →
 //! tool → result → model for as many steps as the model needs.
 
+#[cfg(test)]
+mod append_only_tests;
 pub mod asks;
+pub(crate) mod compaction;
 pub mod context;
 mod coordinator;
 mod emitter;
