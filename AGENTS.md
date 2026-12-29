@@ -260,6 +260,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   must replay: emit `ProviderEvent::Opaque` in stream order; it lands as `ContentBlock::ProviderOpaque`
   (≤ `MAX_OPAQUE_BYTES`, family-tagged, IPC-invisible). Adapter streaming tests reuse `tests/common`
   (`serve_once`, `collect`). The settings form is driven by `list_provider_kinds` — no per-kind Svelte.
+  `Usage::input_tokens` is the whole prompt, cached or not: add the cached part if the API leaves it out (Anthropic).
 - `npm run gen:brand` – regenerate horizontal SVGs, the social preview, and desktop icons from
   `docs/assets/logo.svg` and `product.json`; requires Inkscape and Arial (see `docs/assets/README.md`).
   Normal builds use committed assets. `npm run check && npm test && npm run build` verifies frontend/branding changes.
@@ -292,7 +293,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (`http://localhost:8790/v1`, models `mock-claude-fast`, `mock-claude-thinking`,
   `mock-claude-slow`; any key except `bad`, which gets a 401 `authentication_error`).
   "use tool <name>" returns a `tool_use`; "decline" returns a `refusal` stop. Replayed
-  thinking blocks must carry an issued signature with an unchanged `thinking` field.
+  thinking blocks must carry an issued signature with an unchanged `thinking` field. It caches
+  as documented (`cache_control`, 512-token minimum) and prints each request's cache counts.
   Live/offline round trip: `OPENGENT_TEST_ANTHROPIC_API_KEY=x
   OPENGENT_TEST_ANTHROPIC_BASE_URL=http://localhost:8790/v1
   OPENGENT_TEST_ANTHROPIC_MODEL=mock-claude-thinking

@@ -290,7 +290,7 @@ incompatibly. New event types can appear without that, so skip any you don't kno
 | `phase` | `phase` | `queued`, `preparing`, `generating`, `awaiting_approval`, `calling_tools`, `completed`, `cancelled`, `failed` |
 | `text_delta` | `text` | A piece of the reply |
 | `thinking_delta` | `text` | A piece of the model's reasoning, for models that expose it (not shown in plain-text mode) |
-| `usage` | `usage` | Token counts reported by the provider |
+| `usage` | `usage` | Token counts reported by the provider. `input_tokens` is the whole prompt; `cache_read_tokens` and `cache_write_tokens` are the parts of it read from and written to the provider's cache |
 | `notice` | `message` | Something worth knowing about how the run was prepared, e.g. trimmed history |
 | `model_switched` | `provider_id`, `model`, `reason` | An agent fell back to its second model |
 | `tool_call_started` | `name`, `server`, `tool` | The model is writing a tool call. Only a status, without a call id: a later one replaces it (the name can arrive in pieces), and a `tool_call` may never follow. Track calls by `tool_call` and `tool_result` |

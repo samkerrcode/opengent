@@ -311,10 +311,18 @@ Anthropic keeps no conversation. Claude 4.6 and later decide for themselves how 
 think; older models answer directly. A refusal is reported with Anthropic's explanation, which
 lets an agent's fallback model take over.
 
+Each request asks Anthropic to cache the chat up to that point, so the next one pays the full
+price only for what is new. The cache lasts 5 minutes and every use renews it; after a longer
+pause the next message is read, and cached, again. Writing to the cache costs a quarter more
+than normal input, and reading from it a tenth of the normal price or less. The token count
+under a reply shows how much of the prompt was *cached*.
+
 **Limits.** API keys only — no Bedrock, Vertex or OAuth. Anthropic's built-in tools (web
-search, code execution), citations, batch and prompt caching aren't offered (caching is
-[Phase 6](../README.md#roadmap)). Thinking budgets can't be set. A dropped connection fails
-the turn. On the Claude 5.1 generation, trimming the chat or changing its tools or folders can
+search, code execution), citations and batches aren't offered. Thinking budgets can't be
+set. A dropped connection fails the turn. Short prompts aren't cached: the minimum is 512 to
+4,096 tokens, depending on the model. Trimming the chat, switching models or changing the tools
+on offer (also when a tool loads on demand) makes Anthropic read all or part of the chat again
+once. The 1-hour cache isn't offered. On the Claude 5.1 generation, trimming the chat or changing its tools or folders can
 discard earlier reasoning — the turn still succeeds, with less continuity. Zero data retention is arranged with Anthropic
 per organization; see [SECURITY.md](../SECURITY.md#data-handling-by-provider).
 

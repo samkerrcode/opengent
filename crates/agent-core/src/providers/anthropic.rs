@@ -33,6 +33,23 @@
 //! summary the Thinking panel shows. The manual `type: "enabled"` + `budget_tokens` mode
 //! is deprecated on 4.6 and rejected by 4.7+, so older models get no thinking config and
 //! simply answer directly.
+//!
+//! Anthropic caches a prompt only where a request asks for it, so each one marks two places
+//! (`cache_control`, 5-minute lifetime, renewed by every read): the end of the system prompt,
+//! which covers the tools before it and stays the same for the whole chat, and the end of the
+//! conversation, which the next request extends. Anthropic's own API places the second one
+//! itself (the top-level field); a custom base URL may lead to a gateway or an older platform
+//! that rejects that field, so there it goes on the last message block. A prompt under the
+//! model's minimum (512 to 4,096 tokens) isn't cached, without an error.
+//!
+//! Two related features were looked at for #157 and left out:
+//! - Run-state updates (`agent::run_state`) as mid-conversation `system` messages. They cache
+//!   exactly as text in the user's message does, but not every model takes them, and one must
+//!   be last or have a reply after it, which a chat with a failed reply can't promise.
+//! - `tool_addition` / `tool_removal` (beta), so that loading a tool on demand keeps the
+//!   cache. They need the place in the history where each tool was loaded and unloaded, and
+//!   every loadable tool declared up front, where `RunTools` hands all adapters one plain list
+//!   of what is offered now. Until then a newly loaded tool has the prompt read again once.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -59,16 +76,19 @@ pub const FAMILY: &str = "anthropic";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// Pinned protocol revision. This version rejects `temperature`/`top_p`/`top_k`, which the
 /// adapter never sends.
-const API_VERSION: &str = "2026-10-21";
+pub const API_VERSION: &str = "2026-10-21";
 /// Lets thinking requests carry `block_binding`, which keeps a stale request prefix from
 /// failing the whole turn on models that run the thinking prefix check.
-const BETA_FLAGS: &str = "thinking-binding-controls-2026-08-01";
+pub const BETA_FLAGS: &str = "thinking-binding-controls-2026-08-01";
 /// Listing pages are large (`limit=1000`); this only bounds a misbehaving server.
 const MAX_LISTING_PAGES: usize = 10;
 /// Bounds per-stream bookkeeping against a hostile server inventing block indices.
 const MAX_OPEN_BLOCKS: usize = 256;
 /// `max_tokens` is required; the compiler always sets it, so this is only a fallback.
 const FALLBACK_MAX_TOKENS: u32 = 8_192;
+
+/// The host that serves the API itself, not a gateway or another platform.
+const OFFICIAL_HOST: &str = "api.anthropic.com";
 
 #[derive(Debug, Clone)]
 pub struct AnthropicConfig {
@@ -95,6 +115,29 @@ impl AnthropicConfig {
 
     fn request_timeout(&self) -> Duration {
         super::common::request_timeout(self.connect_timeout, self.idle_timeout)
+    }
+
+    /// Whether the server is known to take the top-level `cache_control` field.
+    fn automatic_caching(&self) -> bool {
+        reqwest::Url::parse(&self.base_url).is_ok_and(|u| u.host_str() == Some(OFFICIAL_HOST))
+    }
+}
+
+/// A cache breakpoint with the default 5-minute lifetime.
+fn cache_control() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
+/// Puts a cache breakpoint on the last message block that can carry one (thinking can't).
+fn mark_last_block(messages: &mut [Value]) {
+    let last = messages
+        .iter_mut()
+        .rev()
+        .filter_map(|m| m["content"].as_array_mut())
+        .flat_map(|blocks| blocks.iter_mut().rev())
+        .find(|b| !matches!(str_at(b, "type"), "thinking" | "redacted_thinking"));
+    if let Some(block) = last {
+        block["cache_control"] = cache_control();
     }
 }
 
@@ -206,7 +249,8 @@ impl AnthropicProvider {
     }
 
     /// Builds the `messages.create` body. Pure, so the block mapping is unit-tested.
-    pub fn build_body(request: &CompletionRequest) -> Value {
+    /// `automatic_caching`: the server places the conversation's cache breakpoint itself.
+    pub fn build_body(request: &CompletionRequest, automatic_caching: bool) -> Value {
         let mut messages: Vec<Value> = Vec::new();
         let mut role = "";
         let mut content: Vec<Value> = Vec::new();
@@ -292,6 +336,9 @@ impl AnthropicProvider {
             }
         }
         flush_role(&mut messages, &mut role, &mut content, "");
+        if !automatic_caching {
+            mark_last_block(&mut messages);
+        }
 
         let max = request.max_output_tokens.unwrap_or(FALLBACK_MAX_TOKENS);
         let max = known_max_output(&request.model).map_or(max, |cap| max.min(cap));
@@ -302,7 +349,14 @@ impl AnthropicProvider {
             "stream": true,
         });
         if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
-            body["system"] = json!(system);
+            body["system"] = json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": cache_control(),
+            }]);
+        }
+        if automatic_caching {
+            body["cache_control"] = cache_control();
         }
         if supports_adaptive_thinking(&request.model) {
             body["thinking"] = json!({
@@ -401,7 +455,7 @@ impl ModelProvider for AnthropicProvider {
                 format!("{}/messages", self.config.base_url),
             )
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&Self::build_body(request));
+            .json(&Self::build_body(request, self.config.automatic_caching()));
         let config = self.config.clone();
         spawn_stream(tx.clone(), cancel.clone(), async move {
             let resp = send_checked(req, &config.base_url, config.connect_timeout).await?;
@@ -484,6 +538,7 @@ struct StreamState {
     open: BTreeMap<u64, OpenBlock>,
     call_ids: CallIds,
     arguments: ArgumentBudget,
+    /// As Anthropic counts it: `input_tokens` leaves out what the cache read or wrote.
     usage: Option<Usage>,
     stop_reason: Option<String>,
     /// `stop_details.explanation`, carried by a `refusal` stop.
@@ -516,13 +571,15 @@ impl StreamState {
                     self.usage = Some(parse_usage(u));
                 }
                 // Present only under the binding beta: which replayed thinking blocks the
-                // API dropped (prefix mismatch) or rewrote. Useful signal for Phase 6.
+                // API dropped. A `prefix_binding_mismatch` outside a trim point, a tool change
+                // or new server instructions means the history wasn't append-only, which also
+                // costs the cache; a `model_binding_mismatch` is a chat that switched models.
                 if let Some(t) = message
                     .get("input_transformations")
                     .and_then(Value::as_array)
                     .filter(|t| !t.is_empty())
                 {
-                    tracing::debug!(transformations = ?t, "Anthropic dropped replayed thinking blocks");
+                    tracing::info!(blocks = t.len(), transformations = ?t, "Anthropic dropped replayed thinking blocks");
                 }
             }
             "content_block_start" => {
@@ -713,7 +770,7 @@ impl StreamState {
             )));
         }
         if let Some(u) = self.usage.take() {
-            out.push(ProviderEvent::Usage(u));
+            out.push(ProviderEvent::Usage(with_cached_input(u)));
         }
         let reason = match self.stop_reason.as_deref() {
             Some("tool_use") => StopReason::ToolUse,
@@ -735,6 +792,17 @@ fn parse_usage(u: &Value) -> Usage {
         cache_read_tokens: n("cache_read_input_tokens"),
         cache_write_tokens: n("cache_creation_input_tokens"),
     }
+}
+
+/// Counts the whole prompt as input, as the other providers do: Anthropic's `input_tokens` is
+/// only what the cache neither read nor wrote.
+fn with_cached_input(mut usage: Usage) -> Usage {
+    usage.input_tokens = usage.input_tokens.map(|uncached| {
+        uncached
+            .saturating_add(usage.cache_read_tokens.unwrap_or(0))
+            .saturating_add(usage.cache_write_tokens.unwrap_or(0))
+    });
+    usage
 }
 
 /// `message_delta` usage fields overwrite the partial values `message_start` reported.
@@ -849,9 +917,9 @@ mod tests {
             },
             Message::text(Role::User, "and?"),
         ];
-        let body = AnthropicProvider::build_body(&request(messages));
+        let body = AnthropicProvider::build_body(&request(messages), true);
         assert_eq!(body["model"], "claude-opus-5-5");
-        assert_eq!(body["system"], "sys");
+        assert_eq!(body["system"][0]["text"], "sys");
         assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["stream"], true);
         assert_eq!(
@@ -913,6 +981,114 @@ mod tests {
         assert_eq!(msgs[2]["content"][1]["content"], "boom");
     }
 
+    /// Every `cache_control` in a body, by JSON pointer.
+    fn breakpoints(v: &Value, at: &str) -> Vec<String> {
+        let nested: Vec<(String, &Value)> = match v {
+            Value::Object(o) => o.iter().map(|(k, v)| (format!("{at}/{k}"), v)).collect(),
+            Value::Array(a) => {
+                let items = a.iter().enumerate();
+                items.map(|(i, v)| (format!("{at}/{i}"), v)).collect()
+            }
+            _ => Vec::new(),
+        };
+        nested
+            .into_iter()
+            .flat_map(|(path, v)| {
+                if path.ends_with("/cache_control") {
+                    assert_eq!(*v, json!({ "type": "ephemeral" }), "{path}");
+                    return vec![path];
+                }
+                breakpoints(v, &path)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cache_breakpoints_cover_the_system_prompt_and_the_conversation() {
+        let thinking = json!({ "type": "thinking", "thinking": "", "signature": "s" });
+        let mut messages = Vec::new();
+        for n in 0..12 {
+            messages.push(Message::text(Role::User, format!("question {n}")));
+            messages.push(Message::text(Role::Assistant, format!("answer {n}")));
+        }
+        messages.push(Message::text(Role::User, "last"));
+        let req = request(messages);
+
+        let automatic = AnthropicProvider::build_body(&req, true);
+        assert_eq!(
+            breakpoints(&automatic, ""),
+            ["/cache_control", "/system/0/cache_control"]
+        );
+        let mut explicit = AnthropicProvider::build_body(&req, false);
+        assert_eq!(
+            breakpoints(&explicit, ""),
+            [
+                "/messages/24/content/0/cache_control",
+                "/system/0/cache_control"
+            ]
+        );
+        // Nothing else differs, so a marker never changes what is sent before it.
+        explicit["messages"][24]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+        assert_eq!(explicit["messages"], automatic["messages"]);
+        assert_eq!(explicit["system"], automatic["system"]);
+        assert_eq!(explicit["tools"], automatic["tools"]);
+
+        // Thinking can't carry a marker: the block before it does.
+        let req = request(vec![
+            Message::text(Role::User, "hi"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![opaque(thinking)],
+            },
+        ]);
+        assert_eq!(
+            breakpoints(&AnthropicProvider::build_body(&req, false), ""),
+            [
+                "/messages/0/content/0/cache_control",
+                "/system/0/cache_control"
+            ]
+        );
+
+        let mut req = request(vec![Message::text(Role::User, "hi")]);
+        req.system = None;
+        let body = AnthropicProvider::build_body(&req, true);
+        assert!(body.get("system").is_none());
+        assert_eq!(breakpoints(&body, ""), ["/cache_control"]);
+    }
+
+    #[test]
+    fn only_the_official_api_is_sent_the_top_level_field() {
+        for (url, automatic) in [
+            (DEFAULT_BASE_URL, true),
+            ("https://API.anthropic.com/v1", true),
+            ("https://gateway.example/anthropic/v1", false),
+            ("https://api.anthropic.com.example/v1", false),
+            ("https://proxy.example/api.anthropic.com/v1", false),
+            ("http://localhost:8790/v1", false),
+            ("not a url", false),
+        ] {
+            let config = AnthropicConfig::new("a", url);
+            assert_eq!(config.automatic_caching(), automatic, "{url}");
+        }
+    }
+
+    #[test]
+    fn input_tokens_count_the_cached_part_of_the_prompt() {
+        let usage = |u: Value| with_cached_input(parse_usage(&u));
+        let u = usage(json!({
+            "input_tokens": 7, "cache_read_input_tokens": 1_000,
+            "cache_creation_input_tokens": 50, "output_tokens": 3,
+        }));
+        assert_eq!(u.input_tokens, Some(1_057));
+        assert_eq!(u.cache_read_tokens, Some(1_000));
+        assert_eq!(u.cache_write_tokens, Some(50));
+        assert_eq!(usage(json!({ "input_tokens": 7 })).input_tokens, Some(7));
+        assert_eq!(usage(json!({ "output_tokens": 7 })).input_tokens, None);
+    }
+
     #[test]
     fn thinking_config_by_generation() {
         for (model, adaptive) in [
@@ -947,7 +1123,7 @@ mod tests {
         }
         let mut req = request(vec![Message::text(Role::User, "hi")]);
         req.model = "claude-sonnet-4-5".into();
-        let body = AnthropicProvider::build_body(&req);
+        let body = AnthropicProvider::build_body(&req, true);
         assert!(
             body.get("thinking").is_none(),
             "legacy model gets no thinking config"
@@ -958,18 +1134,33 @@ mod tests {
     fn output_cap_is_clamped_per_generation() {
         let mut req = request(vec![Message::text(Role::User, "hi")]);
         req.max_output_tokens = Some(250_000); // the compiler's 25%-of-1M budget
-        assert_eq!(AnthropicProvider::build_body(&req)["max_tokens"], 128_000);
+        assert_eq!(
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
+            128_000
+        );
         req.model = "claude-sonnet-4-5".into();
-        assert_eq!(AnthropicProvider::build_body(&req)["max_tokens"], 64_000);
+        assert_eq!(
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
+            64_000
+        );
         req.model = "claude-3-7-sonnet-20250224".into();
-        assert_eq!(AnthropicProvider::build_body(&req)["max_tokens"], 64_000);
+        assert_eq!(
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
+            64_000
+        );
         req.model = "claude-3-5-sonnet-20241022".into();
-        assert_eq!(AnthropicProvider::build_body(&req)["max_tokens"], 4_096);
+        assert_eq!(
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
+            4_096
+        );
         req.model = "claude-sonnet-5-4".into();
-        assert_eq!(AnthropicProvider::build_body(&req)["max_tokens"], 128_000);
+        assert_eq!(
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
+            128_000
+        );
         req.model = "proxy-model".into();
         assert_eq!(
-            AnthropicProvider::build_body(&req)["max_tokens"],
+            AnthropicProvider::build_body(&req, true)["max_tokens"],
             250_000,
             "unknown names are left to the server"
         );

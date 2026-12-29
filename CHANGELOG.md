@@ -14,6 +14,13 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Added
+
+- **Providers**: Anthropic prompt caching. Each request asks Anthropic to keep the chat so far
+  for 5 minutes, so the next message or tool step costs less and starts sooner. The token count
+  under a reply shows how much was *cached*; its *in* number is the whole prompt, as with the
+  other providers (#157).
+
 ### Changed
 
 - **Commands**: the app and `opengent run` no longer check at startup whether the sandbox can
