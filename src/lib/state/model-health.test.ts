@@ -51,6 +51,10 @@ describe("RunHealth", () => {
     expect(thinking.observe(ev(0, { type: "thinking_delta", text: "…" }))).toEqual({ providerId: "p", model: "m", ok: true });
     const tool = new RunHealth({ provider_id: "p", model: "m" });
     expect(tool.observe(toolCall(0))).toEqual({ providerId: "p", model: "m", ok: true });
+    const writing = new RunHealth({ provider_id: "p", model: "m" });
+    const started = ev(0, { type: "tool_call_started", name: "fs__list", server: "fs", tool: "list" });
+    expect(writing.observe(started)).toEqual({ providerId: "p", model: "m", ok: true });
+    expect(writing.observe(toolCall(1))).toBeNull();
   });
 
   it("says nothing before the model produces output", () => {

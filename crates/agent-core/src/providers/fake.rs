@@ -144,6 +144,7 @@ mod tests {
             match ev {
                 ProviderEvent::TextDelta(t) => text.push_str(&t),
                 ProviderEvent::ReasoningDelta(_)
+                | ProviderEvent::ToolCallStarted { .. }
                 | ProviderEvent::ToolCall { .. }
                 | ProviderEvent::Opaque { .. } => {}
                 ProviderEvent::Usage(_) => saw_usage = true,

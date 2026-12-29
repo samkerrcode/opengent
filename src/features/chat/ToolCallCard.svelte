@@ -8,6 +8,7 @@
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
+  import { toolTitle } from "./tool-status";
   import {
     commands,
     type ApprovalDecision,
@@ -36,10 +37,7 @@
   const asking = $derived(runId !== null && segment.asks.length > 0);
   // No sandbox on this computer: a command runs (or ran) with the user's full permissions.
   const unsandboxed = $derived(unsandboxedCall(segment.call, nativeStore.status));
-  const isSearch = $derived(segment.call.name === "find_tools");
-  const title = $derived(
-    isSearch ? "find_tools — search available tools" : `${segment.call.server ?? segment.call.name} · ${segment.call.tool}`,
-  );
+  const title = $derived(toolTitle(segment.call));
 
   // Server-declared hints for the approval prompt: looked up live so they reflect the
   // current tool definition. Untrusted metadata — informational only.

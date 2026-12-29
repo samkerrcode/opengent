@@ -193,7 +193,19 @@ async fn tool_turn_round_trips_into_next_request_items() {
     assert_eq!(c.err, None);
     assert_eq!(c.done, Some(StopReason::ToolUse));
     assert_eq!(c.calls.len(), 2);
-    assert_eq!(c.order, ["opaque", "text", "opaque", "tool_call", "done"]);
+    // The second call's item was never announced by the server, only finished.
+    assert_eq!(c.started, ["fs__read"]);
+    assert_eq!(
+        c.order,
+        [
+            "opaque",
+            "text",
+            "opaque",
+            "tool_started",
+            "tool_call",
+            "done"
+        ]
+    );
 
     let opaque = |i: usize| ContentBlock::ProviderOpaque {
         provider: FAMILY.into(),

@@ -34,7 +34,8 @@ export class RunHealth {
     return this.current;
   }
 
-  /** The mark `event` implies, if any. The first output of a run (text, thinking or a tool call)
+  /** The mark `event` implies, if any. The first output of a run (text, thinking or a tool call,
+      even one still being written)
       marks the answering model healthy once, not per delta. A fallback switch marks the failed
       model offline and follows the fallback from then on. */
   observe(event: RunEvent): HealthMark | null {
@@ -48,6 +49,7 @@ export class RunHealth {
       }
       case "text_delta":
       case "thinking_delta":
+      case "tool_call_started":
       case "tool_call":
         if (this.answered) return null;
         this.answered = true;

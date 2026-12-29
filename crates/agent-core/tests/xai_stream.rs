@@ -144,6 +144,7 @@ async fn tool_turn_round_trips_into_next_request_items() {
     let c = common::collect(&p, &request("grok-4.7")).await;
     assert_eq!(c.err, None);
     assert_eq!(c.done, Some(StopReason::ToolUse));
+    assert_eq!(c.started, ["fs__read"]);
     assert_eq!(c.calls.len(), 2);
 
     let mut blocks = vec![

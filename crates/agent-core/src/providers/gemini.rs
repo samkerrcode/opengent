@@ -653,9 +653,13 @@ impl StreamState {
                     Some(Value::String(s)) => self.arguments.push(&mut arguments, s)?,
                     _ => {}
                 }
+                let name = str_at(step, "name").to_owned();
+                if !name.is_empty() {
+                    out.push(ProviderEvent::ToolCallStarted { name: name.clone() });
+                }
                 OpenStep::Call {
                     id: str_at(step, "id").to_owned(),
-                    name: str_at(step, "name").to_owned(),
+                    name,
                     arguments,
                     signature: str_at(step, "signature").to_owned(),
                 }
@@ -1193,11 +1197,15 @@ mod tests {
             .map(|e| match e {
                 ProviderEvent::Opaque { data, .. } if data.get("step").is_some() => "thought",
                 ProviderEvent::Opaque { .. } => "call_sig",
+                ProviderEvent::ToolCallStarted { .. } => "started",
                 ProviderEvent::ToolCall { .. } => "call",
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["thought", "call_sig", "call", "thought", "call"]);
+        assert_eq!(
+            kinds,
+            ["thought", "started", "call_sig", "call", "thought", "started", "call"]
+        );
         let calls: Vec<(&str, &str, &str)> = out
             .iter()
             .filter_map(|e| match e {
@@ -1214,7 +1222,7 @@ mod tests {
         assert_ne!(calls[1].0, "a", "duplicate id replaced");
         assert_eq!(calls[1].2, r#"{"tz":"UTC"}"#);
         assert!(matches!(
-            &out[1],
+            &out[2],
             ProviderEvent::Opaque { data, .. } if data == &json!({ "call_signature": { "id": "a", "signature": "CS" } })
         ));
         assert_eq!(

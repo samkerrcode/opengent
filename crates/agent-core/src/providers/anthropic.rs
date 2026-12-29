@@ -592,11 +592,17 @@ impl StreamState {
             "redacted_thinking" => OpenBlock::Redacted {
                 data: block.get("data").cloned().unwrap_or(Value::Null),
             },
-            "tool_use" => OpenBlock::Call {
-                id: str_at(block, "id").to_owned(),
-                name: str_at(block, "name").to_owned(),
-                arguments: String::new(),
-            },
+            "tool_use" => {
+                let name = str_at(block, "name").to_owned();
+                if !name.is_empty() {
+                    out.push(ProviderEvent::ToolCallStarted { name: name.clone() });
+                }
+                OpenBlock::Call {
+                    id: str_at(block, "id").to_owned(),
+                    name,
+                    arguments: String::new(),
+                }
+            }
             _ => OpenBlock::Other,
         };
         self.open.insert(index, open);

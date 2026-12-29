@@ -125,6 +125,14 @@ pub enum RunEventPayload {
         model: String,
         reason: String,
     },
+    /// The model is writing a tool call and its arguments are still streaming: a passing status
+    /// until the next output, never stored. The call isn't shown yet, and may still be cut off
+    /// and never follow. `server` and `tool` are as in `ToolCallInfo`.
+    ToolCallStarted {
+        name: String,
+        server: Option<String>,
+        tool: String,
+    },
     /// The model requested a tool call. Followed by `ToolStatus` and finally `ToolResult`.
     ToolCall {
         call: ToolCallInfo,

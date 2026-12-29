@@ -95,6 +95,40 @@ describe("applyRunEvent", () => {
     ]);
   });
 
+  describe("a tool call being written", () => {
+    const started = (seq: number, tool = "list") =>
+      ev(seq, { type: "tool_call_started", name: `fs__${tool}`, server: "fs", tool });
+    const writing = () => applyRunEvent(applyRunEvent(emptyTurn(), ev(0, { type: "thinking_delta", text: "Plan" })), started(1));
+
+    it("is a status beside the segments, and the latest one counts", () => {
+      const t = writing();
+      expect(t.writing).toEqual({ name: "fs__list", server: "fs", tool: "list" });
+      expect(t.segments).toEqual([{ kind: "thinking", text: "Plan" }]);
+      expect(applyRunEvent(t, started(2, "read")).writing?.tool).toBe("read");
+    });
+
+    it("ends with whatever comes next", () => {
+      const call = { id: "c1", name: "fs__list", server: "fs", tool: "list", arguments: {} };
+      const next: RunEvent["payload"][] = [
+        { type: "tool_call", call },
+        { type: "text_delta", text: "So" },
+        { type: "thinking_delta", text: "Then" },
+        { type: "phase", phase: "generating" },
+        { type: "completed", stop_reason: "truncated_tool_call" },
+        { type: "cancelled" },
+        { type: "failed", message: "boom" },
+      ];
+      for (const payload of next) expect(applyRunEvent(writing(), ev(2, payload)).writing, payload.type).toBeNull();
+    });
+
+    it("outlasts token counts and stray whitespace", () => {
+      const usage = { input_tokens: 1, output_tokens: 1, cache_read_tokens: null, cache_write_tokens: null };
+      let t = applyRunEvent(writing(), ev(2, { type: "usage", usage }));
+      t = applyRunEvent(t, ev(3, { type: "text_delta", text: "\n" }));
+      expect(t.writing?.tool).toBe("list");
+    });
+  });
+
   it("flags sequence gaps", () => {
     let t = applyRunEvent(emptyTurn(), ev(0, { type: "phase", phase: "queued" }));
     t = applyRunEvent(t, ev(2, { type: "text_delta", text: "x" }));

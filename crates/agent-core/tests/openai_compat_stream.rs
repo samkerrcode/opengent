@@ -170,6 +170,8 @@ data: [DONE]
         let c = collect(&provider).await;
         assert_eq!(c.err, None);
         assert_eq!(c.text, "Checking.");
+        assert_eq!(c.started, ["fs__read", "time__now"]);
+        assert_eq!(c.order, ["text", "tool_started", "tool_call", "done"]);
         assert_eq!(c.done, Some(StopReason::ToolUse));
         assert_eq!(
             c.calls,
@@ -226,6 +228,7 @@ data: [DONE]
     );
     let c = collect(&provider).await;
     assert_eq!(c.done, Some(StopReason::TruncatedToolCall));
+    assert_eq!(c.started, ["x"], "announced, though it never follows");
     assert!(c.calls.is_empty());
 }
 

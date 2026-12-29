@@ -299,10 +299,11 @@ enum StepEnd {
     Failed { message: String, produced: bool },
 }
 
-/// Streams a single completion.
+/// Streams a single completion. `tools` only names the calls being written.
 async fn stream_step<S: RunSink>(
     provider: &Arc<dyn ModelProvider>,
     completion: &CompletionRequest,
+    tools: Option<&RunTools>,
     emitter: &mut RunEmitter<S>,
     cancel: &CancellationToken,
 ) -> StepEnd {
@@ -365,6 +366,16 @@ async fn stream_step<S: RunSink>(
                     }
                 }
                 Some(ProviderEvent::Usage(usage)) => emitter.emit(RunEventPayload::Usage { usage }),
+                // Only a passing status, so a failure from here on can still go to the
+                // fallback: nothing it would repeat has been shown.
+                Some(ProviderEvent::ToolCallStarted { name }) => {
+                    let entry = tools.and_then(|t| t.entry(&name));
+                    emitter.emit(RunEventPayload::ToolCallStarted {
+                        server: entry.map(|e| e.server_name.clone()),
+                        tool: entry.map_or_else(|| name.clone(), |e| e.tool.clone()),
+                        name,
+                    });
+                }
                 Some(ProviderEvent::ToolCall { id, name, arguments }) => {
                     produced = true;
                     let arguments = if arguments_too_large(&arguments) {
@@ -592,7 +603,15 @@ async fn run_loop<S: RunSink>(
         // `find_tools` loads them, and a "always allow" decision can unblock a tool mid-run.
         completion.tools = tools.as_ref().map(|t| t.specs()).unwrap_or_default();
 
-        let step = match stream_step(&provider, &completion, &mut emitter, &cancel).await {
+        let step = match stream_step(
+            &provider,
+            &completion,
+            tools.as_ref(),
+            &mut emitter,
+            &cancel,
+        )
+        .await
+        {
             StepEnd::Done(step) => step,
             StepEnd::Cancelled => return,
             StepEnd::Failed { message, produced } => {
@@ -1556,6 +1575,79 @@ mod tests {
             e.payload,
             RunEventPayload::ToolCall { .. } | RunEventPayload::ToolResult { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn a_call_being_written_is_announced_by_its_display_name() {
+        let started = |name: &str| ProviderEvent::ToolCallStarted { name: name.into() };
+        let steps = vec![
+            vec![
+                ProviderEvent::ReasoningDelta("plan".into()),
+                started("fs__read"),
+                ProviderEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "fs__read".into(),
+                    arguments: "{}".into(),
+                },
+                ProviderEvent::Done(StopReason::ToolUse),
+            ],
+            // Not a tool of this run: named as the model wrote it.
+            vec![started("nope"), ProviderEvent::Done(StopReason::MaxTokens)],
+        ];
+        let (req, requests) = scripted_tool_run(steps, 5);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let payloads: Vec<_> = collect(rx).await.into_iter().map(|e| e.payload).collect();
+        let at = |p: &RunEventPayload| payloads.iter().position(|x| x == p).unwrap();
+        let read = at(&RunEventPayload::ToolCallStarted {
+            name: "fs__read".into(),
+            server: Some("fs".into()),
+            tool: "read".into(),
+        });
+        // Reasoning still buffered is sent first, so the status always follows it.
+        assert!(
+            at(&RunEventPayload::ThinkingDelta {
+                text: "plan".into()
+            }) < read
+        );
+        let call = payloads
+            .iter()
+            .position(|p| matches!(p, RunEventPayload::ToolCall { .. }))
+            .unwrap();
+        assert!(read < call);
+        at(&RunEventPayload::ToolCallStarted {
+            name: "nope".into(),
+            server: None,
+            tool: "nope".into(),
+        });
+        // Never part of what the model is sent.
+        let sent = format!("{:?}", requests.lock().unwrap()[1].messages);
+        assert_eq!(sent.matches("ToolCall {").count(), 1, "{sent}");
+    }
+
+    /// A call that was only announced has shown nothing a retry would repeat.
+    #[tokio::test]
+    async fn a_failure_while_a_call_is_written_still_goes_to_the_fallback() {
+        let broken = vec![
+            ProviderEvent::ToolCallStarted {
+                name: "fs__read".into(),
+            },
+            ProviderEvent::Error("connection reset".into()),
+        ];
+        let (mut req, _) = scripted_tool_run(vec![broken], 5);
+        req.fallback = fallback();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.payload, RunEventPayload::ModelSwitched { .. })));
+        assert!(matches!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed { .. }
+        ));
     }
 
     #[tokio::test]

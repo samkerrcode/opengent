@@ -530,9 +530,17 @@ impl StreamState {
                 if self.open.len() < MAX_OPEN_ITEMS {
                     let item = v.get("item").unwrap_or(&Value::Null);
                     let open = match str_at(item, "type") {
-                        "function_call" => OpenItem::Call {
-                            arguments: String::new(),
-                        },
+                        "function_call" => {
+                            let name = str_at(item, "name");
+                            if !name.is_empty() {
+                                out.push(ProviderEvent::ToolCallStarted {
+                                    name: name.to_owned(),
+                                });
+                            }
+                            OpenItem::Call {
+                                arguments: String::new(),
+                            }
+                        }
                         "reasoning" => OpenItem::Reasoning { parts: 0 },
                         _ => OpenItem::Other,
                     };

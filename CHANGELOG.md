@@ -14,6 +14,13 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Chat**: while a model writes a tool call, the reply now says so (*Creating canvas…*,
+  *Writing file…*) instead of looking stuck on **Thinking…**, and three dots show that it is
+  still working after a tool's result. `opengent run --json` has a new `tool_call_started`
+  event for it (#212).
+
 ## 0.5.1 — 2026-12-28
 
 ### Changed

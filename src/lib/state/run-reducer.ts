@@ -28,11 +28,17 @@ export interface ToolSegment {
 }
 export type TurnSegment = { kind: "text"; text: string } | { kind: "thinking"; text: string } | ToolSegment;
 
+/** A tool call the model is still writing, by the names its card will have. */
+export type WritingCall = Pick<ToolCallInfo, "name" | "server" | "tool">;
+
 export interface AssistantTurn {
   runId: string | null;
   phase: RunPhase;
   /** Ordered stream: text/thinking/tool segments as they were produced. */
   segments: TurnSegment[];
+  /** The tool call whose arguments are streaming now. Only a status: calls arrive as segments
+      once the model has finished its step, and nothing of it is stored. */
+  writing: WritingCall | null;
   usage: Usage | null;
   stopReason: StopReason | null;
   error: string | null;
@@ -45,7 +51,7 @@ export interface AssistantTurn {
 }
 
 export function emptyTurn(): AssistantTurn {
-  return { runId: null, phase: "queued", segments: [], usage: null, stopReason: null, error: null, notices: [], switchedModel: null, lastSeq: -1, desynced: false };
+  return { runId: null, phase: "queued", segments: [], writing: null, usage: null, stopReason: null, error: null, notices: [], switchedModel: null, lastSeq: -1, desynced: false };
 }
 
 export function isTerminal(phase: RunPhase): boolean {
@@ -53,7 +59,7 @@ export function isTerminal(phase: RunPhase): boolean {
 }
 
 /** All assistant text across segments (for copy/export). */
-export function turnText(turn: AssistantTurn): string {
+export function turnText(turn: Pick<AssistantTurn, "segments">): string {
   return turn.segments.filter((s) => s.kind === "text").map((s) => s.text).join("\n\n");
 }
 
@@ -93,12 +99,13 @@ export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTu
   switch (p.type) {
     case "phase":
       next.phase = p.phase;
+      next.writing = null;
       break;
     case "text_delta":
-      pushText(next, "text", p.text);
-      break;
     case "thinking_delta":
-      pushText(next, "thinking", p.text);
+      pushText(next, p.type === "text_delta" ? "text" : "thinking", p.text);
+      // The model moved on. Some servers stream stray whitespace beside a call.
+      if (p.text.trim()) next.writing = null;
       break;
     case "usage":
       next.usage = p.usage;
@@ -110,7 +117,11 @@ export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTu
       next.switchedModel = p.model;
       next.notices = [...turn.notices, `The default model failed (${p.reason}). Continued with the fallback model ${p.model}.`];
       break;
+    case "tool_call_started":
+      next.writing = { name: p.name, server: p.server, tool: p.tool };
+      break;
     case "tool_call":
+      next.writing = null;
       next.segments = [...turn.segments, { kind: "tool", call: p.call, status: "running", content: null, isError: false, asks: [] }];
       break;
     case "tool_status":
@@ -130,13 +141,16 @@ export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTu
       break;
     case "completed":
       next.phase = "completed";
+      next.writing = null;
       next.stopReason = p.stop_reason;
       break;
     case "cancelled":
       next.phase = "cancelled";
+      next.writing = null;
       break;
     case "failed":
       next.phase = "failed";
+      next.writing = null;
       next.error = p.message;
       break;
   }

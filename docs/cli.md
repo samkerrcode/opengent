@@ -293,6 +293,7 @@ incompatibly. `payload.type` is one of:
 | `usage` | `usage` | Token counts reported by the provider |
 | `notice` | `message` | Something worth knowing about how the run was prepared, e.g. trimmed history |
 | `model_switched` | `provider_id`, `model`, `reason` | An agent fell back to its second model |
+| `tool_call_started` | `name`, `server`, `tool` | The model is writing a tool call. Only a status: `tool_call` follows once the call is complete, or never if it was cut off |
 | `tool_call` | `call` | The model asked for a tool: id, server, tool, arguments |
 | `tool_status` | `call_id`, `status` | The call is `pending_approval` or running |
 | `tool_result` | `call_id`, `content`, `is_error`, `status` | How the call ended |

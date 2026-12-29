@@ -64,6 +64,13 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Reasoning/thinking content for models that expose it (e.g. OpenAI `reasoning_content`).
     ReasoningDelta(String),
+    /// The model began writing a call to `name`: its arguments are still streaming, which can
+    /// take a while for a large file or canvas. A status only: the call may still be cut off,
+    /// and one announced again (its name came in pieces) replaces the last. Carries no id
+    /// because an adapter may settle a call's id only when it is complete.
+    ToolCallStarted {
+        name: String,
+    },
     /// A complete tool call, emitted once its streamed fragments are assembled (before
     /// `Done`). `arguments` is the raw JSON text from the model and may be malformed.
     ToolCall {

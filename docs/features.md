@@ -1595,6 +1595,9 @@ and the model retries.
 ### Tool calls in a reply
 
 **What.** Tool calls appear as cards inside the reply, with status, arguments and result.
+While the model is still writing a call, which can take a while for a canvas or a large file,
+a line in its place says so: *Creating canvas…*, *Writing file…*, or *Preparing* and the
+tool's name.
 
 **How to use.** A reply that uses up its tool steps ends with *Stopped at the tool step limit
 before the model finished* and a **Continue** button. Continue sends "Continue the task." in
@@ -1605,7 +1608,10 @@ agent editor's *Tools* section.
 **How it works.** The model can call tools, read the results and continue, repeatedly, within
 one reply. A *tool step* is one model turn whose tool calls are run. When a reply has used
 its steps, it ends after that step's results, before the model is asked again, so no call
-it requested is left unrun. The explanation is saved with the reply and is still there after
+it requested is left unrun. A step's calls run once the model has finished writing all of them,
+so the line names the call being written now, and the cards follow. It shows only the tool, not
+the arguments, and isn't saved. After a result, three dots show that the model is working on
+what comes next. The explanation is saved with the reply and is still there after
 a reload or restart. Results are shortened before they are stored and sent back to the model;
 older results are shortened further on later turns. A cancelled or timed-out call is
 cancelled on the server too.

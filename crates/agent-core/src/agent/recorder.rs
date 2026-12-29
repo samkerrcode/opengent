@@ -131,6 +131,7 @@ impl<S: RunSink> RunRecorder<S> {
             }
             // Questions are transient: the call's result says what came of them.
             RunEventPayload::Phase { .. }
+            | RunEventPayload::ToolCallStarted { .. }
             | RunEventPayload::Notice { .. }
             | RunEventPayload::ToolStatus { .. }
             | RunEventPayload::NetworkAsk { .. }
