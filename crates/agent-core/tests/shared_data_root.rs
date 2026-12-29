@@ -215,6 +215,7 @@ fn params(chat_id: ChatId, prompt: &str) -> RunParams {
         replace_from: None,
         unattended: false,
         can_ask: false,
+        time_limit: None,
     }
 }
 

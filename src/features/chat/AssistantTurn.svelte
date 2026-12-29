@@ -9,7 +9,7 @@
   import { artifactRefs } from "$features/artifacts/artifacts";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { nativeStore } from "$features/native/native-store.svelte";
-  import { cutOffDetail, isCutOff } from "./cut-off";
+  import { cutOffDetail, isCutOff, isContinuable } from "./cut-off";
   import { waitingForModel, writingLabel } from "./tool-status";
 
   // `oncontinue` is set only where continuing makes sense (the chat's last reply, no run active).
@@ -70,12 +70,13 @@
   const followThinking = () => thinkingPin?.follow();
   const truncated = $derived(isCutOff(turn));
   const truncatedDetail = $derived(truncated ? cutOffDetail(turn) : null);
-  const stepLimited = $derived(turn.phase === "completed" && turn.stopReason === "step_limit");
+  const limited = $derived(turn.phase === "completed" && isContinuable(turn));
+  const timeLimited = $derived(turn.stopReason === "time_limit");
   // The last segment may end mid-formula while streaming, or when the run was stopped,
-  // failed or hit the token limit; render unclosed math there as pending source. Read it
+  // failed or hit the token or time limit; render unclosed math there as pending source. Read it
   // through {@const} in the markup: `turn` is a new object on every delta, and an inline
   // call would re-run every segment's render attachment each time.
-  const cutShort = $derived(live || turn.phase === "cancelled" || turn.phase === "failed" || truncated);
+  const cutShort = $derived(live || turn.phase === "cancelled" || turn.phase === "failed" || truncated || timeLimited);
   const partialAt = (i: number) => cutShort && growing(i);
   const usageText = $derived.by(() => {
     const u = turn.usage;
@@ -194,9 +195,9 @@
           <span>Stopped.</span>
           <button class="btn-ghost btn-sm" onclick={onretry}>Regenerate</button>
         </div>
-      {:else if stepLimited}
+      {:else if limited}
         <div class="step-limit" role="status">
-          <p>Stopped at the tool step limit before the model finished. It may have more to do.</p>
+          <p>Stopped at the {timeLimited ? "time limit for scheduled runs" : "tool step limit"} before the model finished. It may have more to do.</p>
           {#if oncontinue}
             <button class="btn-outline btn-sm" onclick={oncontinue} title="Send “Continue the task.” in this chat">Continue</button>
           {/if}

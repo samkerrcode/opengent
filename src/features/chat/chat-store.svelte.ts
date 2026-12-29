@@ -21,6 +21,7 @@ import { agentStore } from "$features/agents/agent-store.svelte";
 import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 import { nav } from "$lib/state/nav.svelte";
 import { blockedReason, mergePending } from "$lib/attachments";
+import { isContinuable } from "./cut-off";
 
 export interface UserTurn {
   kind: "user";
@@ -459,11 +460,11 @@ class ChatStore {
     await this.send(chat, prev.text, replaceFrom);
   }
 
-  /** Continues a reply that stopped at the tool step limit: a short new turn in the same
+  /** Continues a reply that stopped at the tool step or time limit: a short new turn in the same
    * chat, so the model picks up from its history instead of starting over. */
   async continueTurn(chat: Chat) {
     const last = chat.items.at(-1);
-    if (!last || last.kind !== "assistant" || last.turn.stopReason !== "step_limit" || chat.activeRunId) return;
+    if (!last || last.kind !== "assistant" || !isContinuable(last.turn) || chat.activeRunId) return;
     // Files staged in the composer belong to the user's next message, not to Continue:
     // `send` reads them before its first await, so set them aside just for that part.
     const staged = chat.pending;

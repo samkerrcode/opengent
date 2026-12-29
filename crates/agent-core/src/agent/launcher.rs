@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -67,6 +68,9 @@ pub struct RunParams {
     /// domain no rule allows). False for unattended runs and for runs with nobody at a
     /// terminal; such runs get only what the rules allow.
     pub can_ask: bool,
+    /// Total time the run may take (`RunRequest::time_limit`). Schedules pass
+    /// `GeneralSettings::scheduled_run_limit`; `None` for every other run.
+    pub time_limit: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -117,6 +121,7 @@ pub async fn launch<S: RunSink>(
         replace_from,
         unattended,
         can_ask,
+        time_limit,
     } = params;
     let prompt = prompt.trim().to_owned();
     if prompt.is_empty() && attachment_ids.is_empty() {
@@ -568,6 +573,7 @@ pub async fn launch<S: RunSink>(
             notices,
             fallback,
             max_tool_steps,
+            time_limit,
             asks: ask_inbox,
         },
         sink,

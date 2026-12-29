@@ -31,6 +31,9 @@ pub enum StopReason {
     /// The run used its tool-step budget and stopped before the model finished; the user
     /// can continue it with a new turn. Set by the agent loop, never by a provider.
     StepLimit,
+    /// The run reached its time limit (scheduled runs) and was stopped wherever it was, as if
+    /// cancelled; the user can continue it. Set by the agent loop, never by a provider.
+    TimeLimit,
     /// Like `MaxTokens`, but the reply was cut off inside a tool call: the partial call was
     /// dropped and not run. Set by an adapter that dropped the call itself, or by the agent
     /// loop when a cut-off step still carried calls.
@@ -46,6 +49,7 @@ impl StopReason {
             Self::MaxTokens => "max_tokens",
             Self::Cancelled => "cancelled",
             Self::StepLimit => "step_limit",
+            Self::TimeLimit => "time_limit",
             Self::TruncatedToolCall => "truncated_tool_call",
         }
     }
@@ -58,6 +62,7 @@ impl StopReason {
             "max_tokens" => Self::MaxTokens,
             "cancelled" => Self::Cancelled,
             "step_limit" => Self::StepLimit,
+            "time_limit" => Self::TimeLimit,
             "truncated_tool_call" => Self::TruncatedToolCall,
             _ => return None,
         })

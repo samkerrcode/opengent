@@ -403,6 +403,7 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             // Nobody can answer the agent: it must finish on its own.
             unattended: agent.is_some() && !interactive,
             can_ask: interactive,
+            time_limit: None,
         },
         sink,
         |_| {},

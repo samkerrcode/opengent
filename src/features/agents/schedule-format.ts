@@ -81,6 +81,8 @@ export function describeOutcome(o: ScheduleOutcome): string {
       return `Skipped a run missed ${fmtWhen(o.missed_at)}`;
     case "failed":
       return `Failed to start: ${o.message}`;
+    case "time_limit":
+      return "Stopped at the time limit";
   }
 }
 

@@ -73,6 +73,10 @@ pub struct RunRequest {
     /// used up the run completes with `StopReason::StepLimit` instead of asking the model
     /// again. The host resolves it (`settings::resolve_tool_steps`); at least 1.
     pub max_tool_steps: usize,
+    /// Total time the run may take from when it gets a run slot, waiting for approvals
+    /// included. It is then cancelled and completes with `StopReason::TimeLimit`. `None` for
+    /// runs someone is watching.
+    pub time_limit: Option<Duration>,
     /// Where the questions running tool calls put to the user arrive (`RunAsks`); `None` for
     /// runs nobody watches.
     pub asks: Option<AskInbox>,
@@ -318,7 +322,7 @@ impl Step {
 enum StepEnd {
     /// The model finished the turn — possibly with tool calls.
     Done(Step),
-    /// Cancelled; the terminal payload has already been emitted.
+    /// Cancelled; `run_loop` reports it.
     Cancelled,
     /// The provider failed. `produced` is whether any output (text, reasoning, tool calls)
     /// reached the UI first — only a failure before output can be retried on a fallback.
@@ -358,10 +362,7 @@ async fn stream_step<S: RunSink>(
         let flush_at = emitter.flush_deadline();
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                emitter.emit(RunEventPayload::Cancelled);
-                return StepEnd::Cancelled;
-            }
+            _ = cancel.cancelled() => return StepEnd::Cancelled,
             _ = async { match flush_at { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                 emitter.flush();
             }
@@ -585,15 +586,15 @@ async fn next_ask(inbox: &mut Option<AskInbox>) -> Ask {
     }
 }
 
+/// Waits for a run slot, then drives the run to its end within its time limit.
 async fn run_loop<S: RunSink>(
-    mut request: RunRequest,
+    request: RunRequest,
     mut emitter: RunEmitter<S>,
     cancel: CancellationToken,
     slots: Arc<Semaphore>,
     approvals: Approvals,
-    mut asking: Asking,
+    asking: Asking,
 ) {
-    asking.inbox = request.asks.take();
     emitter.emit(RunEventPayload::Phase {
         phase: RunPhase::Queued,
     });
@@ -611,6 +612,52 @@ async fn run_loop<S: RunSink>(
         },
     };
 
+    let time_limit = request.time_limit;
+    let (end, timed_out) = {
+        let steps = run_steps(request, &mut emitter, &cancel, &approvals, asking);
+        tokio::pin!(steps);
+        tokio::select! {
+            biased;
+            end = &mut steps => (end, false),
+            _ = async { match time_limit { Some(t) => tokio::time::sleep(t).await, None => std::future::pending().await } } => {
+                // The user may have stopped it just before.
+                let timed_out = !cancel.is_cancelled();
+                cancel.cancel();
+                (steps.await, timed_out)
+            }
+        }
+    };
+    match end {
+        RunEnd::Finished => {}
+        RunEnd::Cancelled if timed_out => {
+            emitter.emit(RunEventPayload::Phase {
+                phase: RunPhase::Completed,
+            });
+            emitter.emit(RunEventPayload::Completed {
+                stop_reason: StopReason::TimeLimit,
+            });
+        }
+        RunEnd::Cancelled => emitter.emit(RunEventPayload::Cancelled),
+    }
+}
+
+/// How `run_steps` ended.
+enum RunEnd {
+    /// Completed or failed; the terminal payload has been emitted.
+    Finished,
+    /// Cancelled; the caller emits the terminal payload, since it knows why.
+    Cancelled,
+}
+
+/// The agent loop: asks the model, runs the tools it calls, and repeats.
+async fn run_steps<S: RunSink>(
+    mut request: RunRequest,
+    emitter: &mut RunEmitter<S>,
+    cancel: &CancellationToken,
+    approvals: &Approvals,
+    mut asking: Asking,
+) -> RunEnd {
+    asking.inbox = request.asks.take();
     emitter.emit(RunEventPayload::Phase {
         phase: RunPhase::Preparing,
     });
@@ -630,17 +677,10 @@ async fn run_loop<S: RunSink>(
         // `find_tools` loads them, and a "always allow" decision can unblock a tool mid-run.
         completion.tools = tools.as_ref().map(|t| t.specs()).unwrap_or_default();
 
-        let step = match stream_step(
-            &provider,
-            &completion,
-            tools.as_ref(),
-            &mut emitter,
-            &cancel,
-        )
-        .await
+        let step = match stream_step(&provider, &completion, tools.as_ref(), emitter, cancel).await
         {
             StepEnd::Done(step) => step,
-            StepEnd::Cancelled => return,
+            StepEnd::Cancelled => return RunEnd::Cancelled,
             StepEnd::Failed { message, produced } => {
                 // Switch once, and only before anything was shown: retrying after partial
                 // output would duplicate it. The run then stays on the fallback.
@@ -666,7 +706,7 @@ async fn run_loop<S: RunSink>(
                     phase: RunPhase::Failed,
                 });
                 emitter.emit(RunEventPayload::Failed { message });
-                return;
+                return RunEnd::Finished;
             }
         };
         if step.calls.is_empty() || tools.is_none() {
@@ -676,7 +716,7 @@ async fn run_loop<S: RunSink>(
             emitter.emit(RunEventPayload::Completed {
                 stop_reason: step.stop_reason,
             });
-            return;
+            return RunEnd::Finished;
         }
         tool_steps += 1;
 
@@ -736,10 +776,10 @@ async fn run_loop<S: RunSink>(
                     execute_call(
                         &call,
                         &mut tools,
-                        &approvals,
+                        approvals,
                         &mut asking,
-                        &mut emitter,
-                        &cancel,
+                        emitter,
+                        cancel,
                         &mut first_execute,
                     )
                     .await
@@ -753,8 +793,7 @@ async fn run_loop<S: RunSink>(
                         is_error: true,
                         status: ToolCallStatus::Cancelled,
                     });
-                    emitter.emit(RunEventPayload::Cancelled);
-                    return;
+                    return RunEnd::Cancelled;
                 }
                 CallEnd::Refused { content } => {
                     refused.push((call.name.clone(), call.arguments.clone(), content.clone()));
@@ -805,7 +844,7 @@ async fn run_loop<S: RunSink>(
             emitter.emit(RunEventPayload::Completed {
                 stop_reason: StopReason::StepLimit,
             });
-            return;
+            return RunEnd::Finished;
         }
     }
 }
@@ -1096,6 +1135,7 @@ mod tests {
             notices: Vec::new(),
             fallback: None,
             max_tool_steps: 25,
+            time_limit: None,
             asks: None,
         }
     }
@@ -1750,6 +1790,140 @@ mod tests {
                 .any(|e| matches!(e.payload, RunEventPayload::Notice { .. })),
             "the stop reason explains itself; no notice"
         );
+    }
+
+    /// A provider that sends one word and then keeps the stream open for good.
+    struct EndlessProvider;
+
+    impl ModelProvider for EndlessProvider {
+        fn id(&self) -> &str {
+            "endless"
+        }
+        fn capabilities(&self) -> crate::providers::Capabilities {
+            Default::default()
+        }
+        fn stream(
+            &self,
+            _request: &CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<mpsc::Receiver<ProviderEvent>> {
+            let (tx, rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let _ = tx.send(ProviderEvent::TextDelta("partial".into())).await;
+                tx.closed().await;
+            });
+            Ok(rx)
+        }
+    }
+
+    fn endless(time_limit: Option<Duration>) -> RunRequest {
+        let mut req = request(ChatId::new(), Duration::ZERO);
+        req.provider = Arc::new(EndlessProvider);
+        req.time_limit = time_limit;
+        req
+    }
+
+    fn end_of(events: &[RunEvent]) -> &RunEventPayload {
+        assert_eq!(events.iter().filter(|e| e.payload.is_terminal()).count(), 1);
+        &events.last().unwrap().payload
+    }
+
+    const TIMED_OUT: RunEventPayload = RunEventPayload::Completed {
+        stop_reason: StopReason::TimeLimit,
+    };
+
+    /// The limit ends a run whose model never does, keeps what it wrote and frees its slot;
+    /// the time a run waits for that slot doesn't count (#292).
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_ends_a_stuck_run_and_starts_the_next() {
+        let minute = Duration::from_secs(60);
+        let coord = RunCoordinator::new(1, Handle::current());
+        let (tx, first) = mpsc::unbounded_channel();
+        coord.start(endless(Some(minute * 10)), tx).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = tokio::time::Instant::now();
+        let (tx, second) = mpsc::unbounded_channel();
+        coord.start(endless(Some(minute * 5)), tx).unwrap();
+
+        let events = collect(first).await;
+        assert_eq!(*end_of(&events), TIMED_OUT);
+        assert!(events.iter().any(
+            |e| matches!(&e.payload, RunEventPayload::TextDelta { text } if text == "partial")
+        ));
+
+        let events = collect(second).await;
+        assert_eq!(*end_of(&events), TIMED_OUT);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.payload, RunEventPayload::TextDelta { .. })));
+        assert!(started.elapsed() >= minute * 14, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_a_time_limit_goes_on_until_stopped() {
+        let coord = RunCoordinator::new(1, Handle::current());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = coord.start(endless(None), tx).unwrap();
+        tokio::time::sleep(Duration::from_secs(7 * 24 * 3600)).await;
+        assert!(coord.cancel(run));
+        assert_eq!(*end_of(&collect(rx).await), RunEventPayload::Cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_run_before_its_time_limit_is_a_cancel() {
+        let coord = RunCoordinator::new(1, Handle::current());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let run = coord
+            .start(endless(Some(Duration::from_secs(60))), tx)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert!(coord.cancel(run));
+        assert_eq!(*end_of(&collect(rx).await), RunEventPayload::Cancelled);
+    }
+
+    /// A tool call that is running at the limit is ended like one the user stopped.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_ends_a_running_tool_call() {
+        struct StuckHost;
+        impl ToolHost for StuckHost {
+            fn policy(&self, _server_id: &str, _tool: &str) -> ToolPolicy {
+                ToolPolicy::AlwaysAllow
+            }
+            fn set_policy(&self, _server_id: &str, _tool: &str, _policy: ToolPolicy) {}
+            fn call(
+                &self,
+                _server_id: &str,
+                _tool: &str,
+                _arguments: Value,
+                _cancel: CancellationToken,
+            ) -> ToolFuture {
+                Box::pin(std::future::pending())
+            }
+        }
+        let (mut req, _) = scripted_tool_run(vec![tool_step("c1")], 5);
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = crate::agent::tools::tests::entry("fs", "read", "Read", &mut namer);
+        req.tools = Some(RunTools::new(
+            Arc::new(StuckHost),
+            vec![entry],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        req.time_limit = Some(Duration::from_secs(60));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+        assert_eq!(*end_of(&events), TIMED_OUT);
+        assert!(events.iter().any(|e| matches!(
+            &e.payload,
+            RunEventPayload::ToolResult {
+                status: ToolCallStatus::Cancelled,
+                ..
+            }
+        )));
     }
 
     #[tokio::test]

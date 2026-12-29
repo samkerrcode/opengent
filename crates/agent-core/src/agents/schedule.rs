@@ -67,6 +67,8 @@ pub enum ScheduleOutcome {
     },
     /// Could not start (e.g. the agent's model provider was removed).
     Failed { message: String },
+    /// Started, but was stopped at the time limit for scheduled runs.
+    TimeLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

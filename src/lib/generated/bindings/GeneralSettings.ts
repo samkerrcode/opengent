@@ -13,4 +13,9 @@ share_environment: boolean,
  * Tool steps (model turns whose tool calls are run) one reply may take before it stops
  * and offers Continue. Agents may set their own. Read when a run starts.
  */
-max_tool_steps: number, };
+max_tool_steps: number, 
+/**
+ * Minutes a scheduled run may take in all before it is stopped, 0 for no limit: nobody
+ * watches it, and a stuck one would keep its run slot. Read when a run starts.
+ */
+scheduled_run_minutes: number, };

@@ -5,6 +5,11 @@ export function isCutOff(turn: Pick<AssistantTurn, "stopReason">): boolean {
   return turn.stopReason === "max_tokens" || turn.stopReason === "truncated_tool_call";
 }
 
+/** Whether a limit of the app stopped the reply, so that it can be continued. */
+export function isContinuable(turn: Pick<AssistantTurn, "stopReason">): boolean {
+  return turn.stopReason === "step_limit" || turn.stopReason === "time_limit";
+}
+
 /**
  * What a cut-off reply lost, as one short sentence, or null when the headline says enough:
  * a dropped tool call, or a last step that produced only reasoning. Text from a step before

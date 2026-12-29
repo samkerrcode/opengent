@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TurnSegment } from "$lib/state/run-reducer";
 import type { StopReason } from "$lib/generated/bindings/StopReason";
-import { cutOffDetail, isCutOff } from "./cut-off";
+import { cutOffDetail, isContinuable, isCutOff } from "./cut-off";
 
 const tool: TurnSegment = {
   kind: "tool",
@@ -20,6 +20,14 @@ describe("cut-off replies", () => {
     expect(isCutOff(turn("end_turn", []))).toBe(false);
     expect(isCutOff(turn("step_limit", []))).toBe(false);
     expect(isCutOff(turn(null, []))).toBe(false);
+  });
+
+  it("offers to continue only what a limit of the app stopped", () => {
+    expect(isContinuable(turn("step_limit", []))).toBe(true);
+    expect(isContinuable(turn("time_limit", []))).toBe(true);
+    for (const other of ["end_turn", "max_tokens", "cancelled", null] as const) {
+      expect(isContinuable(turn(other, []))).toBe(false);
+    }
   });
 
   it("says a dropped tool call was not run", () => {

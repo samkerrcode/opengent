@@ -40,7 +40,7 @@ Each feature is described the same way:
 | | [Tool loading](#tool-loading) | All, on-demand (`find_tools`), or automatic |
 | [Agents](#agents) | [Agents](#agents) | Reusable role with models, instructions and its own tools |
 | | [Fallback model](#fallback-model) | A second model takes over when the first can't start |
-| | [Schedules](#schedules) | Run an agent once, on an interval, or on weekdays |
+| | [Schedules](#schedules) | Run an agent once, on an interval, or on weekdays, with a time limit |
 | [Command line](#command-line) | [`opengent`](#command-line-opengent) | List models and connections, run prompts and agents, manage schedules from a terminal |
 | [Settings](#settings) | [Settings dialog](#settings-dialog) | App-wide preferences and About details (the version, marked *Unreleased* on builds that aren't a release) in one dialog, ⌘, / Ctrl+, |
 | [Privacy & data](#privacy--data) | [Local data](#local-data) | Everything under `~/.opengent`; no account, no telemetry |
@@ -1749,8 +1749,17 @@ agent is told the run is unattended and not to wait for answers. If you have the
 you see the run live and can answer its approval prompts. When you continue a scheduled chat
 yourself, the agent is told that you are there again.
 
+A scheduled run is stopped once it has taken 2 hours in all, so one that gets stuck doesn't go
+on unnoticed, cost money and hold up other replies. What it wrote is kept. Its reply ends with
+*Stopped at the time limit for scheduled runs* and a **Continue** button, and the schedule's
+last outcome says *Stopped at the time limit*. Change the limit in **Settings → General →
+Replies** (*Time limit for scheduled runs*, up to 1,440 minutes; 0 turns it off). It applies to
+runs started after the change, **Run now** included. Time spent waiting for another reply to
+finish first doesn't count; time spent waiting for an approval does.
+
 **Limits.** Schedules fire only while the app is open. A tool that needs approval is denied
-after 15 minutes if nobody answers. Commands in a scheduled run never ask about a domain:
+after 15 minutes if nobody answers. The time limit is the same for all schedules, and doesn't
+apply to chats or to `opengent run`. Commands in a scheduled run never ask about a domain:
 they reach only the allowed domains (see [Network for commands](#network-for-commands)).
 No OS notifications yet.
 
@@ -1867,7 +1876,7 @@ Ctrl+, (Windows); the shortcut closes it again, as do Esc and a click outside. S
 
 | Section | What's there |
 |---|---|
-| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)). *About*: the app version (see below), the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
+| **General** | *Models*: **Share environment with models** ([environment context](#environment-context)). *Replies*: **Tool steps per reply** ([tool calls in a reply](#tool-calls-in-a-reply)) and **Time limit for scheduled runs** ([schedules](#schedules)). *About*: the app version (see below), the data folder (with *Copy*), where secrets are stored (macOS Keychain or Windows Credential Manager) and whether canvases can run (**Canvas isolation**: *checking…*, *enforced* or *unavailable* with the reason; see [Canvases](#canvases)) |
 | **Appearance** | *Theme*: System, Light or Dark (see [Activity indicator & theme](#activity-indicator--theme)) |
 | **Native tools** | **Enable native tools**, where chat workspaces live, their *Default permission* (Allow or Ask) and each tool's permission (Allow, Ask or Disable) for every chat and agent (see [Native tools & workspace](#native-tools--workspace)) |
 | **Artifacts** | **Let models show charts and canvases**, **Warn before exporting a canvas**, the *Default permission*, and `show_chart`'s and `show_canvas`'s permissions for every chat and agent (see [Charts](#charts), [Canvases](#canvases)) |

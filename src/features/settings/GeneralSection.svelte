@@ -9,7 +9,13 @@
   import { settingsStore } from "./settings-store.svelte";
   import SettingsGroup from "./SettingsGroup.svelte";
   import SettingRow from "./SettingRow.svelte";
-  import { MAX_TOOL_STEPS, parseToolSteps, UNATTENDED_TOOL_STEPS } from "./tool-steps";
+  import {
+    MAX_SCHEDULED_RUN_MINUTES,
+    MAX_TOOL_STEPS,
+    parseScheduledRunMinutes,
+    parseToolSteps,
+    UNATTENDED_TOOL_STEPS,
+  } from "./tool-steps";
 
   let info = $state<AppInfo | null>(null);
   let error = $state<string | null>(null);
@@ -40,6 +46,23 @@
     } catch (err) {
       stepsError = describeError(err);
       input.value = String(settingsStore.settings?.general.max_tool_steps ?? "");
+    }
+  }
+  let minutesError = $state<string | null>(null);
+  async function setScheduledRunMinutes(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    minutesError = null;
+    const minutes = parseScheduledRunMinutes(input.value);
+    if (minutes === null) {
+      minutesError = `Enter a whole number from 0 to ${MAX_SCHEDULED_RUN_MINUTES}.`;
+      input.value = String(settingsStore.settings?.general.scheduled_run_minutes ?? "");
+      return;
+    }
+    try {
+      await settingsStore.update({ general: { scheduled_run_minutes: minutes } });
+    } catch (err) {
+      minutesError = describeError(err);
+      input.value = String(settingsStore.settings?.general.scheduled_run_minutes ?? "");
     }
   }
   let copied = $state(false);
@@ -97,6 +120,25 @@
         step="1"
         value={settingsStore.settings.general.max_tool_steps}
         onchange={setToolSteps}
+      />
+    {/if}
+  </SettingRow>
+  <SettingRow
+    label="Time limit for scheduled runs"
+    description={`Minutes a scheduled run may take in all before it is stopped, so one that gets stuck doesn't go on unnoticed. What it wrote is kept, and you can continue it from its chat. 0 turns the limit off. 0–${MAX_SCHEDULED_RUN_MINUTES}.`}
+    controlId="scheduled-run-minutes"
+    error={minutesError}
+  >
+    {#if settingsStore.settings}
+      <input
+        id="scheduled-run-minutes"
+        class="steps"
+        type="number"
+        min="0"
+        max={MAX_SCHEDULED_RUN_MINUTES}
+        step="1"
+        value={settingsStore.settings.general.scheduled_run_minutes}
+        onchange={setScheduledRunMinutes}
       />
     {/if}
   </SettingRow>

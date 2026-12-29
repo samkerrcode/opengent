@@ -20,6 +20,9 @@ under *Unreleased*.
   for 5 minutes, so the next message or tool step costs less and starts sooner. The token count
   under a reply shows how much was *cached*; its *in* number is the whole prompt, as with the
   other providers (#157).
+- **Agents**: scheduled runs have a time limit, 2 hours by default, so a stuck one no longer goes
+  on unnoticed or holds up other replies. What it wrote is kept and you can continue it. Change
+  the limit or turn it off with *Time limit for scheduled runs* in *Settings → General* (#292).
 
 ### Changed
 

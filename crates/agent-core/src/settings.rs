@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -259,6 +260,12 @@ pub fn validate_tool_steps(steps: u32) -> Result<()> {
     }
 }
 
+/// Minutes a scheduled run may take when nothing else is set: enough for a slow local model
+/// to use all its tool steps.
+pub const DEFAULT_SCHEDULED_RUN_MINUTES: u32 = 120;
+/// Longest limit a scheduled run can have (a day); 0 means no limit.
+pub const MAX_SCHEDULED_RUN_MINUTES: u32 = 24 * 60;
+
 /// Settings → General. Its About group is read-only (`get_app_info`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -270,6 +277,17 @@ pub struct GeneralSettings {
     /// Tool steps (model turns whose tool calls are run) one reply may take before it stops
     /// and offers Continue. Agents may set their own. Read when a run starts.
     pub max_tool_steps: u32,
+    /// Minutes a scheduled run may take in all before it is stopped, 0 for no limit: nobody
+    /// watches it, and a stuck one would keep its run slot. Read when a run starts.
+    pub scheduled_run_minutes: u32,
+}
+
+impl GeneralSettings {
+    /// The time limit of a run started by a schedule.
+    pub fn scheduled_run_limit(&self) -> Option<Duration> {
+        (self.scheduled_run_minutes > 0)
+            .then(|| Duration::from_secs(u64::from(self.scheduled_run_minutes) * 60))
+    }
 }
 
 impl Default for GeneralSettings {
@@ -277,6 +295,7 @@ impl Default for GeneralSettings {
         Self {
             share_environment: true,
             max_tool_steps: DEFAULT_TOOL_STEPS,
+            scheduled_run_minutes: DEFAULT_SCHEDULED_RUN_MINUTES,
         }
     }
 }
@@ -395,7 +414,13 @@ impl Validate for ArtifactSettings {
 
 impl Validate for GeneralSettings {
     fn validate(&self) -> Result<()> {
-        validate_tool_steps(self.max_tool_steps)
+        validate_tool_steps(self.max_tool_steps)?;
+        if self.scheduled_run_minutes > MAX_SCHEDULED_RUN_MINUTES {
+            return Err(Error::InvalidInput(format!(
+                "the time limit for scheduled runs must be 0–{MAX_SCHEDULED_RUN_MINUTES} minutes"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -747,6 +772,7 @@ mod tests {
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
         expected["general"]["max_tool_steps"] = json!(DEFAULT_TOOL_STEPS);
+        expected["general"]["scheduled_run_minutes"] = json!(DEFAULT_SCHEDULED_RUN_MINUTES);
         expected["appearance"] = json!({ "theme": "system" });
         expected["native_tools"] = json!({
             "enabled": false,
@@ -1351,6 +1377,30 @@ mod tests {
             );
         }
         assert!(decode::<Settings>(br#"{"general":{"max_tool_steps":0}}"#).is_err());
+    }
+
+    #[test]
+    fn the_scheduled_run_limit_defaults_is_bounded_and_can_be_off() {
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(
+            old.general.scheduled_run_limit(),
+            Some(Duration::from_secs(120 * 60))
+        );
+        let set = |v: Value| {
+            apply_patch(
+                &Settings::default(),
+                &json!({ "general": { "scheduled_run_minutes": v } }),
+            )
+        };
+        assert_eq!(set(json!(0)).unwrap().general.scheduled_run_limit(), None);
+        assert_eq!(
+            set(json!(1)).unwrap().general.scheduled_run_limit(),
+            Some(Duration::from_secs(60))
+        );
+        assert!(set(json!(MAX_SCHEDULED_RUN_MINUTES)).is_ok());
+        for bad in [json!(MAX_SCHEDULED_RUN_MINUTES + 1), json!(-1), json!(1.5)] {
+            assert!(set(bad.clone()).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

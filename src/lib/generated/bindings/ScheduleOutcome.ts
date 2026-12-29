@@ -3,4 +3,4 @@
 /**
  * How the most recent due time was handled.
  */
-export type ScheduleOutcome = { "kind": "ran" } | { "kind": "manual" } | { "kind": "caught_up", missed_at: number, } | { "kind": "skipped", missed_at: number, } | { "kind": "failed", message: string, };
+export type ScheduleOutcome = { "kind": "ran" } | { "kind": "manual" } | { "kind": "caught_up", missed_at: number, } | { "kind": "skipped", missed_at: number, } | { "kind": "failed", message: string, } | { "kind": "time_limit" };

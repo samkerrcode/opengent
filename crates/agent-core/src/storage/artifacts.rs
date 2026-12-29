@@ -187,6 +187,7 @@ fn collect_ids(blocks: &Value, ids: &mut HashSet<String>) {
 mod tests {
     use super::*;
     use crate::artifacts::{ChartPoint, ChartSeries, ChartSource, ChartSpec, ChartType, ChartX};
+    use crate::domain::StopReason;
     use crate::domain::{ContentBlock, RunId};
     use crate::storage::chats::{self, MessageStatus};
     use serde_json::json;
@@ -328,6 +329,24 @@ mod tests {
         turn(&mut c, chat, None, MessageStatus::Cancelled, false);
         turn(&mut c, chat, None, MessageStatus::Failed, false);
         let (_, recorded) = turn(&mut c, chat, None, MessageStatus::Cancelled, true);
+        assert_eq!(
+            ids(&c, chat),
+            sorted(vec![kept.to_string(), recorded.to_string()])
+        );
+        // Complete, but stopped by the time limit like a cancelled run.
+        let (_, reply) =
+            chats::start_turn(&mut c, chat, None, &[], &[], RunId::new(), "p", "m").unwrap();
+        insert(&c, chat, &chart(2)).unwrap();
+        chats::finalize_assistant_message(
+            &c,
+            &reply,
+            &[],
+            MessageStatus::Complete,
+            Some(StopReason::TimeLimit),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             ids(&c, chat),
             sorted(vec![kept.to_string(), recorded.to_string()])

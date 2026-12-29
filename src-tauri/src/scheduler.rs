@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use agent_core::agent::launcher::{self, RunParams};
 use agent_core::agent::RunSink;
 use agent_core::agents::{plan_due, AgentSchedule, ScheduleOutcome};
-use agent_core::domain::RunEvent;
+use agent_core::domain::{ChatId, RunEvent, RunEventPayload, StopReason};
 use agent_core::storage::agents as repo;
 use agent_core::storage::chats as chats_repo;
 use agent_core::storage::ChatSummary;
@@ -33,8 +33,33 @@ struct AppEventSink(AppHandle);
 
 impl RunSink for AppEventSink {
     fn send(&self, event: RunEvent) -> bool {
+        if let RunEventPayload::Completed {
+            stop_reason: StopReason::TimeLimit,
+        } = event.payload
+        {
+            self.record_time_limit(event.chat_id);
+        }
         let _ = self.0.emit(BACKGROUND_RUN_EVENT, event);
         true
+    }
+}
+
+impl AppEventSink {
+    /// Shows on the schedule that its run was stopped, not just started.
+    fn record_time_limit(&self, chat: ChatId) {
+        let app = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            let db = app.state::<AppState>().services.db.clone();
+            match db
+                .call(move |c| repo::set_schedule_timed_out(c, chat))
+                .await
+            {
+                Ok(()) => {
+                    let _ = app.emit(AGENTS_CHANGED_EVENT, ());
+                }
+                Err(e) => tracing::warn!(error = %e, "couldn't record a run's time limit"),
+            }
+        });
     }
 }
 
@@ -117,6 +142,7 @@ pub async fn fire(
             replace_from: None,
             unattended: true,
             can_ask: false,
+            time_limit: state.services.settings.get().general.scheduled_run_limit(),
         },
         AppEventSink(app.clone()),
         move |started| {

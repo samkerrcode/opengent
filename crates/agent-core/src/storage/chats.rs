@@ -726,9 +726,9 @@ pub fn finalize_assistant_message(
     usage: Option<Usage>,
     error: Option<&str>,
 ) -> Result<()> {
-    let end_reason = end_reason
-        .filter(|_| status == MessageStatus::Complete)
-        .map(StopReason::as_str);
+    let end_reason = end_reason.filter(|_| status == MessageStatus::Complete);
+    // The time limit stops a run anywhere, like a cancel.
+    let cut_short = status != MessageStatus::Complete || end_reason == Some(StopReason::TimeLimit);
     conn.execute(
         "UPDATE messages SET blocks = ?2, status = ?3, end_reason = ?4, usage = ?5, error = ?6,
          updated_at = ?7 WHERE id = ?1",
@@ -736,14 +736,14 @@ pub fn finalize_assistant_message(
             message_id,
             json(&blocks)?,
             status.as_str(),
-            end_reason,
+            end_reason.map(StopReason::as_str),
             usage.map(|u| json(&u)).transpose()?,
             error,
             now_ms()
         ],
     )
     .map_err(sql_err)?;
-    if status != MessageStatus::Complete {
+    if cut_short {
         // A run that stopped between storing an artifact and recording its tool result
         // leaves the row unreferenced. Best effort: the message is already final, and
         // startup sweeps whatever this misses.

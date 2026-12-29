@@ -14,7 +14,7 @@ use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
 use agent_core::domain::{
-    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolCallStatus, ToolPolicy,
+    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, StopReason, ToolCallStatus, ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerInput, McpStore, McpTransport, PermissionScope,
@@ -153,6 +153,7 @@ fn params(chat_id: ChatId, model: Option<ModelRef>, prompt: &str) -> RunParams {
         replace_from: None,
         unattended: false,
         can_ask: true,
+        time_limit: None,
     }
 }
 
@@ -216,6 +217,47 @@ async fn run_is_prepared_before_streaming_and_recorded_complete() {
     assert_eq!(assistant.id, started.assistant_message.id);
     assert_eq!(assistant.status, MessageStatus::Complete);
     assert!(text_of(assistant).contains("hello launcher"));
+}
+
+/// A run stopped at its time limit stores what it wrote and why it ended, and the chat can go
+/// on (#292).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stopped_at_its_time_limit_says_so_and_can_be_continued() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let sink = Collector::default();
+    let limited = RunParams {
+        time_limit: Some(Duration::from_millis(1)),
+        // Long enough that the simulated model can't finish echoing it in time.
+        ..params(chat.id, simulated(), &"word ".repeat(2_000))
+    };
+    launch(&h.services, limited, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    let stored = messages(&db, chat.id).await;
+    let reply = stored.last().unwrap();
+    assert_eq!(reply.status, MessageStatus::Complete);
+    assert_eq!(reply.end_reason, Some(StopReason::TimeLimit));
+
+    // The coordinator lets go of the chat just after the terminal event.
+    while h.services.coordinator.active_run(chat.id).is_some() {
+        tokio::task::yield_now().await;
+    }
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, simulated(), "Continue the task."),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.len(), 4);
+    assert_eq!(stored[3].end_reason, Some(StopReason::EndTurn));
 }
 
 #[tokio::test(flavor = "multi_thread")]

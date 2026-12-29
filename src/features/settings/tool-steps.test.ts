@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_TOOL_STEPS, parseToolSteps } from "./tool-steps";
+import { MAX_SCHEDULED_RUN_MINUTES, MAX_TOOL_STEPS, parseScheduledRunMinutes, parseToolSteps } from "./tool-steps";
 
 describe("parseToolSteps", () => {
   it("accepts whole numbers within the limit", () => {
@@ -11,6 +11,20 @@ describe("parseToolSteps", () => {
   it("rejects anything else", () => {
     for (const bad of [0, -1, 2.5, MAX_TOOL_STEPS + 1, "", "ten", null, undefined, NaN]) {
       expect(parseToolSteps(bad)).toBeNull();
+    }
+  });
+});
+
+describe("parseScheduledRunMinutes", () => {
+  it("accepts 0 (no limit) up to a day", () => {
+    expect(parseScheduledRunMinutes("0")).toBe(0);
+    expect(parseScheduledRunMinutes(" 90 ")).toBe(90);
+    expect(parseScheduledRunMinutes(String(MAX_SCHEDULED_RUN_MINUTES))).toBe(MAX_SCHEDULED_RUN_MINUTES);
+  });
+
+  it("rejects an empty field, which must not turn the limit off", () => {
+    for (const bad of ["", "  ", "-1", "1.5", "ten", String(MAX_SCHEDULED_RUN_MINUTES + 1)]) {
+      expect(parseScheduledRunMinutes(bad)).toBeNull();
     }
   });
 });
