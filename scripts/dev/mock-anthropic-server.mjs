@@ -11,6 +11,10 @@
 // - Replay validation: every thinking signature this server issued must come back
 //   unchanged (a `thinking` field other than "" or the original text is an alteration),
 //   or the request fails with 400 (catches replay bugs).
+// - Prompt caching: `cache_control` on blocks and at the top level works as documented (at
+//   most 4 breakpoints, 5 minutes renewed by every read, 512-token minimum, a 20-position
+//   look back), so a request that extends an earlier one reports cache_read_input_tokens.
+//   A token is 4 characters. Each request's counts are printed.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 
@@ -87,6 +91,87 @@ function validateReplay(messages) {
   return null;
 }
 
+const CACHE_MS = 5 * 60_000;
+const CACHE_MIN_TOKENS = 512;
+const CACHE_LOOKBACK = 20;
+const MAX_BREAKPOINTS = 4;
+/** Hash of a cached prompt prefix -> when it expires. */
+const cache = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [hash, expires] of cache) if (expires <= now) cache.delete(hash);
+}, 60_000).unref();
+
+/** The `usage` input counts for a request, or `{ error }`. Reads and writes the cache. */
+function cacheUsage(key, body) {
+  const asBlocks = (c) => (typeof c === "string" ? [{ type: "text", text: c }] : (c ?? []));
+  // The prompt in the order it is cached: tools, system, messages.
+  const blocks = [
+    ...(body.tools ?? []).map((block) => ({ at: "tools", block })),
+    ...asBlocks(body.system).map((block) => ({ at: "system", block })),
+    ...(body.messages ?? []).flatMap((m) => asBlocks(m.content).map((block) => ({ at: m.role, block }))),
+  ];
+  const isThinking = (b) => b.type === "thinking" || b.type === "redacted_thinking";
+  const marks = new Set();
+  for (const [i, { at, block }] of blocks.entries()) {
+    if (!block.cache_control) continue;
+    if (block.cache_control.type !== "ephemeral") return { error: "cache_control.type must be 'ephemeral'" };
+    if (isThinking(block)) return { error: `cache_control is not allowed on ${block.type} blocks (${at})` };
+    marks.add(i);
+  }
+  if (marks.size > MAX_BREAKPOINTS) {
+    return { error: `A maximum of ${MAX_BREAKPOINTS} blocks with cache_control may be provided. Found ${marks.size}.` };
+  }
+  if (body.cache_control) {
+    const last = blocks.findLastIndex(({ block }) => !isThinking(block));
+    if (last >= 0 && !marks.has(last)) {
+      if (marks.size === MAX_BREAKPOINTS) return { error: "no cache_control slot is left for automatic caching" };
+      marks.add(last);
+    }
+  }
+
+  // Prefix hash, prompt tokens and look-back position at every block. A run of parallel
+  // calls, or of their results, is one position.
+  let hash = JSON.stringify([key, body.model, body.thinking ?? null]);
+  let tokens = 0;
+  let position = 0;
+  const prefixes = blocks.map(({ at, block }, i) => {
+    const { cache_control: _, ...content } = block;
+    const text = JSON.stringify([at, content]);
+    hash = createHash("sha256").update(hash).update(text).digest("hex");
+    tokens += Math.ceil(text.length / 4);
+    const run = block.type === "tool_use" || block.type === "tool_result";
+    if (!run || blocks[i - 1]?.block.type !== block.type) position++;
+    return { hash, tokens, position };
+  });
+
+  const now = Date.now();
+  let read = 0;
+  let cached = 0;
+  for (const mark of marks) {
+    const end = prefixes[mark];
+    for (let i = mark; i >= 0 && end.position - prefixes[i].position < CACHE_LOOKBACK; i--) {
+      if ((cache.get(prefixes[i].hash) ?? 0) <= now) continue;
+      cache.set(prefixes[i].hash, now + CACHE_MS);
+      read = Math.max(read, prefixes[i].tokens);
+      break;
+    }
+  }
+  // Written only now: a request can't read what it writes itself.
+  for (const mark of marks) {
+    const end = prefixes[mark];
+    if (end.tokens < CACHE_MIN_TOKENS) continue;
+    cache.set(end.hash, now + CACHE_MS);
+    cached = Math.max(cached, end.tokens);
+  }
+  cached = Math.max(cached, read);
+  return {
+    input_tokens: tokens - cached,
+    cache_creation_input_tokens: cached - read,
+    cache_read_input_tokens: read,
+  };
+}
+
 createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${port}`);
   if (!url.pathname.startsWith("/v1/")) {
@@ -120,6 +205,13 @@ createServer(async (req, res) => {
   const invalid = validateReplay(messages);
   if (invalid) return apiError(res, 400, "invalid_request_error", `replay check failed: ${invalid}`);
 
+  const inputUsage = cacheUsage(key, body);
+  if (inputUsage.error) return apiError(res, 400, "invalid_request_error", inputUsage.error);
+  console.log(
+    `${body.model}: ${inputUsage.input_tokens} uncached, ${inputUsage.cache_creation_input_tokens} written, ` +
+      `${inputUsage.cache_read_input_tokens} read`,
+  );
+
   const model = String(body.model ?? "");
   const delay = MODEL_INFO[model]?.slow ? 60 : 12;
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
@@ -141,7 +233,11 @@ createServer(async (req, res) => {
       model,
       content: [],
       stop_reason: null,
-      usage: { input_tokens: 40, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 },
+      usage: { ...inputUsage, output_tokens: 1 },
+      // With the binding beta, always there. This mock doesn't check the prefix, so it drops nothing.
+      ...(String(req.headers["anthropic-beta"] ?? "").includes("thinking-binding-controls")
+        ? { input_transformations: [] }
+        : {}),
     },
   });
 

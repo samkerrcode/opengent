@@ -217,7 +217,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
   Per-provider limits are in the [feature guide](docs/features.md#provider-types):
   - *OpenAI* — Responses API; no Azure OpenAI.
   - *Google Gemini* — AI Studio keys only; no Vertex AI, and no images inside tool results.
-  - *Anthropic* — no Bedrock or Vertex, and no prompt caching until [Phase 6](#roadmap).
+  - *Anthropic* — no Bedrock or Vertex; prompts are cached for 5 minutes, not the 1-hour option.
   - *xAI* — no file search or `previous_response_id` chaining.
 - **Context.** When a chat outgrows the model's context window, old tool results and images are
   reduced first, then the oldest turns are left out; there is no summarization yet.
@@ -276,7 +276,7 @@ Each phase has an acceptance gate that must pass before the next begins.
 | **3 – MCP agent** | stdio + Streamable HTTP servers, tool discovery, Allow / Ask / Disable permissions, approval UI, the full model → approval → tool → result loop | ✅ Available · [v0.1.0](https://github.com/samkerrcode/opengent/releases/tag/v0.1.0) |
 | **4 – OAuth** | Browser sign-in (authorization code + PKCE) and client credentials for MCP servers; tokens in the keychain | ✅ Available · [v0.2.0](https://github.com/samkerrcode/opengent/releases/tag/v0.2.0) |
 | **5 – Native providers** | One adapter per vendor protocol, each replaying its own reasoning state: OpenAI and xAI (Responses API), Google Gemini (Interactions API), Anthropic (Messages API) | ✅ Available · [v0.1.0](https://github.com/samkerrcode/opengent/releases/tag/v0.1.0) (xAI [v0.3.0](https://github.com/samkerrcode/opengent/releases/tag/v0.3.0)) |
-| **6 – Provider context & caching** | Provider-aware prompt caching, append-only requests, cross-provider context projection, summarization checkpoints ([#57](https://github.com/samkerrcode/opengent/issues/57), [#155](https://github.com/samkerrcode/opengent/issues/155)–[#161](https://github.com/samkerrcode/opengent/issues/161)) | 🔜 Next |
+| **6 – Provider context & caching** | Provider-aware prompt caching, append-only requests, cross-provider context projection, summarization checkpoints ([#57](https://github.com/samkerrcode/opengent/issues/57), [#155](https://github.com/samkerrcode/opengent/issues/155)–[#161](https://github.com/samkerrcode/opengent/issues/161)) | 🚧 In progress — append-only requests and Anthropic prompt caching are done |
 | **7 – Release hardening** | Performance profiling, accessibility, export/import, signing & notarization ([#95](https://github.com/samkerrcode/opengent/issues/95), [#96](https://github.com/samkerrcode/opengent/issues/96)) | 📋 Planned |
 | **8 – Extensions** | Sub-agents, A2A, skills, hooks, model router — through the existing provider, tool and permission seams | 📋 Planned |
 

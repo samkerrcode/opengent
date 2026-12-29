@@ -48,7 +48,7 @@ fn reasoning_item(n: u64) -> Value {
 pub(crate) const ADAPTERS: [Adapter; 5] = [
     Adapter {
         name: "anthropic",
-        body: AnthropicProvider::build_body,
+        body: |r| AnthropicProvider::build_body(r, true),
         history: "messages",
         before: |n| {
             let block = json!({ "type": "thinking", "thinking": "", "signature": format!("s{n}") });

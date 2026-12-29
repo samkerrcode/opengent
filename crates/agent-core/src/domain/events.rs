@@ -73,12 +73,15 @@ impl StopReason {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Usage {
+    /// The whole prompt, cached or not.
     #[ts(type = "number | null")]
     pub input_tokens: Option<u64>,
     #[ts(type = "number | null")]
     pub output_tokens: Option<u64>,
+    /// The part of `input_tokens` the provider read from its cache.
     #[ts(type = "number | null")]
     pub cache_read_tokens: Option<u64>,
+    /// The part of `input_tokens` written to the cache, where the provider reports it.
     #[ts(type = "number | null")]
     pub cache_write_tokens: Option<u64>,
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use agent_core::agent::{context, RunCoordinator, RunRequest};
 use agent_core::config::resolve_data_root;
 use agent_core::domain::{ContentBlock, Message, Role, RunEventPayload, StopReason};
+use agent_core::providers::anthropic::{self, AnthropicConfig, AnthropicProvider};
 use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{ProviderInput, ProviderKind, ProviderStore, TlsMode};
 use agent_core::providers::{CompletionRequest, ProviderEvent, ToolSpec};
@@ -225,6 +226,104 @@ async fn anthropic_lists_models_and_completes_a_tool_round_trip() {
             .unwrap_or_else(|_| "claude-haiku-5-5".into()),
     )
     .await;
+}
+
+/// A second turn reads the first one's conversation from the cache, not just the system prompt,
+/// and the first one's thinking is replayed without being dropped. Same variables as the test
+/// above; the default model binds thinking to the conversation. Sends the second request itself,
+/// because the adapter only logs what was dropped. Each way of marking the conversation gets a
+/// session of its own, so neither can read what the other wrote.
+#[tokio::test]
+#[ignore = "requires an Anthropic API key"]
+async fn anthropic_caches_the_prompt_and_keeps_replayed_thinking() {
+    let Ok(key) = std::env::var("OPENGENT_TEST_ANTHROPIC_API_KEY") else {
+        eprintln!("OPENGENT_TEST_ANTHROPIC_API_KEY not set; skipping");
+        return;
+    };
+    let base_url = std::env::var("OPENGENT_TEST_ANTHROPIC_BASE_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| anthropic::DEFAULT_BASE_URL.into());
+    let model = std::env::var("OPENGENT_TEST_ANTHROPIC_MODEL")
+        .unwrap_or_else(|_| "claude-haiku-5-5".into());
+    let http = agent_core::http::client().unwrap();
+    let mut config = AnthropicConfig::new("live", base_url.clone());
+    config.api_key = Some(key.clone());
+    let provider = AnthropicProvider::new(config, http.clone());
+
+    let rules: String = (0..200)
+        .map(|n| format!("Rule {n}: answer question {n} briefly and correctly.\n"))
+        .collect();
+    // Over twice the system prompt, so reading only that is far less than half of the prompt.
+    let numbers: String = (0..6_000).map(|n| format!("{n},")).collect();
+
+    for automatic in [true, false] {
+        // New every time, so the first turn never reads.
+        let session = uuid::Uuid::new_v4();
+        let mut request = CompletionRequest {
+            model: model.clone(),
+            system: Some(format!("Session {session}.\n{rules}")),
+            messages: vec![Message::text(
+                Role::User,
+                format!(
+                    "Ignore this list: {numbers}\n\nThink it through step by step: how many primes \
+                     are there between 100 and 200, and what is their sum?"
+                ),
+            )],
+            max_output_tokens: Some(16_000),
+            tools: Vec::new(),
+        };
+        let (blocks, done) = stream_blocks(&provider, &request).await;
+        assert_eq!(done, Some(StopReason::EndTurn));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ProviderOpaque { .. })),
+            "the model didn't think, so there is nothing to replay: {blocks:?}"
+        );
+        request.messages.push(Message {
+            role: Role::Assistant,
+            blocks,
+        });
+        request
+            .messages
+            .push(Message::text(Role::User, "And between 200 and 210?"));
+
+        let body = AnthropicProvider::build_body(&request, automatic);
+        let response = http
+            .post(format!("{base_url}/messages"))
+            .header("x-api-key", &key)
+            .header("anthropic-version", anthropic::API_VERSION)
+            .header("anthropic-beta", anthropic::BETA_FLAGS)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {text}");
+        let start = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .find(|v| v["type"] == "message_start")
+            .expect("message_start");
+        let message = &start["message"];
+        let usage = &message["usage"];
+        eprintln!("automatic {automatic}: {usage}");
+        let count = |field: &str| usage[field].as_u64().unwrap_or(0);
+        let read = count("cache_read_input_tokens");
+        let prompt = read + count("cache_creation_input_tokens") + count("input_tokens");
+        assert!(
+            read > prompt / 2,
+            "automatic {automatic}: the conversation wasn't read from the cache: {usage}"
+        );
+        assert_eq!(
+            message["input_transformations"],
+            serde_json::json!([]),
+            "replayed thinking was dropped"
+        );
+    }
 }
 
 /// Store → discovery → a tool call → replay of the stored turn (with its provider state)

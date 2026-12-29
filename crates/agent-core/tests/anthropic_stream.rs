@@ -261,8 +261,80 @@ async fn tool_call_streams_and_replays_with_its_thinking_block() {
     assert_eq!(msgs[2]["role"], "user");
     assert_eq!(
         msgs[2]["content"][0],
-        json!({ "type": "tool_result", "tool_use_id": "toolu_1", "content": "hello" })
+        json!({ "type": "tool_result", "tool_use_id": "toolu_1", "content": "hello",
+                "cache_control": { "type": "ephemeral" } }),
+        "the end of the conversation is where the next request reads the cache"
     );
+}
+
+/// The next turn of a chat repeats the first request's prompt, marks where to cache it, and
+/// reports what the cache read. Counts can arrive late, in `message_delta`.
+#[tokio::test]
+async fn a_second_turn_extends_the_cached_prompt_and_reports_the_read() {
+    const FIRST: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_7","type":"message","role":"assistant","content":[],"usage":{"input_tokens":4,"cache_creation_input_tokens":900,"cache_read_input_tokens":0,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+    const SECOND: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_8","type":"message","role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Sure."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":4,"cache_creation_input_tokens":12,"cache_read_input_tokens":900,"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+    let (origin, requests) = common::serve_many(vec![FIRST, SECOND]).await;
+    let config = AnthropicConfig::new("a", format!("{origin}/v1"));
+    let p = AnthropicProvider::new(config, agent_core::http::client().unwrap());
+
+    let first = common::collect(&p, &request()).await.usage.unwrap();
+    assert_eq!(first.input_tokens, Some(904), "the whole prompt");
+    assert_eq!(first.cache_write_tokens, Some(900));
+
+    let mut next = request();
+    next.messages.push(Message::text(Role::Assistant, "Hi."));
+    next.messages.push(Message::text(Role::User, "help me"));
+    let second = common::collect(&p, &next).await.usage.unwrap();
+    assert_eq!(second.input_tokens, Some(916));
+    assert_eq!(second.cache_read_tokens, Some(900));
+    assert_eq!(second.cache_write_tokens, Some(12));
+
+    let marker = json!({ "type": "ephemeral" });
+    let mut bodies: Vec<_> = requests
+        .await
+        .unwrap()
+        .iter()
+        .map(|raw| common::request_json(raw))
+        .collect();
+    for (body, last) in bodies.iter_mut().zip([0, 2]) {
+        assert_eq!(body["system"][0]["cache_control"], marker);
+        assert!(body.get("cache_control").is_none(), "a custom base URL");
+        let block = body["messages"][last]["content"][0].as_object_mut();
+        assert_eq!(block.unwrap().remove("cache_control"), Some(marker.clone()));
+    }
+    assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+    assert_eq!(bodies[0]["messages"][0], bodies[1]["messages"][0]);
 }
 
 #[tokio::test]

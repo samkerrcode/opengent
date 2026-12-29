@@ -210,12 +210,18 @@ Per provider:
   from local storage instead of being referenced by id, which is the pattern a ZDR
   organization needs.
 - **Anthropic.** The Messages API keeps no conversation state, so there is no `store` flag to
-  set; the adapter also uses none of the features that hold data server-side (batches, file
-  uploads, Anthropic-hosted tools, prompt caching). ZDR is an organization-level arrangement
-  with Anthropic, and everything OpenGent uses is eligible for it, with two model-specific
-  caveats: Claude Fable and Mythos models require 30-day retention and reject requests from
-  ZDR organizations, and thinking blocks from Claude Sonnet 5.5 and Haiku 5.5 only work for
-  the account that produced them.
+  set; the adapter also uses none of the features that store content server-side (batches,
+  file uploads, Anthropic-hosted tools). It does use prompt caching: every request asks
+  Anthropic to keep a processed form of the prompt — system prompt, tools and the chat so far —
+  for 5 minutes, renewed each time it is used, so the next request can reuse it. According to
+  [Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#data-retention),
+  that form and its hashes are held in memory only, never stored at rest, deleted promptly after
+  they expire, and never shared between organizations. It can't be turned off in OpenGent. ZDR
+  is an organization-level arrangement with Anthropic, and everything OpenGent uses, caching
+  included, is eligible for it, with two model-specific caveats: Claude Fable and Mythos models
+  and Claude Opus 5.6 require 30-day retention and reject requests from ZDR organizations that
+  Anthropic hasn't cleared for them, and thinking blocks from Claude Sonnet 5.5 and Haiku 5.5
+  only work for the account that produced them.
 - **Google Gemini.** Every request sends `store: false` — the Interactions API stores
   conversation state *by default*, so this opt-out is what keeps chats out of Google's stored
   state. Recovering a dropped stream may ask Google for the remainder of the same in-flight
