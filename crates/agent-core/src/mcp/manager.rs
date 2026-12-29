@@ -169,8 +169,7 @@ struct StartingTree(Mutex<TreeState>);
 
 #[derive(Default)]
 struct TreeState {
-    #[cfg(unix)]
-    group: Option<i32>,
+    group: Option<u32>,
     stopped: bool,
 }
 
@@ -179,12 +178,7 @@ impl StartingTree {
     /// cancelled) kills it, `disarm` hands it back to its owner, the transport.
     fn guard(self: &Arc<Self>, pid: Option<u32>) -> TreeGuard {
         let mut state = self.0.lock().expect("tree lock");
-        #[cfg(unix)]
-        {
-            state.group = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1);
-        }
-        #[cfg(not(unix))]
-        let _ = pid;
+        state.group = pid;
         if state.stopped {
             state.kill();
         }
@@ -200,11 +194,14 @@ impl TreeState {
     fn kill(&mut self) {
         self.stopped = true;
         // Forgotten once signalled (or disarmed): the id may be reused after that.
+        let group = self.group.take();
         #[cfg(unix)]
-        if let Some(group) = self.group.take() {
+        if let Some(group) = group.and_then(|g| i32::try_from(g).ok()).filter(|g| *g > 1) {
             // SAFETY: a plain syscall; the group was created for this child (its leader).
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
+        #[cfg(not(unix))]
+        let _ = group;
     }
 }
 
@@ -212,23 +209,15 @@ struct TreeGuard(Arc<StartingTree>);
 
 impl TreeGuard {
     fn disarm(self) {
-        #[cfg(unix)]
-        {
-            self.0 .0.lock().expect("tree lock").group = None;
-        }
-        #[cfg(not(unix))]
-        let _ = &self;
+        self.0 .0.lock().expect("tree lock").group = None;
     }
 }
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let mut state = self.0 .0.lock().expect("tree lock");
-            if state.group.is_some() {
-                state.kill();
-            }
+        let mut state = self.0 .0.lock().expect("tree lock");
+        if state.group.is_some() {
+            state.kill();
         }
     }
 }
@@ -2053,16 +2042,16 @@ mod tests {
         );
     }
 
-    fn view(m: &McpManager, id: &str) -> McpServerView {
-        m.list_views()
-            .into_iter()
-            .find(|v| v.config.id == id)
-            .unwrap()
-    }
-
     #[cfg(unix)]
     mod starting {
         use super::*;
+
+        fn view(m: &McpManager, id: &str) -> McpServerView {
+            m.list_views()
+                .into_iter()
+                .find(|v| v.config.id == id)
+                .unwrap()
+        }
 
         async fn until(what: &str, mut done: impl FnMut() -> bool) {
             for _ in 0..500 {
