@@ -70,6 +70,9 @@ under *Unreleased*.
   the error says why instead of just "error decoding response body" (#285).
 - **Providers**: a reply from an OpenAI-compatible server or Gemini ends when the provider
   says it is complete, even if the server leaves the connection open (#285).
+- **Providers**: the 4 MiB limit on one event of a streamed reply now also holds when the event
+  is sent as many lines, so a misbehaving server can't make the app use more and more memory
+  (#291).
 
 ## 0.5.1 — 2026-12-28
 

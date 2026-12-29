@@ -12,7 +12,8 @@ pub struct SseParser {
     buf: Vec<u8>,
     current: SseEvent,
     has_data: bool,
-    /// Bytes buffered for the in-progress event; protects against unbounded growth.
+    /// Limit on the bytes held for one event (the fields read so far plus the line being
+    /// read), however it is split into lines and chunks; protects against unbounded growth.
     pub max_event_bytes: usize,
 }
 
@@ -27,11 +28,9 @@ impl SseParser {
     /// Appends `chunk` and returns every event completed by it.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         self.buf.extend_from_slice(chunk);
-        if self.buf.len() > self.max_event_bytes {
-            return Err(SseError::TooLarge);
-        }
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            self.check_size(pos)?;
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
             let mut line = &line[..line.len() - 1];
             if line.last() == Some(&b'\r') {
@@ -42,7 +41,18 @@ impl SseParser {
                 out.push(ev);
             }
         }
+        // What is left is the start of a line whose end hasn't arrived.
+        self.check_size(self.buf.len())?;
         Ok(out)
+    }
+
+    /// Fails if the current event and `line_bytes` more of it are over the limit.
+    fn check_size(&self, line_bytes: usize) -> Result<(), SseError> {
+        let event = self.current.event.as_ref().map_or(0, String::len);
+        if self.current.data.len() + event + line_bytes > self.max_event_bytes {
+            return Err(SseError::TooLarge);
+        }
+        Ok(())
     }
 
     fn handle_line(&mut self, line: &str) -> Option<SseEvent> {
@@ -148,6 +158,60 @@ mod tests {
             p.feed(b"data: 0123456789012345678901234567890"),
             Err(SseError::TooLarge)
         );
+    }
+
+    /// Feeds `input` in chunks of `split` bytes under a limit of `max` bytes per event.
+    fn feed_limited(input: &[u8], split: usize, max: usize) -> Result<Vec<SseEvent>, SseError> {
+        let mut p = SseParser::new();
+        p.max_event_bytes = max;
+        let mut out = Vec::new();
+        for chunk in input.chunks(split) {
+            out.extend(p.feed(chunk)?);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn rejects_an_oversized_event_however_it_is_split() {
+        let one_line = format!("data: {}\n\n", "x".repeat(64));
+        let many_lines = format!("{}\n", "data: 01234567\n".repeat(8));
+        let empty_lines = format!("{}\n", "data\n".repeat(64));
+        let long_name = format!("event: {}\ndata: 0123456789\n\n", "x".repeat(20));
+        for input in [one_line, many_lines, empty_lines, long_name] {
+            for split in 1..=input.len() {
+                assert_eq!(
+                    feed_limited(input.as_bytes(), split, 32),
+                    Err(SseError::TooLarge),
+                    "split={split} input={input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_limit_applies_to_each_event_not_the_stream_or_chunk() {
+        let input = "event: a\ndata: 0123\ndata: 4567\n\n".repeat(20);
+        for split in 1..=input.len() {
+            let events = feed_limited(input.as_bytes(), split, 32).unwrap();
+            assert_eq!(events.len(), 20, "split={split}");
+            assert!(events.iter().all(|e| e.data == "0123\n4567"));
+        }
+    }
+
+    #[test]
+    fn default_limit_stops_many_lines_and_allows_a_large_event() {
+        let line = format!("data: {}\n", "x".repeat(1024 * 1024));
+        let mut p = SseParser::new();
+        for _ in 0..3 {
+            assert_eq!(p.feed(line.as_bytes()), Ok(vec![]));
+        }
+        let events = p.feed(b"\n").unwrap();
+        assert_eq!(events[0].data.len(), 3 * 1024 * 1024 + 2);
+
+        for _ in 0..3 {
+            assert_eq!(p.feed(line.as_bytes()), Ok(vec![]));
+        }
+        assert_eq!(p.feed(line.as_bytes()), Err(SseError::TooLarge));
     }
 
     #[test]
