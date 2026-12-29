@@ -1,10 +1,12 @@
 //! Compiles the request sent to a provider: versioned system prompt first (stable prefix for
-//! prompt caching), then as much recent history as fits the context budget. Attachment
-//! references are expanded into clearly labeled, bounded excerpts.
+//! prompt caching), then the chat's history, append-only from one request to the next except
+//! where it is trimmed to fit (`compaction`). Attachment references are expanded into
+//! clearly labeled, bounded excerpts.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::compaction::{self, Limits, MessageCost};
 use super::environment::EnvContext;
 use crate::config::product;
 use crate::domain::{ContentBlock, Message, Role};
@@ -16,8 +18,8 @@ pub const SYSTEM_PROMPT_VERSION: u16 = 8;
 
 /// Used when the provider does not report a context window.
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
-/// Fraction of the window reserved for the model's reply.
-const OUTPUT_RESERVE: f32 = 0.25;
+/// One part in this many of the window is reserved for the model's reply.
+const OUTPUT_RESERVE: u32 = 4;
 /// Per-attachment cap on expanded characters; the remainder is elided with a note.
 pub const MAX_ATTACHMENT_CHARS: usize = 60_000;
 /// Images (attached images and PDF pages) one request may carry. Providers cap this
@@ -148,8 +150,8 @@ const MAX_SERVER_INSTRUCTIONS: usize = 2_000;
 const MAX_TOTAL_INSTRUCTIONS: usize = 6_000;
 const MIN_INSTRUCTIONS_ROOM: usize = 200;
 const INSTRUCTIONS_TAG: &str = "server_instructions";
-/// Character budget per tool result when re-rendered from chat history.
-const HISTORICAL_RESULT_CHARS: usize = 2_000;
+/// Character budget for a tool result shortened at a trim point (`compaction`).
+const SHORT_RESULT_CHARS: usize = 2_000;
 
 /// System prompt section appended when tools are offered. Appended after the base prompt so
 /// the stable prefix stays cacheable.
@@ -526,6 +528,9 @@ pub struct ToolContext {
     pub prompt: String,
     /// Estimated cost of the tool definitions sent with the request.
     pub definition_tokens: u32,
+    /// The same at each message of the history, for the tools loaded by then
+    /// (`RunTools::definition_tokens_at`). Empty when it never changed.
+    pub definition_tokens_at: Vec<u32>,
     /// Where the chat's attachments are in the native tools' workspace; empty when the
     /// native tools aren't offered to the run.
     pub input_paths: Arc<InputPaths>,
@@ -599,13 +604,16 @@ pub type AttachmentContents = HashMap<String, AttachmentContent>;
 /// same on every turn.
 pub type InputPaths = HashMap<String, String>;
 
-/// What is left of one request's image allowance (`MAX_REQUEST_IMAGES`,
-/// `MAX_REQUEST_IMAGE_BYTES`). `compile` renders history newest first, so the current
-/// turn is served first and older turns' images degrade to placeholders once it runs out.
+/// What is left of one message's image allowance. Each message has a whole request's
+/// (`MAX_REQUEST_IMAGES`, `MAX_REQUEST_IMAGE_BYTES`) to itself, so what it shows doesn't
+/// depend on the messages around it; `compaction` makes room by leaving out all the images
+/// of older messages (`none`).
 #[derive(Debug, Clone)]
 pub struct ImageBudget {
     images: u32,
     bytes: usize,
+    /// Told to the model about an image that doesn't fit.
+    reason: &'static str,
 }
 
 impl Default for ImageBudget {
@@ -616,7 +624,20 @@ impl Default for ImageBudget {
 
 impl ImageBudget {
     pub fn new(images: u32, bytes: usize) -> Self {
-        Self { images, bytes }
+        Self {
+            images,
+            bytes,
+            reason: OVER_IMAGE_LIMIT,
+        }
+    }
+
+    /// Room for nothing: the message is old and its images are left out.
+    pub fn none() -> Self {
+        Self {
+            images: 0,
+            bytes: 0,
+            reason: OLD_IMAGE,
+        }
     }
 
     /// No limit, for rendering outside a request.
@@ -638,6 +659,8 @@ impl ImageBudget {
 const NO_VISION: &str = "the selected model cannot process images";
 const OVER_IMAGE_LIMIT: &str =
     "this request already carries as many images as it can; attach the file again to include it";
+const OLD_IMAGE: &str =
+    "left out of this older message to make room; attach the file again to include it";
 
 fn expand_attachment(
     id: &str,
@@ -794,7 +817,7 @@ pub fn render_message_within(
                                 data: data_base64.clone(),
                             });
                         } else {
-                            attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT, &path));
+                            attachments.push(omitted(name, mime, budget.reason, &path));
                         }
                     }
                     Some(AttachmentContent::Pages { pages, .. })
@@ -812,7 +835,7 @@ pub fn render_message_within(
                             .take_while(|p| budget.take(p.data_base64.len()))
                             .count();
                         if fit == 0 {
-                            attachments.push(omitted(name, mime, OVER_IMAGE_LIMIT, &path));
+                            attachments.push(omitted(name, mime, budget.reason, &path));
                             continue;
                         }
                         attachments.push(pdf_manifest(
@@ -896,6 +919,8 @@ fn render_assistant(m: &Message) -> Message {
 /// `assistant(text + tool calls)` / `tool(results)` pairs per step. A call without a result
 /// (run cancelled or interrupted) gets a synthetic error result, because providers reject
 /// tool calls that are not answered.
+///
+/// A run renders each of its steps with this too, so the next turn repeats them exactly.
 pub fn render_turn(
     m: &Message,
     contents: &AttachmentContents,
@@ -967,19 +992,12 @@ pub fn render_turn_within(
                 .iter()
                 .find(|r| matches!(r, ContentBlock::ToolResult { call_id, .. } if call_id == id))
                 .cloned();
-            let mut block = found.unwrap_or_else(|| ContentBlock::ToolResult {
+            answered.push(found.unwrap_or_else(|| ContentBlock::ToolResult {
                 call_id: id.clone(),
                 content: serde_json::Value::String("The tool call did not complete.".into()),
                 is_error: true,
                 status: None,
-            });
-            // History only needs the gist of a tool result: cap it tighter than fresh
-            // results (MAX_TOOL_RESULT_CHARS) so old turns stop consuming context.
-            if let ContentBlock::ToolResult { content, .. } = &mut block {
-                *content =
-                    super::tools::cap_result_with(std::mem::take(content), HISTORICAL_RESULT_CHARS);
-            }
-            answered.push(block);
+            }));
         }
         results.clear();
         if !answered.is_empty() {
@@ -1045,18 +1063,39 @@ fn stamp_message(m: &mut Message, stamp: &str) {
     }
 }
 
+fn block_tokens(b: &ContentBlock) -> u32 {
+    match b {
+        ContentBlock::Text { text } => estimate_tokens(text),
+        // Vision token cost is roughly flat per image; counting the base64 string would
+        // overestimate by orders of magnitude. A PDF costs this once per rendered page.
+        ContentBlock::Image { .. } => 1_500,
+        other => estimate_tokens(&serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+/// What a message costs besides its blocks.
+const MESSAGE_TOKENS: u32 = 4;
+
 fn message_tokens(m: &Message) -> u32 {
-    4 + m
-        .blocks
-        .iter()
-        .map(|b| match b {
-            ContentBlock::Text { text } => estimate_tokens(text),
-            // Vision token cost is roughly flat per image; counting the base64 string would
-            // overestimate by orders of magnitude. A PDF costs this once per rendered page.
-            ContentBlock::Image { .. } => 1_500,
-            other => estimate_tokens(&serde_json::to_string(other).unwrap_or_default()),
-        })
-        .sum::<u32>()
+    MESSAGE_TOKENS + m.blocks.iter().map(block_tokens).sum::<u32>()
+}
+
+/// Cuts a tool result to its gist, for a turn old enough to give up room.
+fn shorten_result(b: &mut ContentBlock) {
+    if let ContentBlock::ToolResult { content, .. } = b {
+        *content = super::tools::cap_result_with(std::mem::take(content), SHORT_RESULT_CHARS);
+    }
+}
+
+/// What `shorten_result` saves on a tool result that costs `full` tokens; 0 for a short one.
+fn result_savings(b: &ContentBlock, full: u32) -> u32 {
+    // The estimate covers the whole block, so one this small has no text over the limit.
+    if full <= SHORT_RESULT_CHARS as u32 / 3 {
+        return 0;
+    }
+    let mut short = b.clone();
+    shorten_result(&mut short);
+    full.saturating_sub(block_tokens(&short))
 }
 
 #[derive(Debug, Clone)]
@@ -1065,13 +1104,17 @@ pub struct CompiledContext {
     /// Number of oldest messages dropped to fit the budget (0 = nothing trimmed).
     pub trimmed_messages: usize,
     pub estimated_input_tokens: u32,
+    /// The form each message of the history was sent in.
+    #[cfg(test)]
+    pub(crate) plan: compaction::Plan,
 }
 
-/// Keeps the most recent messages that fit, never splitting the final user turn or a tool
-/// turn's call/result steps. Dropping the oldest turns is a disclosed, lossy fallback;
-/// summarization checkpoints arrive later. Images are capped per request too
-/// (`ImageBudget`): the newest turns keep theirs, older ones get placeholders. User
-/// messages get their send-time stamp from `env` (counted in the budget, never stored).
+/// Builds a turn's first request. The history goes out as it was sent before, plus what is
+/// new, until it outgrows the window or the image allowance; `compaction` decides what is
+/// reduced or dropped then. The last user message is always kept, and a turn's call/result
+/// steps are never split. Dropping turns is a disclosed, lossy fallback; summarization
+/// checkpoints arrive later. User messages get their send-time stamp from `env` (counted in
+/// the budget, never stored).
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     model: &str,
@@ -1086,15 +1129,10 @@ pub fn compile(
 ) -> CompiledContext {
     let window = context_window.unwrap_or(DEFAULT_CONTEXT_TOKENS);
     let system = system_for(profile, &tools.prompt, &env.prompt);
-    let budget = ((window as f32) * (1.0 - OUTPUT_RESERVE)) as u32;
-    let mut used = estimate_tokens(&system) + tools.definition_tokens + 8;
-
-    // Each stored message expands to a group of provider messages; groups trim atomically so
-    // an assistant's tool calls never survive without their results.
-    let mut kept_groups: Vec<Vec<Message>> = Vec::new();
-    let mut processed = 0usize;
-    let mut images = ImageBudget::default();
-    for (i, m) in history.iter().enumerate().rev() {
+    let system_tokens = u64::from(estimate_tokens(&system));
+    let overhead = |definitions: u32| system_tokens + u64::from(definitions) + 8;
+    let render = |i: usize, mut images: ImageBudget| {
+        let m = &history[i];
         let mut rendered = render_turn_within(
             m,
             contents,
@@ -1102,53 +1140,117 @@ pub fn compile(
             &tools.input_paths,
             &mut images,
         );
-        // Drop messages that render to nothing (e.g. an assistant turn that contains only
-        // reasoning after Thinking blocks are excluded) — empty content confuses providers.
-        if rendered.is_empty() {
-            processed += 1;
-            continue;
+        if let (Role::User, Some(first), Some(Some(stamp))) =
+            (m.role, rendered.first_mut(), env.stamps.get(i))
+        {
+            stamp_message(first, stamp);
         }
-        if let (Role::User, Some(Some(stamp))) = (m.role, env.stamps.get(i)) {
-            stamp_message(&mut rendered[0], stamp);
+        rendered
+    };
+
+    // Each stored message expands to a group of provider messages, kept or dropped whole so
+    // an assistant's tool calls never survive without their results. One that renders to
+    // nothing (e.g. an assistant turn of only reasoning, once Thinking blocks are excluded)
+    // is an empty group: empty content confuses providers.
+    let mut groups: Vec<Vec<Message>> = Vec::with_capacity(history.len());
+    let mut costs: Vec<MessageCost> = Vec::with_capacity(history.len());
+    // Which of each message's tool results shortening helps, in order. Kept from costing
+    // them, which serializes each one.
+    let mut long_results: Vec<Vec<bool>> = Vec::with_capacity(history.len());
+    for (i, m) in history.iter().enumerate() {
+        let group = render(i, ImageBudget::default());
+        let mut long = Vec::new();
+        let mut cost = MessageCost {
+            starts_turn: m.role == Role::User && !group.is_empty(),
+            overhead: overhead(
+                tools
+                    .definition_tokens_at
+                    .get(i)
+                    .copied()
+                    .unwrap_or(tools.definition_tokens),
+            ),
+            tokens: group.len() as u64 * u64::from(MESSAGE_TOKENS),
+            ..MessageCost::default()
+        };
+        for b in group.iter().flat_map(|m| &m.blocks) {
+            let full = block_tokens(b);
+            cost.tokens += u64::from(full);
+            match b {
+                ContentBlock::ToolResult { .. } => {
+                    let savings = result_savings(b, full);
+                    cost.result_savings += u64::from(savings);
+                    long.push(savings > 0);
+                }
+                ContentBlock::Image { data, .. } => {
+                    cost.images += 1;
+                    cost.image_bytes += data.len() as u64;
+                }
+                _ => {}
+            }
         }
-        let cost: u32 = rendered.iter().map(message_tokens).sum();
-        if used + cost > budget && !kept_groups.is_empty() {
-            break;
+        if cost.images > 0 {
+            let without: u64 = render(i, ImageBudget::none())
+                .iter()
+                .map(|m| u64::from(message_tokens(m)))
+                .sum();
+            cost.image_savings = cost.tokens.saturating_sub(without);
         }
-        used += cost;
-        kept_groups.push(rendered);
-        processed += 1;
+        groups.push(group);
+        costs.push(cost);
+        long_results.push(long);
     }
-    kept_groups.reverse();
-    // Never start the kept window with an assistant or tool turn: providers expect
-    // user-first ordering.
-    while kept_groups
-        .first()
-        .and_then(|g| g.first())
-        .is_some_and(|m| matches!(m.role, Role::Assistant | Role::Tool))
-    {
-        kept_groups.remove(0);
+    // A share of the window is kept free for the reply.
+    let plan = compaction::plan(
+        &costs,
+        &Limits {
+            tokens: u64::from(window - window / OUTPUT_RESERVE),
+            images: u64::from(MAX_REQUEST_IMAGES),
+            image_bytes: MAX_REQUEST_IMAGE_BYTES as u64,
+        },
+    );
+
+    // Only messages dropped for budget count as "trimmed"; empty ones, and any before the
+    // first user message, were never sent, so they don't trigger a false notice.
+    let trimmed = (0..plan.first_kept)
+        .skip_while(|&i| !costs[i].starts_turn)
+        .filter(|&i| !groups[i].is_empty())
+        .count();
+    let mut messages = Vec::new();
+    for (i, mut group) in groups.into_iter().enumerate().skip(plan.first_kept) {
+        if i < plan.no_images_before && costs[i].images > 0 {
+            group = render(i, ImageBudget::none());
+        }
+        if i < plan.short_results_before {
+            group
+                .iter_mut()
+                .flat_map(|m| &mut m.blocks)
+                .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                .zip(&long_results[i])
+                .filter(|(_, long)| **long)
+                .for_each(|(b, _)| shorten_result(b));
+        }
+        messages.extend(group);
     }
-    // Only messages dropped for budget count as "trimmed"; empty-rendered ones were skipped,
-    // not trimmed, so they don't trigger a false notice.
-    let trimmed = history.len() - processed;
+    let estimated = overhead(tools.definition_tokens) + plan.tokens;
     // The reserve assumes a quarter of the window is available for output; a model whose
     // real output cap is smaller must not get a `max_tokens` the server rejects.
-    let max_output = ((window as f32) * OUTPUT_RESERVE) as u32;
+    let max_output = window / OUTPUT_RESERVE;
     let cap = output_cap.unwrap_or(u32::MAX);
 
     CompiledContext {
         request: CompletionRequest {
             model: model.to_owned(),
             system: Some(system),
-            messages: kept_groups.into_iter().flatten().collect(),
+            messages,
             // Floor sized for reasoning models, which burn output tokens thinking before
             // the answer starts; 256 tokens was far too small for them.
             max_output_tokens: Some(max_output.max(4096).min(cap)),
             tools: Vec::new(),
         },
         trimmed_messages: trimmed,
-        estimated_input_tokens: used,
+        estimated_input_tokens: u32::try_from(estimated).unwrap_or(u32::MAX),
+        #[cfg(test)]
+        plan,
     }
 }
 
@@ -2349,9 +2451,10 @@ mod tests {
     }
 
     /// Heavy PDFs across turns must not push a chat past provider request limits for
-    /// good: the newest turn keeps its pages, older turns degrade to placeholders.
+    /// good: the newest turn keeps its pages, and the oldest ones make room for it, with
+    /// some to spare so the next PDF doesn't rewrite the chat again.
     #[test]
-    fn compile_spends_the_image_budget_on_the_newest_turns_first() {
+    fn the_oldest_images_make_room_for_new_ones() {
         let mut contents = HashMap::new();
         let mut history = Vec::new();
         for turn in 0..6 {
@@ -2364,25 +2467,106 @@ mod tests {
             history.push(Message::text(Role::Assistant, "ok"));
         }
         history.pop();
-        let c = compile(
-            "m",
-            &history,
-            Some(10_000_000),
-            None,
-            &contents,
-            true,
-            &no_tools(),
-            &PromptProfile::Default,
-            &EnvContext::default(),
-        );
-        let per_turn: Vec<usize> = c
-            .request
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::User)
-            .map(image_count)
-            .collect();
-        assert_eq!(per_turn, [0, 20, 20, 20, 20, 20]);
-        assert_eq!(per_turn.iter().sum::<usize>(), MAX_REQUEST_IMAGES as usize);
+        let per_turn = |history: &[Message]| -> Vec<usize> {
+            let c = compile(
+                "m",
+                history,
+                Some(10_000_000),
+                None,
+                &contents,
+                true,
+                &no_tools(),
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            );
+            assert_eq!(c.trimmed_messages, 0);
+            let sent = serde_json::to_string(&c.request.messages).unwrap();
+            assert_eq!(sent.contains(OLD_IMAGE), history.len() > 9);
+            let users = c.request.messages.iter().filter(|m| m.role == Role::User);
+            users.map(image_count).collect()
+        };
+        // Five PDFs are exactly the allowance.
+        assert_eq!(per_turn(&history[..9]), [20; 5]);
+        assert_eq!(per_turn(&history), [0, 0, 0, 20, 20, 20]);
+    }
+
+    /// A tool result goes out in full on later turns too, until the chat needs the room.
+    #[test]
+    fn long_results_are_shortened_only_at_a_trim_point() {
+        let mut history = vec![
+            Message::text(Role::User, "read it"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![tool_call("c", "x__y"), tool_result("c", &"z".repeat(9_000))],
+            },
+            Message::text(Role::User, "and now?"),
+        ];
+        let result_len = |history: &[Message], window: u32| {
+            let c = compile(
+                "m",
+                history,
+                Some(window),
+                None,
+                &HashMap::new(),
+                false,
+                &no_tools(),
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            );
+            assert_eq!(c.trimmed_messages, 0);
+            let used: u32 = c.request.messages.iter().map(message_tokens).sum();
+            let system = estimate_tokens(c.request.system.as_deref().unwrap());
+            assert_eq!(c.estimated_input_tokens, used + system + 8, "as sent");
+            let tool = c.request.messages.iter().find(|m| m.role == Role::Tool);
+            match &tool.expect("the result is kept").blocks[0] {
+                ContentBlock::ToolResult { content, .. } => {
+                    crate::domain::tool_result_text(content).len()
+                }
+                b => panic!("{b:?}"),
+            }
+        };
+        assert_eq!(result_len(&history, 32_000), 9_000);
+        let short = result_len(&history, 4_000);
+        assert!((2_000..2_100).contains(&short), "{short}");
+        // Shortened once, it stays that way.
+        history.extend([
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "thanks"),
+        ]);
+        assert_eq!(result_len(&history, 4_000), short);
+    }
+
+    /// Definitions loaded by a later turn don't move an earlier trim point: each decision
+    /// is replayed with what was offered then.
+    #[test]
+    fn past_decisions_use_the_definitions_offered_then() {
+        let history = turns(9, 1_500);
+        let trimmed = |now: u32, then: Vec<u32>| {
+            let tools = ToolContext {
+                definition_tokens: now,
+                definition_tokens_at: then,
+                ..no_tools()
+            };
+            let c = compile(
+                "m",
+                &history,
+                Some(8_000),
+                None,
+                &HashMap::new(),
+                false,
+                &tools,
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            );
+            (c.trimmed_messages, c.plan)
+        };
+        // Every turn as if it had been over: trimmed again and again on the way here.
+        let (all, everywhere) = trimmed(3_000, Vec::new());
+        let mut then = vec![0; 8];
+        then.push(3_000);
+        let (last, only_now) = trimmed(3_000, then);
+        assert!(all > 0 && last > 0);
+        assert_ne!(everywhere, only_now);
+        assert_eq!(trimmed(0, Vec::new()).0, 0);
     }
 }

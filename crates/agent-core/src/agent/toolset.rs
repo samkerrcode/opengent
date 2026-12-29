@@ -19,6 +19,8 @@ pub(crate) struct Prepared {
     pub prompt: String,
     /// The estimated cost of the definitions.
     pub definition_tokens: u32,
+    /// The same at each message of the history (`RunTools::definition_tokens_at`).
+    pub definition_tokens_at: Vec<u32>,
     /// At least one native file tool is offered.
     pub native: bool,
 }
@@ -46,11 +48,9 @@ pub(crate) fn prepare(
         && resolve_on_demand(&collected.settings, &collected.entries, context_window);
     let mut catalog = Vec::new();
     let mut disabled = collected.disabled;
-    let mut pinned = Vec::new();
     let mut brief = None;
     let mut native_host = None;
     if let Some((host, entries, off, b)) = builtin {
-        pinned.extend(entries.iter().map(|e| e.spec.name.clone()));
         catalog.extend(entries);
         disabled.extend(off);
         brief = Some(b);
@@ -69,9 +69,9 @@ pub(crate) fn prepare(
         history,
         context_window,
     )
-    .with_disabled(disabled)
-    .with_pinned(pinned);
+    .with_disabled(disabled);
     let definition_tokens = tools.definition_tokens();
+    let definition_tokens_at = tools.definition_tokens_at(history);
     let prompt = tools_prompt(&collected.briefs, brief.as_ref(), on_demand);
     let native = brief
         .as_ref()
@@ -81,6 +81,7 @@ pub(crate) fn prepare(
         tools,
         prompt,
         definition_tokens,
+        definition_tokens_at,
         native,
     })
 }

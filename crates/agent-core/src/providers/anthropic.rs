@@ -22,8 +22,9 @@
 //! message — and fail the request when history was edited (trimmed turns, shortened tool
 //! results, a changed tool set). Requests therefore send
 //! `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` so a stale prefix costs
-//! the affected reasoning instead of the turn, and log what was dropped. Making the
-//! compiled history append-only is the lasting fix; it is Phase 6 work.
+//! the affected reasoning instead of the turn, and log what was dropped. Compiled history
+//! is append-only between trim points (`agent::compaction`), so that is rare; the system
+//! prompt and tools can still change mid-chat (#156).
 //!
 //! Thinking is configured per model: Claude 4.6+ and every 5.x model accept
 //! `thinking: {"type": "adaptive"}` (the model decides when and how much to think, and

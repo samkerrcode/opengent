@@ -113,6 +113,12 @@ impl<S: RunSink> RunEmitter<S> {
         self.sink.record(block);
     }
 
+    /// Hands the sink a whole step whose tool calls are about to run (`RunSink::record_step`).
+    pub fn record_step(&mut self, blocks: &[ContentBlock]) {
+        self.flush();
+        self.sink.record_step(blocks);
+    }
+
     fn send_now(&mut self, payload: RunEventPayload) {
         // The terminal event still goes through after a disconnect: the sink chain stores
         // the run's outcome from it (`RunRecorder`), so a run cancelled because nobody was

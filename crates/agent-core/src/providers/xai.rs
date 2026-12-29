@@ -57,7 +57,7 @@ impl XAiConfig {
 }
 
 /// xAI's dialect of the Responses protocol.
-static DIALECT: Dialect = Dialect {
+pub(crate) static DIALECT: Dialect = Dialect {
     kind: ProviderKind::XAi,
     vendor: "xAI",
     family: FAMILY,

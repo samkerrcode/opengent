@@ -2078,6 +2078,64 @@ async fn file_charts_follow_the_preview_data_policy() {
     }
 }
 
+/// A turn starts with exactly what the run before it last sent (#155): several calls in one
+/// response, ids reused from step to step, and a result longer than history used to keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_turn_repeats_the_last_request_before_adding_to_it() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let notes = attach_notes(&h, "a", &"a line of notes\n".repeat(400)).await;
+    let step = tool_calls_sse(&[
+        (
+            "read_file",
+            serde_json::json!({ "path": "inputs/notes.txt" }),
+        ),
+        ("list_files", serde_json::json!({})),
+    ]);
+    let (model, requests) = scripted(&h, vec![step, step, DONE_TEXT, DONE_TEXT]).await;
+    for (prompt, ids) in [("read it", vec![notes]), ("thanks", Vec::new())] {
+        let sink = Collector::default();
+        launch(
+            &h.services,
+            RunParams {
+                attachment_ids: ids,
+                ..params(chat.id, Some(model.clone()), prompt)
+            },
+            sink.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        sink.wait().await;
+        // The chat is free a moment after its last event.
+        while h.services.coordinator.active_run(chat.id).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    let sent: Vec<serde_json::Value> = requests
+        .await
+        .unwrap()
+        .iter()
+        .map(|raw| common::request_json(raw))
+        .collect();
+    let history = |i: usize| sent[i]["messages"].as_array().unwrap();
+    // System, user, then per step one reply with both calls, and their two results.
+    let lengths: Vec<usize> = (0..4).map(|i| history(i).len()).collect();
+    assert_eq!(lengths, [2, 5, 8, 10]);
+    for i in 1..4 {
+        assert_eq!(sent[i - 1]["tools"], sent[i]["tools"]);
+        assert_eq!(
+            history(i - 1)[..],
+            history(i)[..lengths[i - 1]],
+            "request {i}"
+        );
+    }
+    assert!(history(3)[3]["content"].as_str().unwrap().len() > 6_000);
+}
+
 /// `show_chart` was `create_chart` in 0.3: a chat that called it still replays to the
 /// provider as stored, and its chart is still found from the stored result.
 #[tokio::test(flavor = "multi_thread")]

@@ -464,6 +464,7 @@ pub async fn launch<S: RunSink>(
                 tool_ctx.input_paths = host.place_inputs().await;
             }
             tool_ctx.definition_tokens = prepared.definition_tokens;
+            tool_ctx.definition_tokens_at = prepared.definition_tokens_at;
             tool_ctx.prompt = prepared.prompt;
             run_tools = Some(prepared.tools);
         }
