@@ -436,12 +436,13 @@ async fn run_interactions(
         let end = match send_checked(req, &config.base_url, config.idle_timeout).await {
             Ok(resp) => {
                 match pump_sse(resp, config.idle_timeout, &cancel, tx, |ev, out| {
-                    state.handle(ev, out)
+                    state.handle(ev, out)?;
+                    Ok(state.status.is_some())
                 })
                 .await
                 {
                     Ok(StreamEnd::Abandoned) => return Ok(()),
-                    Ok(StreamEnd::Eof) => state.end_of_stream()?,
+                    Ok(StreamEnd::Complete | StreamEnd::Eof) => state.end_of_stream()?,
                     // The server's own `error` event is a verdict, not a dropped connection.
                     Err(e) if state.failed => return Err(e),
                     // Idle timeout / transport error mid-stream: resume like a dropped connection.
@@ -797,7 +798,8 @@ impl StreamState {
         self.last_event_id = None;
     }
 
-    /// The connection closed: either a terminal outcome or a signal to recover.
+    /// The interaction completed or the connection closed: either a terminal outcome or a
+    /// signal to recover.
     fn end_of_stream(&mut self) -> Result<End> {
         let Some(status) = self.status.take() else {
             return Ok(End::Resume);

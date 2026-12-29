@@ -448,7 +448,8 @@ impl ModelProvider for AnthropicProvider {
             let resp = send_checked(req, &config.base_url, config.idle_timeout).await?;
             let mut state = StreamState::default();
             let end = pump_sse(resp, config.idle_timeout, &cancel, &tx, |ev, out| {
-                state.handle(ev, out)
+                state.handle(ev, out)?;
+                Ok(state.finished)
             })
             .await?;
             if end == StreamEnd::Eof && !state.finished {

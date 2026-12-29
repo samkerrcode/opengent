@@ -106,6 +106,44 @@ pub async fn serve_partial(response: &'static str, drop: bool) -> String {
     origin
 }
 
+/// Reads one request, sends `body` (200 OK) and then only keep-alive comments, never closing
+/// the connection itself. Returns the origin, and a receiver that resolves once the client has
+/// hung up.
+pub async fn serve_open(body: &'static [u8]) -> (String, oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (closed_tx, closed) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut req = Vec::new();
+        while !request_complete(&req) {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let _ = sock.write_all(head.as_bytes()).await;
+        let _ = sock.write_all(body).await;
+        while sock.write_all(b": keep-alive\n\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = closed_tx.send(());
+    });
+    (origin, closed)
+}
+
+/// Collects a reply from `serve_open`, which must end although the connection doesn't.
+pub async fn collect_open(provider: &dyn ModelProvider, request: &CompletionRequest) -> Collected {
+    let c = tokio::time::timeout(Duration::from_secs(20), collect(provider, request))
+        .await
+        .expect("waited for the server to close the connection");
+    assert_eq!(c.err, None);
+    assert!(c.done.is_some());
+    c
+}
+
 /// Reads one request, then answers with `body` (200 OK) once `delay` has passed; with no
 /// `delay` it holds the connection open and never answers. Returns the origin, and a receiver
 /// that resolves once the whole request has been read.

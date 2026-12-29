@@ -469,7 +469,9 @@ const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nC
 #[tokio::test]
 async fn a_reply_that_goes_silent_fails_after_the_idle_timeout() {
     let origin = common::serve_partial(CUT_SHORT, false).await;
-    let c = collect(&impatient(&origin, Duration::from_millis(300))).await;
+    let provider = impatient(&origin, Duration::from_millis(300));
+    let c = tokio::time::timeout(Duration::from_secs(20), collect(&provider)).await;
+    let c = c.expect("waited without end");
     assert_eq!(c.text, "Hel");
     let err = c.err.unwrap();
     assert!(err.contains("no data from provider for 300ms"), "{err}");
@@ -507,4 +509,33 @@ async fn a_model_listing_that_stalls_gives_up() {
     let provider = impatient(&origin, Duration::from_millis(100));
     let listing = tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await;
     assert!(listing.expect("waited without end").is_err());
+}
+
+/// The reply ends with `[DONE]`, not with the connection, and keeps the usage sent before it.
+#[tokio::test]
+async fn a_finished_reply_ends_while_the_connection_stays_open() {
+    let (origin, _closed) = common::serve_open(OK_BODY).await;
+    let provider = impatient(&origin, Duration::from_secs(30));
+    let c = common::collect_open(&provider, &request()).await;
+    assert_eq!(c.text, "Hello → 世界");
+    assert_eq!(c.usage.unwrap().output_tokens, Some(5));
+}
+
+/// Keep-alives alone would hold the connection open for as long as the server sends them.
+#[tokio::test]
+async fn dropping_the_receiver_closes_the_connection() {
+    let (origin, closed) = common::serve_open(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+    )
+    .await;
+    let provider = impatient(&origin, Duration::from_secs(30));
+    let mut rx = provider
+        .stream(&request(), CancellationToken::new())
+        .unwrap();
+    assert!(matches!(rx.recv().await, Some(ProviderEvent::TextDelta(_))));
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(20), closed)
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
 }

@@ -29,8 +29,9 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Model listings can be large (aggregators list hundreds of models) but not unbounded.
 pub const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
-/// Spawns a provider stream task. The task stops as soon as `cancel` fires; an `Err` from
-/// `fut` is delivered to the consumer as `ProviderEvent::Error`.
+/// Spawns a provider stream task. The task stops as soon as `cancel` fires or the consumer
+/// drops its receiver (a server that only sends keep-alives would otherwise hold it open for
+/// good); an `Err` from `fut` is delivered to the consumer as `ProviderEvent::Error`.
 pub fn spawn_stream<F>(tx: mpsc::Sender<ProviderEvent>, cancel: CancellationToken, fut: F)
 where
     F: Future<Output = Result<()>> + Send + 'static,
@@ -38,6 +39,7 @@ where
     tokio::spawn(async move {
         let result = tokio::select! {
             _ = cancel.cancelled() => return,
+            _ = tx.closed() => return,
             r = fut => r,
         };
         if let Err(e) = result {
@@ -120,6 +122,8 @@ pub async fn read_json(resp: reqwest::Response, what: &str) -> Result<Value> {
 /// How an SSE pump ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamEnd {
+    /// The adapter saw the reply's last event; the body may still be open.
+    Complete,
     /// The server closed the body; the adapter decides whether that was a clean finish.
     Eof,
     /// Cancelled, or the consumer dropped its receiver: stop without emitting anything.
@@ -129,6 +133,8 @@ pub enum StreamEnd {
 /// Drives an SSE response: enforces the idle timeout, honours cancellation, feeds the
 /// incremental parser, and forwards whatever `handle` pushes into its output buffer (in
 /// order, with backpressure). `handle` is synchronous so adapters stay plain state machines.
+/// It returns whether the reply is complete: that ends the pump, because a server may keep
+/// the connection open after the last event.
 pub async fn pump_sse<F>(
     mut resp: reqwest::Response,
     idle_timeout: Duration,
@@ -137,7 +143,7 @@ pub async fn pump_sse<F>(
     mut handle: F,
 ) -> Result<StreamEnd>
 where
-    F: FnMut(SseEvent, &mut Vec<ProviderEvent>) -> Result<()>,
+    F: FnMut(SseEvent, &mut Vec<ProviderEvent>) -> Result<bool>,
 {
     let mut parser = SseParser::new();
     let mut out = Vec::new();
@@ -155,11 +161,14 @@ where
             .feed(&chunk)
             .map_err(|e| Error::Provider(e.to_string()))?
         {
-            handle(ev, &mut out)?;
+            let complete = handle(ev, &mut out)?;
             for e in out.drain(..) {
                 if tx.send(e).await.is_err() {
                     return Ok(StreamEnd::Abandoned);
                 }
+            }
+            if complete {
+                return Ok(StreamEnd::Complete);
             }
         }
     }

@@ -68,6 +68,8 @@ under *Unreleased*.
   OpenAI-compatible servers, 12 to 15 on the others) while the model is still writing, which
   mostly hit slow local models. Only silence ends a reply now, and when a connection breaks
   the error says why instead of just "error decoding response body" (#285).
+- **Providers**: a reply from an OpenAI-compatible server or Gemini ends when the provider
+  says it is complete, even if the server leaves the connection open (#285).
 
 ## 0.5.1 — 2026-12-28
 

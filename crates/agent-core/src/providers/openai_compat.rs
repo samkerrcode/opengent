@@ -661,10 +661,10 @@ async fn run_stream(
     let end = pump_sse(resp, config.idle_timeout, &cancel, tx, |ev, out| {
         if ev.data.trim() == "[DONE]" {
             saw_done = true;
-            return Ok(());
+            return Ok(true);
         }
         let Ok(parsed) = serde_json::from_str::<Chunk>(&ev.data) else {
-            return Ok(()); // tolerate keep-alive / vendor extensions we don't model
+            return Ok(false); // tolerate keep-alive / vendor extensions we don't model
         };
         if let Some(err) = parsed.error {
             return Err(Error::Provider(
@@ -700,7 +700,7 @@ async fn run_stream(
                 cache_write_tokens: None,
             });
         }
-        Ok(())
+        Ok(false)
     })
     .await?;
     if end == StreamEnd::Abandoned {

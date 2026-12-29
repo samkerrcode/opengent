@@ -373,3 +373,13 @@ async fn a_long_reply_is_not_cut_off_while_data_arrives() {
         "too fast to prove anything"
     );
 }
+
+/// The reply ends with its last event, not with the connection.
+#[tokio::test]
+async fn a_finished_reply_ends_while_the_connection_stays_open() {
+    let (origin, _closed) = common::serve_open(TEXT_BODY).await;
+    let config = GeminiConfig::new("t", format!("{}/v1", origin));
+    let provider = GeminiProvider::new(config, agent_core::http::client().unwrap());
+    let c = common::collect_open(&provider, &request()).await;
+    assert!(c.usage.is_some());
+}
