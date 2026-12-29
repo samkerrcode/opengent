@@ -228,10 +228,11 @@ async fn anthropic_lists_models_and_completes_a_tool_round_trip() {
     .await;
 }
 
-/// A second turn reads the first one's prompt from the cache, and the first one's thinking is
-/// replayed without being dropped. Same variables as the test above; the default model binds
-/// thinking to the conversation. Sends the second request itself, because the adapter only
-/// logs what was dropped; both ways of marking the conversation are tried.
+/// A second turn reads the first one's conversation from the cache, not just the system prompt,
+/// and the first one's thinking is replayed without being dropped. Same variables as the test
+/// above; the default model binds thinking to the conversation. Sends the second request itself,
+/// because the adapter only logs what was dropped. Each way of marking the conversation gets a
+/// session of its own, so neither can read what the other wrote.
 #[tokio::test]
 #[ignore = "requires an Anthropic API key"]
 async fn anthropic_caches_the_prompt_and_keeps_replayed_thinking() {
@@ -250,39 +251,44 @@ async fn anthropic_caches_the_prompt_and_keeps_replayed_thinking() {
     config.api_key = Some(key.clone());
     let provider = AnthropicProvider::new(config, http.clone());
 
-    // Longer than any model's minimum, and new in every run, so the first turn never reads.
-    let run = uuid::Uuid::new_v4();
-    let rules: String = (0..600)
+    let rules: String = (0..200)
         .map(|n| format!("Rule {n}: answer question {n} briefly and correctly.\n"))
         .collect();
-    let mut request = CompletionRequest {
-        model,
-        system: Some(format!("Session {run}.\n{rules}")),
-        messages: vec![Message::text(
-            Role::User,
-            "Think it through step by step: how many primes are there between 100 and 200, \
-             and what is their sum?",
-        )],
-        max_output_tokens: Some(16_000),
-        tools: Vec::new(),
-    };
-    let (blocks, done) = stream_blocks(&provider, &request).await;
-    assert_eq!(done, Some(StopReason::EndTurn));
-    assert!(
-        blocks
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ProviderOpaque { .. })),
-        "the model didn't think, so there is nothing to replay: {blocks:?}"
-    );
-    request.messages.push(Message {
-        role: Role::Assistant,
-        blocks,
-    });
-    request
-        .messages
-        .push(Message::text(Role::User, "And between 200 and 210?"));
+    // Over twice the system prompt, so reading only that is far less than half of the prompt.
+    let numbers: String = (0..6_000).map(|n| format!("{n},")).collect();
 
     for automatic in [true, false] {
+        // New every time, so the first turn never reads.
+        let session = uuid::Uuid::new_v4();
+        let mut request = CompletionRequest {
+            model: model.clone(),
+            system: Some(format!("Session {session}.\n{rules}")),
+            messages: vec![Message::text(
+                Role::User,
+                format!(
+                    "Ignore this list: {numbers}\n\nThink it through step by step: how many primes \
+                     are there between 100 and 200, and what is their sum?"
+                ),
+            )],
+            max_output_tokens: Some(16_000),
+            tools: Vec::new(),
+        };
+        let (blocks, done) = stream_blocks(&provider, &request).await;
+        assert_eq!(done, Some(StopReason::EndTurn));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ProviderOpaque { .. })),
+            "the model didn't think, so there is nothing to replay: {blocks:?}"
+        );
+        request.messages.push(Message {
+            role: Role::Assistant,
+            blocks,
+        });
+        request
+            .messages
+            .push(Message::text(Role::User, "And between 200 and 210?"));
+
         let body = AnthropicProvider::build_body(&request, automatic);
         let response = http
             .post(format!("{base_url}/messages"))
@@ -303,9 +309,15 @@ async fn anthropic_caches_the_prompt_and_keeps_replayed_thinking() {
             .find(|v| v["type"] == "message_start")
             .expect("message_start");
         let message = &start["message"];
-        eprintln!("automatic {automatic}: {}", message["usage"]);
-        let read = message["usage"]["cache_read_input_tokens"].as_u64();
-        assert!(read > Some(0), "nothing read: {}", message["usage"]);
+        let usage = &message["usage"];
+        eprintln!("automatic {automatic}: {usage}");
+        let count = |field: &str| usage[field].as_u64().unwrap_or(0);
+        let read = count("cache_read_input_tokens");
+        let prompt = read + count("cache_creation_input_tokens") + count("input_tokens");
+        assert!(
+            read > prompt / 2,
+            "automatic {automatic}: the conversation wasn't read from the cache: {usage}"
+        );
         assert_eq!(
             message["input_transformations"],
             serde_json::json!([]),

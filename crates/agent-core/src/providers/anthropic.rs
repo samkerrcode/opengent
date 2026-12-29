@@ -1005,7 +1005,6 @@ mod tests {
 
     #[test]
     fn cache_breakpoints_cover_the_system_prompt_and_the_conversation() {
-        let thinking = json!({ "type": "thinking", "thinking": "", "signature": "s" });
         let mut messages = Vec::new();
         for n in 0..12 {
             messages.push(Message::text(Role::User, format!("question {n}")));
@@ -1036,27 +1035,91 @@ mod tests {
         assert_eq!(explicit["system"], automatic["system"]);
         assert_eq!(explicit["tools"], automatic["tools"]);
 
-        // Thinking can't carry a marker: the block before it does.
-        let req = request(vec![
-            Message::text(Role::User, "hi"),
-            Message {
-                role: Role::Assistant,
-                blocks: vec![opaque(thinking)],
-            },
-        ]);
-        assert_eq!(
-            breakpoints(&AnthropicProvider::build_body(&req, false), ""),
-            [
-                "/messages/0/content/0/cache_control",
-                "/system/0/cache_control"
-            ]
-        );
-
         let mut req = request(vec![Message::text(Role::User, "hi")]);
         req.system = None;
         let body = AnthropicProvider::build_body(&req, true);
         assert!(body.get("system").is_none());
         assert_eq!(breakpoints(&body, ""), ["/cache_control"]);
+    }
+
+    /// Where a request that can't use the top-level field marks the end of the conversation.
+    #[test]
+    fn explicit_breakpoint_goes_on_the_last_block_that_can_carry_one() {
+        let message = |role, blocks| Message { role, blocks };
+        let result = |id: &str| ContentBlock::ToolResult {
+            call_id: id.into(),
+            content: json!("ok"),
+            is_error: false,
+            status: None,
+        };
+        let thinking = || opaque(json!({ "type": "thinking", "thinking": "", "signature": "s" }));
+        let redacted = || opaque(json!({ "type": "redacted_thinking", "data": "enc" }));
+        let user = |text: &str| Message::text(Role::User, text);
+
+        for (case, messages, expected) in [
+            (
+                "parallel tool results",
+                vec![
+                    user("hi"),
+                    message(
+                        Role::Assistant,
+                        vec![
+                            call("c1", "fs__read", json!({})),
+                            call("c2", "fs__read", json!({})),
+                        ],
+                    ),
+                    message(Role::Tool, vec![result("c1"), result("c2")]),
+                ],
+                Some("/messages/2/content/1/cache_control"),
+            ),
+            (
+                "only an image",
+                vec![message(
+                    Role::User,
+                    vec![ContentBlock::Image {
+                        mime: "image/png".into(),
+                        data: "aGk=".into(),
+                    }],
+                )],
+                Some("/messages/0/content/0/cache_control"),
+            ),
+            (
+                "thinking after text",
+                vec![
+                    user("hi"),
+                    message(
+                        Role::Assistant,
+                        vec![
+                            ContentBlock::Text { text: "a".into() },
+                            thinking(),
+                            redacted(),
+                        ],
+                    ),
+                ],
+                Some("/messages/1/content/0/cache_control"),
+            ),
+            (
+                "a last message of only thinking",
+                vec![user("hi"), message(Role::Assistant, vec![thinking()])],
+                Some("/messages/0/content/0/cache_control"),
+            ),
+            (
+                "nothing but thinking",
+                vec![message(Role::Assistant, vec![thinking(), redacted()])],
+                None,
+            ),
+            (
+                "user messages merged into one",
+                vec![user("one"), user("two"), user("three")],
+                Some("/messages/0/content/2/cache_control"),
+            ),
+        ] {
+            let mut req = request(messages);
+            req.system = None;
+            let body = AnthropicProvider::build_body(&req, false);
+            let expected: Vec<&str> = expected.into_iter().collect();
+            assert_eq!(breakpoints(&body, ""), expected, "{case}");
+        }
     }
 
     #[test]

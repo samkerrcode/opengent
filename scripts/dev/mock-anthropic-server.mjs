@@ -97,6 +97,10 @@ const CACHE_LOOKBACK = 20;
 const MAX_BREAKPOINTS = 4;
 /** Hash of a cached prompt prefix -> when it expires. */
 const cache = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [hash, expires] of cache) if (expires <= now) cache.delete(hash);
+}, 60_000).unref();
 
 /** The `usage` input counts for a request, or `{ error }`. Reads and writes the cache. */
 function cacheUsage(key, body) {
