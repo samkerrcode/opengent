@@ -622,6 +622,10 @@ fn run_command(
     let sandbox = inner.native.sandbox();
     let wanted = sandbox.enforced() && inner.native.network_wanted(settings);
     let network = wanted && inner.native.commands_network(settings);
+    // That can have waited seconds for the check, which goes on for whoever needs it next.
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     let gate = network.then(|| inner.network.command_gate()).flatten();
     let local_ports = gate.as_ref().map(|g| g.local_ports()).unwrap_or_default();
     let proxy = match gate {

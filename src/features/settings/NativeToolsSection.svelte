@@ -46,6 +46,8 @@
   // they could also look up names, the user allowed that.
   const networkMode = $derived(networkState(nativeStore.status, native));
   const networkUsable = $derived(!!sandbox?.network && networkMode !== "lookups");
+  // Only while there's no answer: a command may have had the network checked since.
+  const checkError = $derived(sandbox?.network_pending ? nativeStore.networkCheckError : null);
 
   // Always fresh: the sandbox's status can change while the app runs (a failed check passes).
   onMount(() => {
@@ -192,16 +194,21 @@
       {/if}
       <SettingRow
         label="Network"
-        description={sandbox.network_pending
-          ? "Checking whether this computer's sandbox can keep commands to the allowed domains…"
-          : !sandbox.network
-            ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
-            : !networkUsable
-              ? "Off until you allow network for commands above."
-              : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
-        error={networkError}
+        description={checkError
+          ? "Not known yet whether this computer's sandbox can keep commands to the allowed domains. No command has network until that has been checked."
+          : sandbox.network_pending
+            ? "Checking whether this computer's sandbox can keep commands to the allowed domains…"
+            : !sandbox.network
+              ? "Not available on this computer: its sandbox can't keep commands to the allowed domains, so commands have no network."
+              : !networkUsable
+                ? "Off until you allow network for commands above."
+                : `Sandboxed commands reach the network only through the app's proxy, which lets a request through only to an allowed domain.${sandbox.network_resolves_names ? " They can still look up any domain name." : ""} With Ask, a chat asks you about any other domain while the command waits; scheduled agents and runs nobody watches refuse it.`}
+        error={checkError ? `The check didn't finish: ${checkError}` : networkError}
         controlId="native-network"
       >
+        {#if checkError}
+          <button class="btn-outline btn-sm" onclick={() => void nativeStore.checkNetwork()}>Try again</button>
+        {/if}
         <select
           id="native-network"
           value={networkUsable || networkMode === "pending" ? native.network : "off"}

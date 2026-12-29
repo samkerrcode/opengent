@@ -1051,6 +1051,11 @@ struct FakeSandbox {
     network: bool,
     checks: AtomicUsize,
     proxied: Mutex<Vec<bool>>,
+    /// Makes the check wait: it sends on the first, then waits for the second.
+    hold: Option<(
+        std::sync::mpsc::Sender<()>,
+        Mutex<std::sync::mpsc::Receiver<()>>,
+    )>,
 }
 
 impl SandboxBackend for FakeSandbox {
@@ -1067,8 +1072,76 @@ impl SandboxBackend for FakeSandbox {
     }
     fn probe_network(&self) -> bool {
         self.checks.fetch_add(1, Ordering::SeqCst);
+        if let Some((started, go_on)) = &self.hold {
+            started.send(()).unwrap();
+            go_on.lock().unwrap().recv().unwrap();
+        }
         self.network
     }
+}
+
+/// Stop while the first networked command waits for the check: the run ends at once, the
+/// command never starts, and the check's result is kept for the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_during_the_network_check_never_starts_the_command() {
+    let (started, has_started) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let backend = Arc::new(FakeSandbox {
+        network: true,
+        checks: AtomicUsize::new(0),
+        proxied: Mutex::default(),
+        hold: Some((started, Mutex::new(wait))),
+    });
+    let h = harness_with(Sandbox::with_backend(backend.clone()));
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "run_command": "always_allow" }
+        } }))
+        .unwrap();
+    h.services.settings.set_name_lookups(true).unwrap();
+    let db = h.services.db.clone();
+
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _requests) = scripted(&h, vec![RUN_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let run = launch(
+        &h.services,
+        params(chat.id, Some(model), "go"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    tokio::task::spawn_blocking(move || has_started.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .expect("the command has the network checked");
+    assert!(h.services.coordinator.cancel(run.run_id));
+    // Before the check is let go on: stopping doesn't wait for it.
+    let stopped = tokio::time::timeout(Duration::from_secs(30), sink.wait()).await;
+    go_on.send(()).unwrap();
+    assert!(stopped.is_ok(), "stopping waited for the check");
+
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, _requests) = scripted(&h, vec![RUN_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "go"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+    assert_eq!(backend.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *backend.proxied.lock().unwrap(),
+        [true],
+        "only the second command started"
+    );
 }
 
 /// The sandbox's network check waits for the first command that may use the network (#169):
@@ -1101,6 +1174,7 @@ async fn the_first_networked_command_runs_the_network_check() {
             network: works,
             checks: AtomicUsize::new(0),
             proxied: Mutex::default(),
+            hold: None,
         });
         let h = harness_with(Sandbox::with_backend(backend.clone()));
         let checks = || backend.checks.load(Ordering::SeqCst);
@@ -1164,6 +1238,12 @@ async fn the_first_networked_command_runs_the_network_check() {
 async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
     let h = harness();
     let system = a_sandboxed_command_is_confined(&h, "Operation not permitted").await;
+    // The prompt gives the proxy's rules before the check too, so it doesn't show this.
+    assert_eq!(
+        h.services.native.sandbox().network_checked(),
+        Some(true),
+        "the sandbox's network check failed on this computer"
+    );
     assert_asks_for_every_domain(&system);
 }
 

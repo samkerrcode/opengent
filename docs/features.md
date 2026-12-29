@@ -1245,7 +1245,8 @@ open *Settings → Native tools*, where *Network* says it's checking until it's 
 command waits for the check (its time limit hasn't started yet), and the result holds until
 the app quits. No command has network before the check has passed. If it fails, commands run
 without network, *Network* in Settings says it isn't available, each command's result tells
-the model, and the reason is logged. If commands never use the network, nothing is checked.
+the model, and the reason is logged. If the check itself breaks off, Settings shows the error
+and **Try again**, and the next command that may use the network also starts it again. If commands never use the network, nothing is checked.
 
 A command's result tells the model which domains it reached and which were refused and
 why, and the model is told up front which domains are allowed and whether you'll be asked,

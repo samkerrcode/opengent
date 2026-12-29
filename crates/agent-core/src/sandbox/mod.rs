@@ -564,6 +564,7 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -858,6 +859,65 @@ mod tests {
         fn confine(&self, launch: Launch, _policy: &SandboxPolicy) -> Result<Confined, String> {
             *self.seen.lock().unwrap() = Some(launch);
             Ok(Confined::Launch(test_launch("echo confined")))
+        }
+    }
+
+    /// Its network check says when it starts, then waits to be let go on.
+    struct SlowNetwork {
+        checks: AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        go_on: Mutex<std::sync::mpsc::Receiver<()>>,
+        result: bool,
+    }
+
+    impl SandboxBackend for SlowNetwork {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn probe(&self) -> Probe {
+            Probe::Enforced
+        }
+        fn probe_network(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.started.send(()).unwrap();
+            self.go_on.lock().unwrap().recv().unwrap();
+            self.result
+        }
+        fn confine(&self, _: Launch, _: &SandboxPolicy) -> Result<Confined, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    /// Commands and Settings may need the network at once: they share one check, and the
+    /// status doesn't wait for it but says it's pending.
+    #[test]
+    fn callers_share_one_network_check_and_the_status_does_not_wait() {
+        for result in [true, false] {
+            let (started, has_started) = std::sync::mpsc::channel();
+            let (go_on, wait) = std::sync::mpsc::channel();
+            let backend = Arc::new(SlowNetwork {
+                checks: AtomicUsize::new(0),
+                started,
+                go_on: Mutex::new(wait),
+                result,
+            });
+            let sandbox = Sandbox::with_backend(backend.clone());
+            std::thread::scope(|s| {
+                let callers = [(); 2].map(|()| s.spawn(|| sandbox.network_available()));
+                has_started.recv().unwrap();
+                let status = sandbox.status();
+                // Let go before asserting: a panic here would wait for the callers forever.
+                go_on.send(()).unwrap();
+                // Lets a second check, if there is one, end as well.
+                drop(go_on);
+                assert!(status.network_pending && !status.network);
+                for caller in callers {
+                    assert_eq!(caller.join().unwrap(), result);
+                }
+            });
+            assert_eq!(backend.checks.load(Ordering::SeqCst), 1);
+            let status = sandbox.status();
+            assert!(!status.network_pending && status.network == result);
         }
     }
 
