@@ -73,6 +73,11 @@ export function redirectUri(port: string): string {
   return `http://127.0.0.1:${p === null ? "<any port>" : (p ?? "<invalid port>")}/callback`;
 }
 
+/** Elapsed connect time: `8s`, `1m 05s`. */
+export function elapsed(secs: number): string {
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
+}
+
 /** Short connection status for the server list and status bar. */
 export function statusText(s: Pick<McpServerView, "enabled" | "status">): string {
   if (!s.enabled) return "disabled";

@@ -51,6 +51,11 @@ under *Unreleased*.
 
 ### Fixed
 
+- **Tools**: a local MCP server that is still downloading or starting for the first time is no
+  longer stopped after 30 seconds; it now has 5 minutes. Connections shows the elapsed time and
+  the command's output, and **Cancel** stops it. Turning off, removing or reconnecting a server
+  that is still starting, or quitting the app, now stops its processes at once, and a server
+  that fails to start shows its last output (#289).
 - **Chat**: tool calls a model makes together are stored together, so later messages no
   longer show them to the model as separate steps (#155).
 - **Tools**: when tools load on demand and the limit of 32 loaded tools is reached, using a

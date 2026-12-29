@@ -199,7 +199,9 @@ can't use a connection that is off or a tool that is disabled in Connections. Ag
 the agent's own servers and tools, so they don't take these options.
 
 Only the servers a run can use are started, and they get 30 seconds to connect. One that
-isn't ready is left out with a warning on stderr and the run goes on without its tools.
+isn't ready is left out with a warning on stderr and the run goes on without its tools. A
+local server that downloads packages on its first start (`uvx`, `npx`) can need longer: connect
+it once in the app, which waits up to 5 minutes, or run its command once yourself.
 
 **Native tools.** The built-in file tools (`read_file`, `write_file`, …) are offered when
 they are turned on in the app's *Settings → Native tools*, under the same rules: a chat uses

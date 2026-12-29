@@ -170,8 +170,23 @@ class McpStore {
     return this.run(commands.setMcpServerEnabled(id, enabled));
   }
 
+  /** Resolves with the outcome in `servers`. */
   reconnect(id: string) {
     return this.run(commands.reconnectMcpServer(id));
+  }
+
+  cancelConnect(id: string) {
+    return this.run(commands.cancelMcpConnect(id));
+  }
+
+  /** Refetches only the servers: elapsed time and output of a start in progress, which
+   * don't raise `mcp-changed`. */
+  async refreshServers() {
+    try {
+      this.servers = await commands.listMcpServers();
+    } catch (e) {
+      this.error = describeError(e);
+    }
   }
 
   signIn(id: string) {

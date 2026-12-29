@@ -163,6 +163,12 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   on Stop/unmount), the frame is exactly `sandbox="allow-scripts"`, Source is built from text nodes and spans
   (`source.ts`, never `innerHTML`), and `isolationStore` loads `get_isolation_status` in the background (it can
   wait 10 s; never await it in a render). The host emits `canvas-frames-reset` from `on_frames_reset`.
+- `crates/agent-core/src/mcp/manager.rs` – connects (#289): a local server's handshake has `STDIO_START_TIMEOUT`
+  (package downloads count), everything else `CONNECT_TIMEOUT`. Every connect is an `Attempt` in `Inner::connecting`;
+  `disconnect`, a newer connect and `shutdown` stop it, which kills a starting server's process group synchronously
+  (`StartingTree`; Windows: its job object). A cancelled remote connect is left to finish and discarded, never
+  dropped: it may be storing a rotated refresh token. The UI saves first, then calls `reconnect_mcp_server`, which
+  returns with the outcome, so a new connection has an id to show progress for and cancel.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
@@ -302,7 +308,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (drop the base URL/model for real Anthropic).
 - `node scripts/dev/mock-mcp-server.mjs` – fake MCP server (tools: echo, add, get_time, fail, slow; handshake sends a
   title, light/dark inline icons plus an ignored URL icon, and instructions).
-  Stdio by default (use `node <abs path>` as a stdio command); `--http 8788` serves Streamable HTTP at `/mcp`; `--many 50` adds filler tools for on-demand loading tests.
+  Stdio by default (use `node <abs path>` as a stdio command); `--http 8788` serves Streamable HTTP at `/mcp`; `--many 50` adds filler tools for on-demand loading tests; `--start-delay 40` (stdio) starts slowly, like a first download.
   `--http 8788 --oauth` requires a bearer token and serves the OAuth flow on the same origin (metadata, DCR,
   auto-approving `/authorize`, `/token`); add `--no-dcr` (any Client ID works), `--expires-in N`, `--reject-refresh`.
   Client credentials: `mock-client` / `mock-secret`. The automated equivalent is `crates/agent-core/tests/mcp_oauth.rs`

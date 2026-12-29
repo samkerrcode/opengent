@@ -206,14 +206,17 @@ export const commands = {
 
   // MCP connections & tool security (Phase 3).
   listMcpServers: () => invoke<McpServerView[]>("list_mcp_servers"),
-  /** Returns the server id. `connect` forces a (re)connect ("Save & test"); otherwise only
-   * changes to how the server is reached reconnect it. Disabled servers never connect. */
+  /** Returns the server id. Changes to how the server is reached reconnect it in the
+   * background, unless `connect` says the caller does so next with `reconnectMcpServer`.
+   * Disabled servers never connect. */
   saveMcpServer: (input: McpServerInput, connect: boolean) =>
     invoke<string>("save_mcp_server", { input, connect }),
   deleteMcpServer: (id: string) => invoke<void>("delete_mcp_server", { id }),
   setMcpServerEnabled: (id: string, enabled: boolean) =>
     invoke<void>("set_mcp_server_enabled", { id, enabled }),
+  /** Resolves once the server connected, failed or was cancelled (a first start can take minutes). */
   reconnectMcpServer: (id: string) => invoke<void>("reconnect_mcp_server", { id }),
+  cancelMcpConnect: (id: string) => invoke<void>("cancel_mcp_connect", { id }),
   /** Starts a browser sign-in in the background; progress arrives as status changes. */
   mcpSignIn: (id: string) => invoke<void>("mcp_sign_in", { id }),
   mcpCancelSignIn: (id: string) => invoke<void>("mcp_cancel_sign_in", { id }),

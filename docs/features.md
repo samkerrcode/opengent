@@ -1490,6 +1490,11 @@ in a browser. The app saves the page unchanged.
   keeping the connection open so you can set its tool permissions. **Save** alone saves and
   returns to the Connections start screen; it reconnects only if the command, directory,
   environment, URL, authentication or headers changed.
+- **First start of a local server** — commands such as `uvx` and `npx` download the server's
+  packages the first time, which can take minutes. While it starts, the connection shows the
+  elapsed time and the command's latest output. **Cancel** stops it, along with anything it
+  started; **Reconnect**, or the next launch of the app, tries again. You can work on other
+  connections meanwhile.
 - A server that provides an icon shows it next to the connection's name in Connections and
   in the ⚒ Tools menu, in its light or dark variant to match the app's theme; otherwise the
   name's first letter is shown. The name you gave the connection is always the label.
@@ -1516,7 +1521,12 @@ in a browser. The app saves the page unchanged.
 dot and the server's recent error output show failures. Adding a local command, or changing
 its command, working directory or environment, must be confirmed in a native OS dialog, so a
 server can never be installed silently. Local servers are stopped, along with any processes
-they started, when you disconnect or quit.
+they started, when you disconnect, cancel or quit, also while they are still starting.
+
+A local server has 5 minutes from launch to finish starting, downloads included; a command
+that exits before that fails right away, with its last output shown. Remote servers have 30
+seconds to respond. Nothing waits for a slow start: a chat uses the servers that are connected
+when you send a message, and scheduled runs wait at most 30 seconds after the app opens.
 
 OAuth follows the MCP authorization spec: the app discovers the server's authorization
 server, uses PKCE, and receives the redirect on a temporary listener on `127.0.0.1` that

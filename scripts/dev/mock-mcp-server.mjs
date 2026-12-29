@@ -5,6 +5,9 @@
 // Tools: echo(text), add(a,b), get_time, fail, slow(seconds) — plus `--many N` pads the
 // catalog with N no-op tools (filler_0..N) to exercise on-demand tool loading.
 //
+// Stdio only: `--start-delay N` answers nothing for the first N seconds and reports progress
+// on stderr, like a package runner's first download.
+//
 // OAuth (HTTP mode only): `--oauth` makes /mcp require a bearer token and serves the
 // whole flow on the same origin — protected-resource + authorization-server metadata,
 // /register (Dynamic Client Registration), /authorize (auto-approves and redirects),
@@ -21,6 +24,8 @@ const httpIdx = args.indexOf("--http");
 const httpPort = httpIdx >= 0 ? Number(args[httpIdx + 1] ?? 8788) : null;
 const manyIdx = args.indexOf("--many");
 const fillerCount = manyIdx >= 0 ? Number(args[manyIdx + 1] ?? 0) : 0;
+const delayIdx = args.indexOf("--start-delay");
+const startDelay = delayIdx >= 0 ? Number(args[delayIdx + 1] ?? 40) : 0;
 const oauth = args.includes("--oauth");
 const noDcr = args.includes("--no-dcr");
 const rejectRefresh = args.includes("--reject-refresh");
@@ -288,6 +293,10 @@ if (httpPort) {
   );
 } else {
   // stdio: one JSON-RPC message per line.
+  for (let s = 0; s < startDelay; s++) {
+    if (s % 5 === 0) process.stderr.write(`Downloading (${s}s of ${startDelay}s)\n`);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
   process.stdin.setEncoding("utf8");
   let buf = "";
   process.stdin.on("data", async (chunk) => {

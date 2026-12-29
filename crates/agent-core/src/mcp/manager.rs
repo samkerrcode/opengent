@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::service::{NotificationContext, Peer, RunningService};
@@ -43,8 +43,13 @@ use crate::domain::{ToolAccess, ToolPolicy};
 use crate::native::is_reserved_server;
 use crate::providers::ToolSpec;
 
-/// Wait for the MCP handshake + initial `tools/list` before marking a server connected.
+/// Limit for each network step of a remote connect, and for `tools/list` on any server.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for a local server's handshake. It starts when the command does, so it covers what
+/// `uvx`/`npx` download and install on a first start (#289).
+const STDIO_START_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long to wait for the last stderr output of a local server that exited.
+const STDERR_DRAIN: Duration = Duration::from_millis(500);
 /// How often a connected session is checked for unexpected transport loss.
 const WATCHDOG_POLL: Duration = Duration::from_secs(2);
 /// Keep the last N stderr lines of a stdio server for diagnostics.
@@ -137,8 +142,11 @@ pub struct McpServerView {
     pub tools: Vec<ToolInfo>,
     /// `tools` is the last list seen (server disabled, offline or failed), not live.
     pub tools_cached: bool,
-    /// Recent stderr lines for stdio servers that failed to start.
+    /// Recent stderr lines of a stdio server's current or last start, also while it is
+    /// connecting and after it failed.
     pub stderr_tail: Vec<String>,
+    /// How long the connect in progress has been running.
+    pub connecting_secs: Option<u32>,
     /// Browser sign-in connections: tokens are stored (as of the last connect or sign-in).
     pub signed_in: bool,
 }
@@ -148,7 +156,107 @@ struct Live {
     tools: Mutex<Vec<rmcp::model::Tool>>,
     server_info: String,
     meta: ServerMeta,
-    stderr: Arc<Mutex<VecDeque<String>>>,
+}
+
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
+
+/// The process group of a local server that is still starting. Cancelling the connect kills
+/// it at once, on the caller's thread: at app exit nothing scheduled for later is sure to
+/// run, and an installer doesn't stop because its stdin closed. Windows needs nothing here:
+/// the job object ends the tree when its handle closes, at the latest with the app.
+#[derive(Default)]
+struct StartingTree(Mutex<TreeState>);
+
+#[derive(Default)]
+struct TreeState {
+    group: Option<u32>,
+    stopped: bool,
+}
+
+impl StartingTree {
+    /// Guards the tree while an await is in progress: dropping the guard (the connect was
+    /// cancelled) kills it, `disarm` hands it back to its owner, the transport.
+    fn guard(self: &Arc<Self>, pid: Option<u32>) -> TreeGuard {
+        let mut state = self.0.lock().expect("tree lock");
+        state.group = pid;
+        if state.stopped {
+            state.kill();
+        }
+        TreeGuard(Arc::clone(self))
+    }
+
+    fn stop(&self) {
+        self.0.lock().expect("tree lock").kill();
+    }
+}
+
+impl TreeState {
+    fn kill(&mut self) {
+        self.stopped = true;
+        // Forgotten once signalled (or disarmed): the id may be reused after that.
+        let group = self.group.take();
+        #[cfg(unix)]
+        if let Some(group) = group.and_then(|g| i32::try_from(g).ok()).filter(|g| *g > 1) {
+            // SAFETY: a plain syscall; the group was created for this child (its leader).
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        #[cfg(not(unix))]
+        let _ = group;
+    }
+}
+
+struct TreeGuard(Arc<StartingTree>);
+
+impl TreeGuard {
+    fn disarm(self) {
+        self.0 .0.lock().expect("tree lock").group = None;
+    }
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        let mut state = self.0 .0.lock().expect("tree lock");
+        if state.group.is_some() {
+            state.kill();
+        }
+    }
+}
+
+/// A connect in progress.
+#[derive(Clone)]
+struct Attempt {
+    epoch: u64,
+    cancel: CancellationToken,
+    since: Instant,
+    tree: Arc<StartingTree>,
+    stderr: StderrTail,
+}
+
+impl Attempt {
+    fn stop(&self) {
+        self.cancel.cancel();
+        self.tree.stop();
+    }
+}
+
+/// Removes its attempt when the connect ends, also when its task is aborted.
+struct AttemptGuard<'a> {
+    manager: &'a McpManager,
+    id: &'a str,
+    epoch: u64,
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.manager.inner.lock().expect("mcp lock");
+        if inner
+            .connecting
+            .get(self.id)
+            .is_some_and(|a| a.epoch == self.epoch)
+        {
+            inner.connecting.remove(self.id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,6 +266,10 @@ struct Inner {
     /// Bumped on every connect/disconnect so a slow handshake finishing late can't install
     /// a session for a server that was disabled, deleted or reconnected meanwhile.
     epochs: HashMap<String, u64>,
+    /// The connect in progress per server; stopped by a disconnect or a newer connect.
+    connecting: HashMap<String, Attempt>,
+    /// Stderr of each stdio server's current or last start, kept after it failed.
+    stderr: HashMap<String, StderrTail>,
     /// Browser sign-in servers with stored tokens, tracked here so `list_views` never
     /// reads the keychain.
     signed_in: HashSet<String>,
@@ -239,6 +351,20 @@ async fn oauth_step<T>(
             ))
         })?
         .map_err(|e| classify_auth(&e, ctx))
+}
+
+/// Runs a local server's handshake under its start limit.
+async fn within_start_limit<T>(
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, Classified> {
+    tokio::time::timeout(STDIO_START_TIMEOUT, fut)
+        .await
+        .map_err(|_| {
+            Classified::failed(format!(
+                "the server didn't finish starting within {} minutes",
+                STDIO_START_TIMEOUT.as_secs() / 60
+            ))
+        })
 }
 
 fn failure_text(c: Classified) -> String {
@@ -588,6 +714,34 @@ impl McpManager {
         *e
     }
 
+    /// Registers a connect for `id`, stopping any other one, and shows it as connecting.
+    fn begin_attempt(&self, id: &str) -> Attempt {
+        let attempt = {
+            let mut inner = self.inner.lock().expect("mcp lock");
+            let e = inner.epochs.entry(id.to_owned()).or_insert(0);
+            *e += 1;
+            let attempt = Attempt {
+                epoch: *e,
+                cancel: CancellationToken::new(),
+                since: Instant::now(),
+                tree: Arc::default(),
+                stderr: Arc::default(),
+            };
+            if let Some(old) = inner.connecting.insert(id.to_owned(), attempt.clone()) {
+                old.stop();
+            }
+            inner
+                .stderr
+                .insert(id.to_owned(), Arc::clone(&attempt.stderr));
+            inner
+                .status
+                .insert(id.to_owned(), McpServerStatus::Connecting);
+            attempt
+        };
+        self.notify();
+        attempt
+    }
+
     fn is_current(&self, id: &str, epoch: u64) -> bool {
         self.inner.lock().expect("mcp lock").epochs.get(id).copied() == Some(epoch)
     }
@@ -651,7 +805,7 @@ impl McpManager {
             .count()
     }
 
-    /// Cancels every session; called at app exit. Process-group kill-on-drop guarantees
+    /// Cancels every session and connect in progress; called at app exit. Process-group kill-on-drop guarantees
     /// child processes die even while the runtime is tearing down.
     pub fn shutdown(&self) {
         let lives: Vec<Arc<Live>> = {
@@ -660,6 +814,9 @@ impl McpManager {
             inner.status.clear();
             for (_, c) in inner.sign_ins.drain() {
                 c.cancel();
+            }
+            for (_, attempt) in inner.connecting.drain() {
+                attempt.stop();
             }
             inner.live.drain().map(|(_, l)| l).collect()
         };
@@ -727,16 +884,15 @@ impl McpManager {
                     },
                     server_info: live.map(|l| l.server_info.clone()),
                     tools,
-                    stderr_tail: live
-                        .map(|l| {
-                            l.stderr
-                                .lock()
-                                .expect("stderr lock")
-                                .iter()
-                                .cloned()
-                                .collect()
-                        })
+                    stderr_tail: inner
+                        .stderr
+                        .get(&config.id)
+                        .map(|tail| tail.lock().expect("stderr lock").iter().cloned().collect())
                         .unwrap_or_default(),
+                    connecting_secs: inner
+                        .connecting
+                        .get(&config.id)
+                        .map(|a| u32::try_from(a.since.elapsed().as_secs()).unwrap_or(u32::MAX)),
                     signed_in: matches!(config.auth, McpAuth::OauthUser { .. })
                         && inner.signed_in.contains(&config.id),
                     config,
@@ -768,9 +924,22 @@ impl McpManager {
         }
     }
 
-    /// Disconnects and drops the session, if any. Also invalidates an in-flight connect:
-    /// when it finishes it will see a stale epoch and drop the session instead of
-    /// installing it.
+    /// Stops a connect in progress, with whatever a local server has started so far. The
+    /// connection stays enabled and goes back to idle; does nothing when not connecting.
+    pub fn cancel_connect(&self, id: &str) {
+        let connecting = self
+            .inner
+            .lock()
+            .expect("mcp lock")
+            .connecting
+            .contains_key(id);
+        if connecting {
+            self.disconnect(id);
+        }
+    }
+
+    /// Disconnects and drops the session, if any. Also ends an in-flight connect, killing
+    /// the process tree of a local server that is still starting.
     pub fn disconnect(&self, id: &str) {
         let live = {
             let mut inner = self.inner.lock().expect("mcp lock");
@@ -779,6 +948,10 @@ impl McpManager {
             if let Some(sign_in) = inner.sign_ins.remove(id) {
                 sign_in.cancel();
             }
+            if let Some(attempt) = inner.connecting.remove(id) {
+                attempt.stop();
+            }
+            inner.stderr.remove(id);
             inner.live.remove(id)
         };
         if let Some(live) = live {
@@ -805,16 +978,48 @@ impl McpManager {
     /// recorded as `Failed` status rather than returned — this usually runs on background
     /// tasks and the UI reads the status. A connect that finishes after the server was
     /// disabled, deleted or reconnected drops its session instead of installing it.
+    /// Returns as soon as the connect is cancelled.
     pub async fn connect(self: &Arc<Self>, id: &str) {
+        if !self.store.get(id).is_ok_and(|c| c.enabled) {
+            return;
+        }
+        self.disconnect(id);
+        let attempt = self.begin_attempt(id);
+        let epoch = attempt.epoch;
+        let _attempt = AttemptGuard {
+            manager: self,
+            id,
+            epoch,
+        };
+        // Read once the attempt is registered: disabling or deleting the server either shows
+        // here or finds the attempt and stops it.
         let config = match self.store.get(id) {
             Ok(c) if c.enabled => c,
-            _ => return,
+            _ => return self.cancel_connect(id),
         };
-        self.disconnect(id);
-        let epoch = self.next_epoch(id);
-        self.set_status(id, McpServerStatus::Connecting);
 
-        match self.establish(&config, epoch).await {
+        let mut establish = {
+            let (this, config, attempt) = (Arc::clone(self), config.clone(), attempt.clone());
+            Box::pin(async move { this.establish(&config, &attempt).await })
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = attempt.cancel.cancelled() => None,
+            r = &mut establish => Some(r),
+        };
+        let Some(outcome) = outcome else {
+            // A local server's start is simply dropped. A remote connect may be refreshing a
+            // token: stopping between the server's answer and the store could lose a rotated
+            // refresh token, so it finishes on its own (each step has a time limit) and its
+            // stale session is discarded.
+            if config.transport != McpTransport::Stdio {
+                self.handle.spawn(async move {
+                    let _ = establish.await;
+                });
+            }
+            return;
+        };
+        match outcome {
             Ok(Established {
                 live,
                 tool_changed_rx,
@@ -838,6 +1043,9 @@ impl McpManager {
                 }
                 {
                     let mut inner = self.inner.lock().expect("mcp lock");
+                    if inner.epochs.get(id) != Some(&epoch) {
+                        return;
+                    }
                     inner.live.insert(id.to_owned(), Arc::clone(&live));
                     if matches!(config.auth, McpAuth::OauthUser { .. }) {
                         inner.signed_in.insert(id.to_owned());
@@ -1250,15 +1458,17 @@ impl McpManager {
     }
 
     /// Performs transport setup + handshake + initial tool list for one server.
-    /// `epoch` ties this attempt to a connect generation; if the server was disconnected
+    /// `attempt` ties this to a connect generation; if the server was disconnected
     /// meanwhile the partially-established session is abandoned.
     async fn establish(
         &self,
         config: &McpServerConfig,
-        epoch: u64,
+        attempt: &Attempt,
     ) -> std::result::Result<Established, Classified> {
         let (tool_changed_tx, tool_changed_rx) = mpsc::unbounded_channel::<Peer<RoleClient>>();
-        let stderr = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        let epoch = attempt.epoch;
+        // A local server's process, while this future owns it.
+        let mut pid = None;
         let handler = AppClientHandler {
             info: client_config(),
             tool_changed: tool_changed_tx,
@@ -1311,11 +1521,14 @@ impl McpManager {
                     .map_err(|e| {
                         Classified::failed(format!("failed to launch `{}`: {e}", spec.command))
                     })?;
+                pid = transport.id();
+                let guard = attempt.tree.guard(pid);
                 // Drain stderr into a bounded, redacted tail for diagnostics + the log.
+                let mut drained = None;
                 if let Some(mut err) = stderr_stream {
-                    let tail_buf = stderr.clone();
+                    let tail_buf = Arc::clone(&attempt.stderr);
                     let server = config.name.clone();
-                    self.handle.spawn(async move {
+                    drained = Some(self.handle.spawn(async move {
                         use tokio::io::AsyncReadExt;
                         let mut buf = [0u8; 8192];
                         let mut pending = String::new();
@@ -1339,22 +1552,20 @@ impl McpManager {
                         if !pending.trim().is_empty() {
                             push_stderr_line(&pending, &tail_buf, &secrets, &server);
                         }
-                    });
+                    }));
                 }
-                tokio::time::timeout(CONNECT_TIMEOUT, handler.serve(transport))
-                    .await
-                    .map_err(|_| {
-                        let tail = stderr.lock().expect("stderr lock");
-                        Classified::failed(if tail.is_empty() {
-                            format!("handshake timed out after {CONNECT_TIMEOUT:?}")
-                        } else {
-                            format!(
-                                "handshake timed out after {CONNECT_TIMEOUT:?}: {}",
-                                tail.iter().cloned().collect::<Vec<_>>().join(" | ")
-                            )
-                        })
-                    })?
-                    .map_err(|e| classify_init(&e, ctx))?
+                let started = within_start_limit(handler.serve(transport)).await;
+                guard.disarm();
+                match started? {
+                    Ok(service) => service,
+                    Err(e) => {
+                        // It exited (or broke the protocol): its last output says why.
+                        if let Some(drained) = drained {
+                            let _ = tokio::time::timeout(STDERR_DRAIN, drained).await;
+                        }
+                        return Err(classify_init(&e, ctx));
+                    }
+                }
             }
             McpTransport::StreamableHttp => {
                 let (_, headers) = self.store.resolved_entries(config).map_err(failed)?;
@@ -1516,8 +1727,10 @@ impl McpManager {
         if !self.is_current(&config.id, epoch) {
             return Err(superseded());
         }
-        let tools = tokio::time::timeout(CONNECT_TIMEOUT, service.list_all_tools())
-            .await
+        let guard = attempt.tree.guard(pid);
+        let listed = tokio::time::timeout(CONNECT_TIMEOUT, service.list_all_tools()).await;
+        guard.disarm();
+        let tools = listed
             .map_err(|_| Classified::failed("tools/list timed out"))?
             .map_err(|e| classify_service(&e, ctx))?;
         if !self.is_current(&config.id, epoch) {
@@ -1539,7 +1752,6 @@ impl McpManager {
                 tools: Mutex::new(tools),
                 server_info,
                 meta,
-                stderr,
             },
             tool_changed_rx,
             renewal,
@@ -1813,6 +2025,211 @@ mod tests {
             "a superseded connect must fail the currency check"
         );
         assert!(!m.is_current("never-connected", u64::MAX));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_start_gets_five_minutes() {
+        let slow = tokio::time::sleep(Duration::from_secs(299));
+        assert!(within_start_limit(slow).await.is_ok());
+        let began = tokio::time::Instant::now();
+        let Err(e) = within_start_limit(std::future::pending::<()>()).await else {
+            panic!("must time out");
+        };
+        assert_eq!(began.elapsed(), Duration::from_secs(300));
+        assert_eq!(
+            failure_text(e),
+            "the server didn't finish starting within 5 minutes"
+        );
+    }
+
+    #[cfg(unix)]
+    mod starting {
+        use super::*;
+
+        fn view(m: &McpManager, id: &str) -> McpServerView {
+            m.list_views()
+                .into_iter()
+                .find(|v| v.config.id == id)
+                .unwrap()
+        }
+
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting until {what}");
+        }
+
+        fn alive(pid: i32) -> bool {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        fn script(m: &McpManager, body: &str) -> String {
+            let name = uuid::Uuid::new_v4().to_string();
+            let id = server(m, &name, &[]);
+            m.store()
+                .save(crate::mcp::McpServerInput {
+                    id: Some(id.clone()),
+                    name,
+                    transport: McpTransport::Stdio,
+                    command: format!("/bin/sh -c '{body}'"),
+                    env: Vec::new(),
+                    cwd: None,
+                    url: String::new(),
+                    headers: Vec::new(),
+                    auth: Default::default(),
+                    default_policy: ToolPolicy::Ask,
+                    call_timeout_secs: 60,
+                })
+                .unwrap();
+            id
+        }
+
+        /// Never answers, like an installer that is still downloading, with a grandchild
+        /// that ignores a closed stdin. Prints both process ids.
+        const HANGS: &str = "sleep 600 & echo pids $$ $! >&2; wait";
+
+        async fn start(m: &Arc<McpManager>) -> (String, tokio::task::JoinHandle<()>, Vec<i32>) {
+            let id = script(m, HANGS);
+            let (this, server) = (Arc::clone(m), id.clone());
+            let task = tokio::spawn(async move { this.connect(&server).await });
+            until("the server printed its ids", || {
+                !view(m, &id).stderr_tail.is_empty()
+            })
+            .await;
+            let v = view(m, &id);
+            assert_eq!(v.status, McpServerStatus::Connecting);
+            assert!(v.connecting_secs.is_some());
+            let pids: Vec<i32> = v.stderr_tail[0]
+                .split_whitespace()
+                .skip(1)
+                .map(|p| p.parse().unwrap())
+                .collect();
+            assert!(pids.len() == 2 && pids.iter().all(|p| alive(*p)));
+            (id, task, pids)
+        }
+
+        async fn stopped(task: tokio::task::JoinHandle<()>, pids: &[i32]) {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("connect returns once cancelled")
+                .unwrap();
+            until("the process tree is gone", || {
+                pids.iter().all(|p| !alive(*p))
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cancelling_stops_the_process_tree() {
+            let m = manager();
+            let (id, task, pids) = start(&m).await;
+            m.cancel_connect(&id);
+            stopped(task, &pids).await;
+            let v = view(&m, &id);
+            assert_eq!(v.status, McpServerStatus::Idle);
+            assert_eq!(v.connecting_secs, None);
+            assert!(v.config.enabled);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn disabling_removing_and_exiting_stop_the_process_tree() {
+            let m = manager();
+            let (id, task, pids) = start(&m).await;
+            m.store().set_enabled(&id, false).unwrap();
+            m.disconnect(&id);
+            stopped(task, &pids).await;
+            assert_eq!(view(&m, &id).status, McpServerStatus::Disabled);
+
+            let (id, task, pids) = start(&m).await;
+            m.store().delete(&id).unwrap();
+            m.disconnect(&id);
+            stopped(task, &pids).await;
+
+            let (_, task, pids) = start(&m).await;
+            m.shutdown();
+            stopped(task, &pids).await;
+        }
+
+        /// The app may exit right after `shutdown`, before any task runs again.
+        #[tokio::test]
+        async fn exit_kills_without_waiting_for_the_runtime() {
+            let m = manager();
+            let (_, task, pids) = start(&m).await;
+            m.shutdown();
+            // Blocks this single-threaded runtime, so only `shutdown` can have done it. The
+            // leader stays a zombie until it is reaped; the grandchild goes to init.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive(pids[1]) {
+                assert!(Instant::now() < deadline, "the grandchild survived");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stopped(task, &pids).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reconnecting_or_aborting_leaves_no_earlier_start_behind() {
+            let m = manager();
+            let (id, first, pids) = start(&m).await;
+            let (this, server) = (Arc::clone(&m), id.clone());
+            let second = tokio::spawn(async move { this.connect(&server).await });
+            stopped(first, &pids).await;
+            until("the second start is running", || {
+                !view(&m, &id).stderr_tail.is_empty()
+            })
+            .await;
+            assert_eq!(view(&m, &id).status, McpServerStatus::Connecting);
+            // As the CLI does once it stops waiting for its servers.
+            let pid: i32 = view(&m, &id).stderr_tail[0]
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .parse()
+                .unwrap();
+            second.abort();
+            until("the aborted start is gone", || !alive(pid)).await;
+            assert_eq!(view(&m, &id).connecting_secs, None);
+        }
+
+        /// Takes 40 s: `cargo test -p agent-core --lib slow_first_start -- --ignored`.
+        #[tokio::test]
+        #[ignore = "takes 40 s and requires node"]
+        async fn live_slow_first_start_connects() {
+            let m = manager();
+            let mock = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/dev/mock-mcp-server.mjs"
+            );
+            let id = script(&m, &format!("exec node \"{mock}\" --start-delay 40"));
+            let began = Instant::now();
+            m.connect(&id).await;
+            assert!(began.elapsed() > CONNECT_TIMEOUT);
+            let v = view(&m, &id);
+            assert!(
+                matches!(v.status, McpServerStatus::Connected { tool_count: 5 }),
+                "{:?}: {:?}",
+                v.status,
+                v.stderr_tail
+            );
+            m.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_command_that_exits_fails_at_once_and_keeps_its_output() {
+            let m = manager();
+            let id = script(&m, "echo no such package >&2; exit 1");
+            tokio::time::timeout(Duration::from_secs(10), m.connect(&id))
+                .await
+                .expect("fails without waiting for the limit");
+            let v = view(&m, &id);
+            assert!(matches!(v.status, McpServerStatus::Failed { .. }));
+            assert_eq!(v.stderr_tail, ["no such package"]);
+            assert_eq!(v.connecting_secs, None);
+        }
     }
 
     fn server(m: &McpManager, name: &str, tools: &[(&str, &str)]) -> String {

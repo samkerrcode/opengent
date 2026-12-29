@@ -5,7 +5,7 @@
   import Switch from "$lib/components/Switch.svelte";
   import { trapFocus } from "$lib/focus-trap";
   import ServerIconView from "./ServerIconView.svelte";
-  import { authForm, authInput, blankAuth, redirectUri, statusText, type AuthForm } from "./connection";
+  import { authForm, authInput, blankAuth, elapsed, redirectUri, statusText, type AuthForm } from "./connection";
   import {
     describeError,
     type KeyValueInput,
@@ -50,8 +50,15 @@
     return { id: null, name: "", transport: "stdio", command: "", cwd: "", env: [], url: "", headers: [], auth: blankAuth(), default_policy: "ask", call_timeout_secs: "120" };
   }
 
+  // Leaving a form doesn't stop its connect, but the next form isn't held up by it.
+  function openForm(form: Form) {
+    editing = form;
+    busy = false;
+    testing = false;
+  }
+
   function startNew() {
-    editing = blankForm();
+    openForm(blankForm());
     notice = null;
   }
 
@@ -60,7 +67,7 @@
   }
 
   function startEdit(s: McpServerView) {
-    editing = {
+    openForm({
       id: s.id,
       name: s.name,
       transport: s.transport,
@@ -72,7 +79,7 @@
       auth: authForm(s.auth),
       default_policy: s.default_policy,
       call_timeout_secs: String(s.call_timeout_secs),
-    };
+    });
     notice = null;
     showImport = false;
     jsonImport = "";
@@ -129,39 +136,55 @@
     }
   }
 
-  // "Save & test" waits in Rust for the connection outcome, then reports what happened.
+  // Saves the form and connects, waiting for the outcome. A new server's id goes into the
+  // form in between, so its progress and Cancel appear while it starts.
+  async function saveAndConnect(form: Form): Promise<McpServerView | undefined> {
+    const id = await mcpStore.save(toInput(form), true);
+    form.id ??= id;
+    const find = () => mcpStore.servers.find((s) => s.id === id);
+    if (find()?.enabled) await mcpStore.reconnect(id);
+    return find();
+  }
+
+  // "Save & test" reports what happened, if its form is still open by then.
   async function save(test: boolean) {
-    if (!editing) return;
+    const form = editing;
+    if (!form) return;
     busy = true;
     testing = test;
     notice = null;
     try {
-      const id = await mcpStore.save(toInput(editing), test);
-      const s = mcpStore.servers.find((x) => x.id === id);
       if (!test) {
+        const id = await mcpStore.save(toInput(form), false);
+        if (editing !== form) return;
+        const s = mcpStore.servers.find((x) => x.id === id);
         // A plain save is done with the form: return to the start screen.
         editing = null;
         const name = s?.name ?? "Connection";
         notice = { ok: true, text: s && !s.enabled ? `Saved "${name}". It is disabled — turn it on to connect.` : `Saved "${name}".` };
         return;
       }
-      // A new server now has an id: keep editing it so status and tools appear.
-      if (editing && !editing.id) editing.id = id;
-      if (s && !s.enabled) {
+      const s = await saveAndConnect(form);
+      if (editing !== form || !s) return;
+      if (!s.enabled) {
         notice = { ok: true, text: "Saved. This connection is disabled — turn it on to connect." };
-      } else if (s?.status.kind === "connected") {
+      } else if (s.status.kind === "connected") {
         const n = s.tools.length;
         notice = { ok: true, text: `Saved and connected · ${n} tool${n === 1 ? "" : "s"} discovered${n ? " — set their permissions below." : "."}` };
-      } else if (s?.status.kind === "needs_auth") {
+      } else if (s.status.kind === "needs_auth") {
         notice = { ok: true, text: "Saved. Sign in to connect." };
-      } else {
+      } else if (s.status.kind === "failed") {
         notice = { ok: false, text: "Saved, but the connection failed — see the error above." };
+      } else {
+        notice = { ok: true, text: "Saved. Connecting was cancelled." };
       }
     } catch (e) {
-      notice = { ok: false, text: describeError(e) };
+      if (editing === form) notice = { ok: false, text: describeError(e) };
     } finally {
-      busy = false;
-      testing = false;
+      if (editing === form || !editing) {
+        busy = false;
+        testing = false;
+      }
     }
   }
 
@@ -169,17 +192,18 @@
   // a just-typed client ID or secret must be in effect. The save connects and waits for
   // the outcome (Reconnect needs nothing more; Sign in can't race a background connect).
   async function saveAnd(action?: (id: string) => Promise<unknown>) {
-    if (!editing) return;
+    const form = editing;
+    if (!form) return;
     busy = true;
     notice = null;
     try {
-      const id = await mcpStore.save(toInput(editing), true);
-      if (editing && !editing.id) editing.id = id;
-      await action?.(id);
+      const s = await saveAndConnect(form);
+      // Idle: cancelled meanwhile.
+      if (s && s.enabled && s.status.kind !== "idle") await action?.(s.id);
     } catch (e) {
-      notice = { ok: false, text: describeError(e) };
+      if (editing === form) notice = { ok: false, text: describeError(e) };
     } finally {
-      busy = false;
+      if (editing === form || !editing) busy = false;
     }
   }
 
@@ -223,6 +247,14 @@
   }
 
   const current = $derived(editing?.id ? mcpStore.servers.find((s) => s.id === editing?.id) : undefined);
+  const connecting = $derived(!!current?.enabled && current.status.kind === "connecting");
+
+  // Elapsed time and output of a start in progress.
+  $effect(() => {
+    if (!connecting) return;
+    const timer = setInterval(() => void mcpStore.refreshServers(), 1000);
+    return () => clearInterval(timer);
+  });
   const overrideCount = $derived(current ? Object.keys(current.tool_policies).length : 0);
 
   $effect(() => {
@@ -261,12 +293,12 @@
         {#if editing}
           {#if current}
             <div class="enabled-bar" class:off={!current.enabled}>
-              <Switch checked={current.enabled} disabled={busy} onchange={(v) => setEnabled(current, v)}>
+              <Switch checked={current.enabled} disabled={busy && !connecting} onchange={(v) => setEnabled(current, v)}>
                 <span class="swlabel">{current.enabled ? "Enabled" : "Disabled"}</span>
               </Switch>
               <span class="estatus">
                 {#if current.enabled}
-                  {statusText(current)}{current.server_info ? ` · ${current.server_info}` : ""}
+                  {statusText(current)}{connecting && current.connecting_secs != null ? ` ${elapsed(current.connecting_secs)}` : ""}{current.server_info ? ` · ${current.server_info}` : ""}
                 {:else}
                   Not connected and not offered to any chat or agent.
                 {/if}
@@ -281,11 +313,18 @@
                   <button class="btn-outline btn-sm" onclick={() => void saveAnd((id) => mcpStore.signIn(id))} disabled={busy}>Sign in</button>
                 {/if}
               {/if}
-              {#if current.enabled && current.status.kind !== "authorizing"}
-                <button class="btn-ghost btn-sm" onclick={() => void saveAnd()} disabled={busy || current.status.kind === "connecting"}>Reconnect</button>
+              {#if connecting}
+                <button class="btn-ghost btn-sm" onclick={() => act(mcpStore.cancelConnect(current.id))}>Cancel</button>
+              {:else if current.enabled && current.status.kind !== "authorizing"}
+                <button class="btn-ghost btn-sm" onclick={() => void saveAnd()} disabled={busy}>Reconnect</button>
               {/if}
             </div>
-            {#if current.enabled && current.status.kind === "failed"}
+            {#if connecting && current.transport === "stdio" && (current.connecting_secs ?? 0) >= 3}
+              <p class="phint">The first start can take a few minutes while the command downloads what it needs.</p>
+              {#if current.stderr_tail.length}
+                <pre class="stderr selectable">{current.stderr_tail.slice(-8).join("\n")}</pre>
+              {/if}
+            {:else if current.enabled && current.status.kind === "failed"}
               <p class="result bad" role="status">{current.status.error}</p>
               {#if current.stderr_tail.length}
                 <pre class="stderr selectable">{current.stderr_tail.slice(-8).join("\n")}</pre>
@@ -491,7 +530,7 @@
 
           <footer class="actions">
             {#if current}
-              <button class="btn-danger btn-sm" onclick={() => remove(current)} disabled={busy}>Remove</button>
+              <button class="btn-danger btn-sm" onclick={() => remove(current)} disabled={busy && !connecting}>Remove</button>
             {/if}
             <span class="spacer"></span>
             <button

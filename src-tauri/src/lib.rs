@@ -96,6 +96,7 @@ pub fn run() {
             commands::delete_mcp_server,
             commands::set_mcp_server_enabled,
             commands::reconnect_mcp_server,
+            commands::cancel_mcp_connect,
             commands::mcp_sign_in,
             commands::mcp_cancel_sign_in,
             commands::mcp_sign_out,
