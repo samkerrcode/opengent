@@ -2307,8 +2307,7 @@ async fn a_run_whose_state_cannot_be_stored_sends_nothing() {
     let sink = Collector::default();
     let err = launch(&h.services, ask("one"), sink.clone(), sink.on_prepared())
         .await
-        .err()
-        .expect("the run doesn't start");
+        .expect_err("the run doesn't start");
     assert!(err.to_string().contains("disk full"), "{err}");
     assert!(sink.log.lock().unwrap().is_empty(), "nothing was announced");
     // `fail_placeholder` is queued on the database worker before this read.

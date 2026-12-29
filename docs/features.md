@@ -73,7 +73,12 @@ its real phases — generating, awaiting approval, calling a tool — as they ha
 
 **How it works.** The chat history is held locally and the model receives it on every turn.
 Each request repeats the one before it and adds what is new, so a provider that caches prompts
-can reuse the part it has already read. When the history no longer fits the model's context
+can reuse the part it has already read. That includes changes you make during a chat, such as
+granting a folder, allowing a domain or turning off a tool: the model gets a short note about
+the change with your next message, and what it was told before is left as it was. You don't see
+these notes in the chat. Some changes still make the provider read the chat again: switching
+the model, adding or removing tools, editing an agent's instructions, a connected server's
+instructions coming or going, and changing *Share environment with models*. When the history no longer fits the model's context
 window, or shortening long tool results would free more than half of the room for it, the
 chat is trimmed: long tool results are shortened and images left out, oldest first, and only
 if that isn't enough are the oldest turns left out, with an "older messages were left out"
@@ -1237,8 +1242,8 @@ the address that was checked. HTTPS is passed through still encrypted, so the pr
 the domain and port, never the content.
 
 A command's result tells the model which domains it reached and which were refused and
-why, and the model is told up front which domains are allowed and whether you'll be asked,
-so it can name a domain for you to allow rather than try other ways. Models can't change
+why, and the model is told with your message which domains are allowed (up to 30, this
+chat's or agent's own first) and whether you'll be asked, so it can name a domain for you to allow rather than try other ways. Models can't change
 the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a question.
 
 **Limits.**
@@ -1596,8 +1601,9 @@ connect many servers.
 | **Always load all** | Sends every enabled tool's definition with each request |
 | **On-demand** | Sends only a `find_tools` search tool; the model looks tools up by keyword |
 
-**How it works.** Tools found through `find_tools` stay loaded for the rest of the
-conversation. If the model calls a real tool that isn't loaded yet, it is loaded on the spot
+**How it works.** Tools found through `find_tools` stay loaded in later messages. Up to 32 can
+be loaded; one more unloads those unused the longest, down to 24, and the model finds them
+again when it needs them. If the model calls a real tool that isn't loaded yet, it is loaded on the spot
 and the model retries.
 
 ### Tool calls in a reply
@@ -1708,7 +1714,8 @@ to the chat), and has a pause toggle, **Run now**, Edit and Delete.
 **How it works.** A run counts as missed when it is noticed more than 2 minutes late. At
 launch, the scheduler waits briefly for connections so catch-up runs have their tools. The
 agent is told the run is unattended and not to wait for answers. If you have the chat open
-you see the run live and can answer its approval prompts.
+you see the run live and can answer its approval prompts. When you continue a scheduled chat
+yourself, the agent is told that you are there again.
 
 **Limits.** Schedules fire only while the app is open. A tool that needs approval is denied
 after 15 minutes if nobody answers. Commands in a scheduled run never ask about a domain:
