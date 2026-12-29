@@ -12,10 +12,13 @@ use std::sync::Arc;
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::context::{self, AgentPrompt, PromptProfile, ToolContext};
+use super::context::{self, AgentPrompt, PromptProfile, SystemParts, ToolContext};
 use super::environment::{EnvContext, Environment};
+use super::run_state::{RunState, SentState};
 use super::tools::result_cap_for;
-use super::{toolset, FallbackModel, RunAsks, RunCoordinator, RunRecorder, RunRequest, RunSink};
+use super::{
+    toolset, FallbackModel, RunAsks, RunCoordinator, RunRecorder, RunRequest, RunSink, WithoutTools,
+};
 use crate::agents::ModelRef;
 use crate::domain::{ChatId, ContentBlock, RunId};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
@@ -222,7 +225,7 @@ pub async fn launch<S: RunSink>(
                     provider: p,
                     provider_id: fb.provider_id,
                     model: fb.model,
-                    system_without_tools: None,
+                    without_tools: None,
                 });
             }
             Err(e) => notices.push(format!("The fallback model is unavailable ({e}).")),
@@ -302,35 +305,48 @@ pub async fn launch<S: RunSink>(
                 &pid,
                 &mdl,
             )?;
-            let messages = repo::list_messages(conn, chat_id)?;
-            // Attachment payloads for earlier turns too, so history stays coherent.
-            let mut seen: HashSet<&str> = attachment_ids.iter().map(String::as_str).collect();
-            let mut earlier = Vec::new();
-            for m in &messages {
-                for b in &m.blocks {
-                    if let ContentBlock::Attachment { id, .. } = b {
-                        if seen.insert(id) {
-                            if let Some(meta) = store.get(conn, id)? {
-                                earlier.push(store.source(conn, meta, images)?);
+            // The placeholder exists from here on: a failure must close it, or the chat would
+            // report busy (`start_turn`) until the next startup recovery.
+            let load = || -> Result<_> {
+                let messages = repo::list_messages(conn, chat_id)?;
+                let states = repo::run_states(conn, chat_id)?;
+                // Attachment payloads for earlier turns too, so history stays coherent.
+                let mut seen: HashSet<&str> = attachment_ids.iter().map(String::as_str).collect();
+                let mut earlier = Vec::new();
+                for m in &messages {
+                    for b in &m.blocks {
+                        if let ContentBlock::Attachment { id, .. } = b {
+                            if seen.insert(id) {
+                                if let Some(meta) = store.get(conn, id)? {
+                                    earlier.push(store.source(conn, meta, images)?);
+                                }
                             }
                         }
                     }
                 }
-            }
-            let chat = repo::get_summary(conn, chat_id)?;
-            // Copied into the native tool workspace before the first request; not needed
-            // when the native tools are off for this run.
-            let inputs = if native_enabled {
-                store.for_chat(conn, chat_id)?
-            } else {
-                Vec::new()
+                let chat = repo::get_summary(conn, chat_id)?;
+                // Copied into the native tool workspace before the first request; not needed
+                // when the native tools are off for this run.
+                let inputs = if native_enabled {
+                    store.for_chat(conn, chat_id)?
+                } else {
+                    Vec::new()
+                };
+                Ok((messages, states, earlier, chat, inputs))
             };
-            Ok((user_id, assistant_id, messages, earlier, chat, inputs))
+            match load() {
+                Ok(loaded) => Ok((user_id, assistant_id, loaded)),
+                Err(e) => {
+                    if let Err(error) = close_placeholder(conn, &assistant_id, &e.to_string()) {
+                        tracing::error!(%error, "a reply that never started couldn't be closed");
+                    }
+                    Err(e)
+                }
+            }
         })
         .await?;
-    let (user_id, assistant_id, messages, earlier, chat, inputs) = prepared;
-    // From here on the placeholder exists: a failure must close it, or the chat would
-    // report busy (`start_turn`) until the next startup recovery.
+    let (user_id, assistant_id, (messages, mut states, earlier, chat, inputs)) = prepared;
+    // A failure still has to close the placeholder.
     let fail = |e: Error| {
         fail_placeholder(&services.db, &assistant_id, &e);
         e
@@ -396,6 +412,11 @@ pub async fn launch<S: RunSink>(
     // policies; it stays installed so dispatch re-checks it on every call.
     let mut tool_ctx = ToolContext::default();
     let mut run_tools = None;
+    let mut run_state = RunState {
+        // Only agents are told: their prompt says what to do about it.
+        unattended: unattended && agent.is_some(),
+        tools: None,
+    };
     // Questions tool calls put to the user (may a command reach a domain); a run nobody
     // can answer has none.
     let (asks, ask_inbox) = if unattended || !can_ask {
@@ -465,18 +486,28 @@ pub async fn launch<S: RunSink>(
                 tool_ctx.input_paths = host.place_inputs().await;
             }
             tool_ctx.definition_tokens = prepared.definition_tokens;
-            tool_ctx.definition_tokens_at = prepared.definition_tokens_at;
             tool_ctx.prompt = prepared.prompt;
+            tool_ctx.server_instructions = prepared.server_instructions;
+            run_state.tools = Some(prepared.state);
             run_tools = Some(prepared.tools);
         }
     }
+
+    // Stored before the request goes out: later turns repeat what this one said from it.
+    let sent = SentState::new(run_state, tool_ctx.definition_tokens);
+    states.insert(user_id.clone(), sent.clone());
+    tool_ctx.sent = stored.iter().map(|m| states.remove(&m.id)).collect();
+    services
+        .db
+        .call(move |c| repo::set_run_state(c, &user_id, &sent))
+        .await
+        .map_err(fail)?;
 
     let profile = match &agent {
         Some(a) => PromptProfile::Agent(AgentPrompt {
             name: a.name.clone(),
             description: a.description.clone(),
             instructions: a.system_prompt.clone(),
-            unattended,
         }),
         None => PromptProfile::Default,
     };
@@ -495,7 +526,17 @@ pub async fn launch<S: RunSink>(
         .as_mut()
         .filter(|_| run_tools.is_some() && !fallback_takes_tools)
     {
-        fb.system_without_tools = Some(context::system_for(&profile, "", &env.prompt));
+        fb.without_tools = Some(WithoutTools {
+            system: context::system_for(
+                &profile,
+                &SystemParts {
+                    environment: &env.prompt,
+                    run_state: true,
+                    ..SystemParts::default()
+                },
+            ),
+            message: compiled.message_without_tools(),
+        });
     }
     if compiled.trimmed_messages > 0 {
         notices.push(format!(
@@ -541,15 +582,17 @@ pub async fn launch<S: RunSink>(
 /// Stores a placeholder whose run never started as failed.
 fn fail_placeholder(db: &Db, message_id: &str, e: &Error) {
     let (id, msg) = (message_id.to_owned(), e.to_string());
-    db.spawn_job(move |c| {
-        repo::finalize_assistant_message(
-            c,
-            &id,
-            &[],
-            crate::storage::MessageStatus::Failed,
-            None,
-            None,
-            Some(&msg),
-        )
-    });
+    db.spawn_job(move |c| close_placeholder(c, &id, &msg));
+}
+
+fn close_placeholder(conn: &rusqlite::Connection, message_id: &str, error: &str) -> Result<()> {
+    repo::finalize_assistant_message(
+        conn,
+        message_id,
+        &[],
+        crate::storage::MessageStatus::Failed,
+        None,
+        None,
+        Some(error),
+    )
 }

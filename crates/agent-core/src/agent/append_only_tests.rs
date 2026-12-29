@@ -1,6 +1,7 @@
-//! The append-only invariant (#155), over generated chats: each request a chat makes starts
-//! with everything the one before it held, in every provider's own format, except where a
-//! trim point made room.
+//! The append-only invariant (#155, #156), over generated chats whose folders, network rules
+//! and tools change as they go: each request a chat makes starts with everything the one
+//! before it held, in every provider's own format, except where a trim point made room. The
+//! system prompt never changes.
 
 use serde_json::{json, Value};
 
@@ -10,6 +11,7 @@ use super::context::{
     PageData, PromptProfile, ToolContext,
 };
 use super::environment::EnvContext;
+use super::run_state::{self, RunState, SentState};
 use crate::domain::{ContentBlock, Message, Role};
 use crate::providers::anthropic::{self, AnthropicProvider};
 use crate::providers::gemini::{self, GeminiProvider};
@@ -129,6 +131,8 @@ struct Chat<'a> {
     contents: AttachmentContents,
     paths: InputPaths,
     stamps: Vec<Option<String>>,
+    state: RunState,
+    sent: Vec<Option<SentState>>,
     ids: u64,
 }
 
@@ -182,6 +186,15 @@ impl Chat<'_> {
         });
         self.stamps
             .push(Some(format!("[turn {}]", self.history.len())));
+        if self.rng.chance(30) {
+            self.state = run_state::tests::random(&mut self.rng);
+        }
+        // Tools loaded on demand as the chat goes.
+        let definition_tokens = 200 + 10 * self.history.len() as u32;
+        // Now and then there is no record, as after a crash.
+        let recorded = self.sent.is_empty() || !self.rng.chance(5);
+        let sent = SentState::new(self.state.clone(), definition_tokens);
+        self.sent.push(recorded.then_some(sent));
         compile(
             "model",
             &self.history,
@@ -191,7 +204,8 @@ impl Chat<'_> {
             true,
             &ToolContext {
                 prompt: "\n\n## Tools".into(),
-                definition_tokens: 200,
+                definition_tokens,
+                sent: self.sent.clone(),
                 input_paths: self.paths.clone().into(),
                 ..ToolContext::default()
             },
@@ -302,6 +316,7 @@ impl Chat<'_> {
             blocks: reply,
         });
         self.stamps.push(None);
+        self.sent.push(None);
         (requests, compiled.plan)
     }
 }
@@ -316,11 +331,14 @@ fn check(adapter: &Adapter, seed: u64, window: u32, turns: usize) -> usize {
         contents: AttachmentContents::new(),
         paths: InputPaths::new(),
         stamps: Vec::new(),
+        state: RunState::default(),
+        sent: Vec::new(),
         ids: 0,
     };
     let forms = |p: Plan| (p.first_kept, p.short_results_before, p.no_images_before);
     let mut trims = 0;
     let mut last: Option<(Vec<Message>, Vec<String>, Plan)> = None;
+    let mut system = None;
     for turn in 0..turns {
         let (requests, plan) = chat.turn();
         let trimmed = last
@@ -329,6 +347,8 @@ fn check(adapter: &Adapter, seed: u64, window: u32, turns: usize) -> usize {
         trims += usize::from(trimmed);
         for (step, request) in requests.iter().enumerate() {
             let sent = adapter.read(request);
+            let first = system.get_or_insert_with(|| request.system.clone());
+            assert_eq!(*first, request.system, "{} seed {seed}", adapter.name);
             if let Some((messages, body, _)) = last.as_ref().filter(|_| step > 0 || !trimmed) {
                 let at = format!("{} seed {seed} turn {turn} step {step}", adapter.name);
                 assert!(request.messages.starts_with(messages), "messages: {at}");

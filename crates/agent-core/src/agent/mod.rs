@@ -12,11 +12,12 @@ mod emitter;
 pub mod environment;
 pub mod launcher;
 mod recorder;
+pub mod run_state;
 pub mod tools;
 mod toolset;
 
 pub use asks::{AskInbox, Question, RunAsks};
-pub use coordinator::FallbackModel;
+pub use coordinator::{FallbackModel, WithoutTools};
 pub use coordinator::{RunCoordinator, RunRequest, RunSink};
 pub use emitter::{EmitterConfig, RunEmitter};
 pub use recorder::RunRecorder;

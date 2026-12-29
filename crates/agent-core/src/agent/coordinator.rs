@@ -17,7 +17,9 @@ use crate::{Error, Result};
 
 use super::asks::{Ask, AskInbox, Question};
 use super::context::{render_turn, AttachmentContents};
-use super::tools::{cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS};
+use super::tools::{
+    cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS, LOADED_TOOLS_PART,
+};
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
 /// Maximum tool calls executed from a single model turn; extra calls get an error result.
@@ -82,9 +84,17 @@ pub struct FallbackModel {
     pub provider_id: String,
     pub model: String,
     /// Set when the run offers tools but this model takes none (its server would reject
-    /// them): switching then drops the run's tools for good and sends this system prompt,
-    /// the run's own without its tools section.
-    pub system_without_tools: Option<String>,
+    /// them): switching then drops the run's tools for good and changes the request to match.
+    pub without_tools: Option<WithoutTools>,
+}
+
+/// What a request says in place of its tools.
+pub struct WithoutTools {
+    /// The run's system prompt without its tools section.
+    pub system: String,
+    /// The current user message saying that there are no tools now, and its place in the
+    /// request's messages (`CompiledContext::message_without_tools`).
+    pub message: Option<(usize, Message)>,
 }
 
 struct PendingApproval {
@@ -643,9 +653,12 @@ async fn run_loop<S: RunSink>(
                     });
                     provider = fb.provider;
                     completion.model = fb.model;
-                    if let Some(system) = fb.system_without_tools {
+                    if let Some(without) = fb.without_tools {
                         tools = None;
-                        completion.system = Some(system);
+                        completion.system = Some(without.system);
+                        if let Some((i, message)) = without.message {
+                            completion.messages[i] = message;
+                        }
                     }
                     continue;
                 }
@@ -769,6 +782,9 @@ async fn run_loop<S: RunSink>(
                 cancel.cancel();
             }
         }
+        if let Some(tools) = &mut tools {
+            tools.finish_step(&blocks);
+        }
         // Through the renderer that later turns use on the stored reply, so they repeat what
         // the next step is about to send (#155).
         completion.messages.extend(render_turn(
@@ -890,7 +906,7 @@ async fn execute_call<S: RunSink>(
                          available. Call it again with the correct arguments.",
                         call.name
                     )},
-                    { "type": "loaded_tools", "names": [call.name.clone()] },
+                    { "type": LOADED_TOOLS_PART, "names": [call.name.clone()] },
                 ]),
                 is_error: false,
                 status: ToolCallStatus::Completed,
@@ -1123,7 +1139,7 @@ mod tests {
             }),
             provider_id: "sim".into(),
             model: "backup".into(),
-            system_without_tools: None,
+            without_tools: None,
         })
     }
 
@@ -1447,6 +1463,64 @@ mod tests {
         (req, requests)
     }
 
+    /// Tools loaded during a run are offered after those before them, and the next turn, going
+    /// by the stored reply, offers the same in the same order (#156).
+    #[tokio::test]
+    async fn tools_loaded_by_a_run_are_the_ones_the_next_turn_offers() {
+        use crate::agent::tools::tests as tool_tests;
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let catalog: Vec<_> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|t| tool_tests::entry("fs", t, t, &mut namer))
+            .collect();
+        let tools = |history: &[Message]| {
+            let host = Arc::new(tool_tests::NoopHost);
+            RunTools::new(host, catalog.clone(), true, 5, history, 8192)
+        };
+        let calls = |calls: &[(&str, &str)]| {
+            let mut step: Vec<ProviderEvent> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, arguments))| ProviderEvent::ToolCall {
+                    id: format!("c{i}"),
+                    name: (*name).into(),
+                    arguments: (*arguments).into(),
+                })
+                .collect();
+            step.push(ProviderEvent::Done(StopReason::ToolUse));
+            step
+        };
+        let (mut req, requests) = scripted_tool_run(
+            vec![
+                // Loaded and called in one response.
+                calls(&[(FIND_TOOLS, r#"{"query":"gamma"}"#), ("fs__gamma", "{}")]),
+                // Called without a search: loaded on the spot.
+                calls(&[("fs__alpha", "{}"), ("fs__gamma", "{}")]),
+                vec![
+                    ProviderEvent::TextDelta("done".into()),
+                    ProviderEvent::Done(StopReason::EndTurn),
+                ],
+            ],
+            5,
+        );
+        req.tools = Some(tools(&[]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, tx)
+            .unwrap();
+        collect(rx).await;
+        let requests = requests.lock().unwrap();
+        let offered = |specs: &[crate::providers::ToolSpec]| -> Vec<String> {
+            specs.iter().map(|s| s.name.clone()).collect()
+        };
+        let sent: Vec<_> = requests.iter().map(|r| offered(&r.tools)).collect();
+        assert_eq!(sent[0], [FIND_TOOLS]);
+        assert_eq!(sent[1], [FIND_TOOLS, "fs__gamma"]);
+        assert_eq!(sent[2], [FIND_TOOLS, "fs__gamma", "fs__alpha"]);
+        let restored = tools(&requests[2].messages);
+        assert_eq!(offered(&restored.specs()), sent[2]);
+    }
+
     /// The append-only invariant (#155) through the real path: what a run sends, stored by
     /// the recorder and read back, is what the next turn's request starts with.
     #[tokio::test]
@@ -1540,6 +1614,56 @@ mod tests {
         }
     }
 
+    /// The switch can come after steps that called tools: they stay in the request, and the
+    /// message before them says that there are none now.
+    #[tokio::test]
+    async fn a_fallback_without_tools_after_a_tool_step_is_told_so() {
+        let (mut req, sent) = scripted_tool_run(
+            vec![
+                tool_step("c1"),
+                vec![ProviderEvent::Error("model is offline".into())],
+            ],
+            5,
+        );
+        let backup = Arc::new(Mutex::new(Vec::new()));
+        req.fallback = Some(FallbackModel {
+            provider: Arc::new(ScriptedProvider {
+                steps: Mutex::new(vec![vec![
+                    ProviderEvent::TextDelta("answer".into()),
+                    ProviderEvent::Done(StopReason::EndTurn),
+                ]]),
+                requests: backup.clone(),
+            }),
+            provider_id: "local".into(),
+            model: "backup".into(),
+            without_tools: Some(WithoutTools {
+                system: "base".into(),
+                message: Some((0, Message::text(Role::User, "no tools; ping"))),
+            }),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, tx)
+            .unwrap();
+        let events = collect(rx).await;
+        assert!(matches!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed { .. }
+        ));
+        let sent = sent.lock().unwrap();
+        let backup = backup.lock().unwrap();
+        let [request] = backup.as_slice() else {
+            panic!("one fallback request: {backup:?}");
+        };
+        assert!(request.tools.is_empty());
+        assert_eq!(
+            request.messages[0],
+            Message::text(Role::User, "no tools; ping")
+        );
+        assert_eq!(request.messages.len(), 3, "the step's call and result");
+        assert_eq!(request.messages[1..], sent[1].messages[1..]);
+    }
+
     #[tokio::test]
     async fn a_fallback_that_takes_no_tools_is_offered_none() {
         let done = || {
@@ -1552,6 +1676,7 @@ mod tests {
             let (mut req, _) = scripted_tool_run(Vec::new(), 5);
             req.provider = Arc::new(FailingProvider { after: "" });
             req.completion.system = Some("base + tools section".into());
+            let asked = req.completion.messages.clone();
             let backup = Arc::new(Mutex::new(Vec::new()));
             req.fallback = Some(FallbackModel {
                 provider: Arc::new(ScriptedProvider {
@@ -1560,7 +1685,10 @@ mod tests {
                 }),
                 provider_id: "local".into(),
                 model: "backup".into(),
-                system_without_tools: (!takes_tools).then(|| "base".to_owned()),
+                without_tools: (!takes_tools).then(|| WithoutTools {
+                    system: "base".into(),
+                    message: Some((0, Message::text(Role::User, "no tools; ping"))),
+                }),
             });
             let (tx, rx) = mpsc::unbounded_channel();
             RunCoordinator::new(1, Handle::current())
@@ -1579,9 +1707,14 @@ mod tests {
             if takes_tools {
                 assert_eq!(request.tools.len(), 1);
                 assert_eq!(request.system.as_deref(), Some("base + tools section"));
+                assert_eq!(request.messages, asked);
             } else {
                 assert!(request.tools.is_empty(), "{:?}", request.tools);
                 assert_eq!(request.system.as_deref(), Some("base"));
+                assert_eq!(
+                    request.messages,
+                    [Message::text(Role::User, "no tools; ping")]
+                );
             }
         }
     }
@@ -2253,7 +2386,7 @@ mod tests {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|p| p.get("type").and_then(Value::as_str) == Some("loaded_tools")),
+                        .any(|p| p.get("type").and_then(Value::as_str) == Some(LOADED_TOOLS_PART)),
                     "result must carry the loaded_tools part for history restore"
                 );
             }

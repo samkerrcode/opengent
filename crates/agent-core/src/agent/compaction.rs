@@ -11,7 +11,8 @@
 //! from what was there at the time, so the app, the CLI and scheduled runs agree, and a
 //! retried turn keeps the decisions before it. This holds only while the inputs of a past
 //! decision stay the same: everything in a `MessageCost` must come from the chat up to that
-//! message. What can't (the model's window, the system prompt, the tool catalog) moves trim
+//! message, so the state and the tool definitions a message was sent with are stored with it
+//! (`run_state::SentState`). What isn't (the model's window, the system prompt) moves trim
 //! points when it changes, but those changes lose the provider's cache anyway.
 //!
 //! Decisions are made only where a turn starts. A run's own tool steps are appended without
@@ -25,8 +26,12 @@ pub struct MessageCost {
     /// The system prompt and tool definitions sent with that request. Read only where
     /// `starts_turn`.
     pub overhead: u64,
-    /// In full.
+    /// In full, with `update`.
     pub tokens: u64,
+    /// What saying how the chat's state changed takes of `tokens` (`run_state`).
+    pub update: u64,
+    /// What the first message sent takes instead, to say all of it.
+    pub full_state: u64,
     /// Saved by shortening its long tool results.
     pub result_savings: u64,
     /// Saved by leaving its images out.
@@ -58,6 +63,13 @@ pub struct Plan {
     pub tokens: u64,
 }
 
+impl MessageCost {
+    /// `tokens` for the first message sent, which carries the whole state.
+    fn tokens_first(&self) -> u64 {
+        self.tokens - self.update + self.full_state
+    }
+}
+
 /// What a trim point trims down to.
 fn low(limit: u64) -> u64 {
     limit / 3 * 2 + limit % 3 * 2 / 3
@@ -84,7 +96,11 @@ pub fn plan(costs: &[MessageCost], limits: &Limits) -> Plan {
         image_bytes: 0,
     };
     for (i, c) in costs.iter().enumerate().skip(first) {
-        p.plan.tokens += c.tokens;
+        p.plan.tokens += if i == first {
+            c.tokens_first()
+        } else {
+            c.tokens
+        };
         p.recoverable_results += c.result_savings;
         p.images += c.images;
         p.image_bytes += c.image_bytes;
@@ -170,13 +186,21 @@ impl Planner<'_> {
         self.plan.short_results_before += 1;
     }
 
-    /// Drops the oldest turn. By then everything before the current message is reduced.
+    /// Drops the oldest turn, which passes the state on to the next one. By then everything
+    /// before the current message is reduced.
     fn drop_turn(&mut self) {
+        let costs = self.costs;
+        let mut tokens = costs[self.plan.first_kept].tokens_first();
         loop {
-            let c = &self.costs[self.plan.first_kept];
-            self.plan.tokens -= c.tokens - c.result_savings - c.image_savings;
+            let c = &costs[self.plan.first_kept];
+            self.plan.tokens -= tokens - c.result_savings - c.image_savings;
             self.plan.first_kept += 1;
-            if self.costs[self.plan.first_kept].starts_turn {
+            let next = &costs[self.plan.first_kept];
+            tokens = next.tokens;
+            if next.starts_turn {
+                // Added first: `next` may be reduced already, to less than its update costs.
+                self.plan.tokens += next.full_state;
+                self.plan.tokens -= next.update;
                 break;
             }
         }
@@ -253,6 +277,9 @@ pub(crate) mod tests {
         let mut out = [0; 4];
         for (i, c) in costs.iter().enumerate().skip(plan.first_kept) {
             out[0] += c.tokens;
+            if i == plan.first_kept {
+                out[0] = c.tokens - c.update + c.full_state;
+            }
             if i < plan.short_results_before {
                 out[0] -= c.result_savings;
             } else {
@@ -307,6 +334,11 @@ pub(crate) mod tests {
                     c.image_bytes = 1 + rng.below(limits.image_bytes);
                     c.image_savings = c.images * 100;
                     c.tokens += c.image_savings;
+                }
+                c.full_state = rng.below(300);
+                if rng.chance(30) {
+                    c.update = rng.below(200);
+                    c.tokens += c.update;
                 }
                 costs.push(c);
                 let now = costs.len() - 1;
@@ -415,6 +447,32 @@ pub(crate) mod tests {
             })
             .collect();
         assert_ne!(positions(&plan(&snapshot, &NO_IMAGES)), [0, 0, 0]);
+    }
+
+    /// The first message sent says the whole state, so what it costs depends on which one
+    /// that is.
+    #[test]
+    fn dropping_a_turn_moves_the_full_state_to_the_next() {
+        let with = |tokens: u64, update: u64, full_state: u64| MessageCost {
+            update,
+            full_state,
+            ..user(tokens + update)
+        };
+        let costs = [with(100, 0, 50), reply(100), with(100, 20, 60)];
+        let p = plan(&costs, &NO_IMAGES);
+        assert_eq!((p.first_kept, p.tokens), (0, 150 + 100 + 120));
+        let limits = Limits {
+            tokens: 369,
+            ..NO_IMAGES
+        };
+        let p = plan(&costs, &limits);
+        assert_eq!((p.first_kept, p.tokens), (2, 160));
+        // One token more and nothing is dropped.
+        let limits = Limits {
+            tokens: 370,
+            ..NO_IMAGES
+        };
+        assert_eq!(plan(&costs, &limits).first_kept, 0);
     }
 
     #[test]

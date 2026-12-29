@@ -36,10 +36,21 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/compaction.rs` – trim points (#155): requests are append-only between them (tested on
   every adapter's body by `append_only_tests.rs`). `compaction::plan` is pure and linear, stores nothing, and
   replays the whole chat, deciding only at user messages; an input of a past decision (`MessageCost`) must come from
-  the chat up to that message, never from later turns (hence `RunTools::definition_tokens_at`). It shortens old tool
+  the chat up to that message, never from later turns (hence `run_state::SentState`, stored with it). It shortens old tool
   results and leaves out old images before dropping turns; anything new that can be re-fetched (#124) should be one
   more such step. A run's steps and the stored reply go through the one renderer, `context::render_turn`, and the
   recorder stores a step's calls in the model's order before they run (`RunSink::record_step`).
+- `crates/agent-core/src/agent/run_state.rs` – what the model is told about a chat that can change during it (#156):
+  folders, commands' network, disabled tools, connected servers, `unattended`. **New prompt text**: a rule, or guidance
+  that depends only on which tools are offered (`context::OfferedTools`), goes in the system prompt; anything about
+  this chat goes in `RunState`, never the system prompt, which must stay the same for the whole chat (tested on every
+  adapter by `append_only_tests.rs`). The first user message sent carries the full state, later ones a
+  `<context_update>` with what changed; something withdrawn must be said (`Part::gone`). The launcher stores each user
+  message's `SentState` (`messages.run_state`, plus the definitions' cost for `compaction`) before the request goes
+  out; not in `StoredMessage`, so not in the webview. It holds only what the model is shown: no host paths. MCP server
+  instructions are not in it: they stay in the system prompt, read anew each run, so withdrawn ones are never replayed.
+  On-demand tools (`tools::Loaded`): offered in load order; `RunTools::finish_step` is the one place that loads,
+  marks as used and evicts (32 → 24), for a run's steps and for replayed history alike.
 - `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
   `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
   `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted
@@ -113,7 +124,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `Sandbox::network_available` runs it (cached), called for a command that may use the network
   (`NativeTools::commands_network`; `network_wanted` is the part settings decide) or for Settings
   (`check_command_network`). Anything else reads `network_checked`/`SandboxStatus::network_pending`, where unknown
-  is never a yes; the system prompt then describes the proxy rules, and `command::NetworkUse::Unavailable` tells the
+  is never a yes; the run state then describes the proxy rules, and `command::NetworkUse::Unavailable` tells the
   model in the command's result if the check failed.
   A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
   Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command

@@ -16,7 +16,9 @@ use agent_core::domain::ArtifactId;
 use agent_core::domain::{
     ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolCallStatus, ToolPolicy,
 };
-use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore, PermissionScope};
+use agent_core::mcp::{
+    ChatToolOverrides, McpManager, McpServerInput, McpStore, McpTransport, PermissionScope,
+};
 use agent_core::native::{
     git, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID,
 };
@@ -1032,7 +1034,12 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
         .iter()
         .any(|t| t == "run_command"));
     let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
-    assert!(system.contains("not sandboxed"), "{system}");
+    assert!(
+        system.contains("`run_command` runs shell commands"),
+        "{system}"
+    );
+    let state = user_text(&requests[0]);
+    assert!(state.contains("Commands: not sandboxed."), "{state}");
     let (content, is_error) = tool_result(&db, chat.id).await;
     assert!(!is_error, "{content}");
     let text = content.to_string();
@@ -1146,11 +1153,12 @@ async fn stopping_during_the_network_check_never_starts_the_command() {
 
 /// The sandbox's network check waits for the first command that may use the network (#169):
 /// runs without one, and commands without network, never start it. Until it has passed no
-/// command gets a proxy, and where it fails the model is told.
+/// command gets a proxy, and where it fails the model is told: in that command's result, and
+/// with the next message, while the system prompt stays the same (#156).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_networked_command_runs_the_network_check() {
-    /// Runs one turn; returns the system prompt.
-    async fn turn(h: &Harness, chat_id: ChatId, responses: Vec<&'static str>) -> String {
+    /// Runs one turn; returns the system prompt and the run state its messages carry.
+    async fn turn(h: &Harness, chat_id: ChatId, responses: Vec<&'static str>) -> (String, String) {
         let (model, requests) = scripted(h, responses).await;
         let sink = Collector::default();
         launch(
@@ -1166,7 +1174,14 @@ async fn the_first_networked_command_runs_the_network_check() {
         assert!(offered_tools(&requests[0])
             .iter()
             .any(|t| t == "run_command"));
-        common::request_json(&requests[0])["messages"][0]["content"].to_string()
+        let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+        // Without the messages' own text, which can hold the time.
+        let state = user_text(&requests[0])
+            .split("<context_update>")
+            .filter_map(|s| s.split_once("</context_update>"))
+            .map(|(block, _)| block.to_owned())
+            .collect();
+        (system, state)
     }
 
     for works in [true, false] {
@@ -1195,20 +1210,21 @@ async fn the_first_networked_command_runs_the_network_check() {
         set_network("ask");
         let chat = new_chat().await.unwrap();
         let before = turn(&h, chat.id, vec![DONE_TEXT]).await;
-        assert!(before.contains("only through a proxy"), "{before}");
+        assert!(before.1.contains("through the proxy only"), "{before:?}");
         assert_eq!(checks(), 0, "a run without a command");
 
         // A command runs, without network.
         set_network("off");
         let chat = new_chat().await.unwrap();
-        let system = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
-        assert!(system.contains("no network access"), "{system}");
+        let (_, state) = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        assert!(state.contains("no network access"), "{state}");
         assert_eq!(checks(), 0, "a command without network");
 
         // The first that may use it, then another.
         set_network("ask");
         let chat = new_chat().await.unwrap();
-        turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        let checked = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        assert_eq!(checked, before, "described before the check has run");
         assert_eq!(checks(), 1);
         let (content, is_error) = tool_result(&db, chat.id).await;
         let text = content.to_string();
@@ -1218,14 +1234,21 @@ async fn the_first_networked_command_runs_the_network_check() {
             !works,
             "{text}"
         );
+        // The chat goes on: a failed check is news, a passed one isn't.
+        let (system, state) = turn(&h, chat.id, vec![DONE_TEXT]).await;
+        assert_eq!(system, checked.0);
+        let update = state
+            .strip_prefix(&checked.1)
+            .expect("what was said before is repeated");
+        assert_eq!(update.contains("no network access"), !works, "{update}");
+        assert_eq!(update.is_empty(), works, "{update}");
         let chat = new_chat().await.unwrap();
         let after = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
         assert_eq!(checks(), 1, "the result is kept");
         if works {
-            // The same prompt as before the check, so providers' caches still hold.
             assert_eq!(after, before);
         } else {
-            assert!(after.contains("no network access"), "{after}");
+            assert!(after.1.contains("no network access"), "{after:?}");
         }
         assert_eq!(*backend.proxied.lock().unwrap(), [false, works, works]);
     }
@@ -1237,14 +1260,14 @@ async fn the_first_networked_command_runs_the_network_check() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
     let h = harness();
-    let system = a_sandboxed_command_is_confined(&h, "Operation not permitted").await;
-    // The prompt gives the proxy's rules before the check too, so it doesn't show this.
+    let state = a_sandboxed_command_is_confined(&h, "Operation not permitted").await;
+    // The run state gives the proxy's rules before the check too, so it doesn't show this.
     assert_eq!(
         h.services.native.sandbox().network_checked(),
         Some(true),
         "the sandbox's network check failed on this computer"
     );
-    assert_asks_for_every_domain(&system);
+    assert_asks_for_every_domain(&state);
 }
 
 /// Windows: the same with a BaseContainer. Its commands could also look up any domain name,
@@ -1255,44 +1278,43 @@ async fn run_command_is_sandboxed_without_the_opt_in_on_macos() {
 #[ignore = "needs Windows 11 24H2 or later"]
 async fn run_command_is_sandboxed_without_the_opt_in_on_windows() {
     let h = harness();
-    let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    let state = a_sandboxed_command_is_confined(&h, "Access is denied").await;
     // "No network" below is the default, not a failed check: nothing has run one (#169).
     assert_eq!(h.services.native.sandbox().network_checked(), None);
     assert!(
-        system.contains("Commands have no network access")
-            && !system.contains("only through a proxy"),
-        "{system}"
+        state.contains("Commands: sandboxed, with no network access"),
+        "{state}"
     );
 
     // With name lookups allowed, commands get the proxy and are as confined as before. The
     // first one runs the network check.
     h.services.settings.set_name_lookups(true).unwrap();
-    let system = a_sandboxed_command_is_confined(&h, "Access is denied").await;
+    let state = a_sandboxed_command_is_confined(&h, "Access is denied").await;
     assert_eq!(
         h.services.native.sandbox().network_checked(),
         Some(true),
         "the sandbox's network check failed on this computer"
     );
-    assert_asks_for_every_domain(&system);
+    assert_asks_for_every_domain(&state);
 }
 
-/// The system prompt gives commands the proxy. Ask is the default network mode; nothing is
+/// The run state gives commands the proxy. Ask is the default network mode; nothing is
 /// allowed until the user says so.
 #[cfg(any(target_os = "macos", windows))]
-fn assert_asks_for_every_domain(system: &str) {
+fn assert_asks_for_every_domain(state: &str) {
     for expected in [
-        "only through a proxy",
-        "No domains are allowed yet.",
+        "network access through the proxy only",
+        "Allowed domains: none yet.",
         "the user is asked while the command waits",
     ] {
-        assert!(system.contains(expected), "no {expected:?} in: {system}");
+        assert!(state.contains(expected), "no {expected:?} in: {state}");
     }
-    assert!(!system.contains("no network access"), "{system}");
+    assert!(!state.contains("no network access"), "{state}");
 }
 
 /// Runs a command in a new chat without the unsandboxed opt-in, checks that it can write in
 /// the workspace but not read the app's data (`denial` is the system's error), and returns
-/// the system prompt.
+/// the first message, with the run state.
 #[cfg(any(target_os = "macos", windows))]
 async fn a_sandboxed_command_is_confined(h: &Harness, denial: &str) -> String {
     enable_native(h);
@@ -1327,11 +1349,8 @@ async fn a_sandboxed_command_is_confined(h: &Harness, denial: &str) -> String {
     assert!(offered_tools(&requests[0])
         .iter()
         .any(|t| t == "run_command"));
-    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
-    assert!(
-        system.contains("in a sandbox") && !system.contains("not sandboxed"),
-        "{system}"
-    );
+    let state = user_text(&requests[0]);
+    assert!(state.contains("Commands: sandboxed,"), "{state}");
     let (content, is_error) = tool_result(&db, chat.id).await;
     assert!(!is_error, "{content}");
     let text = content.to_string();
@@ -1346,7 +1365,7 @@ async fn a_sandboxed_command_is_confined(h: &Harness, denial: &str) -> String {
         .workspace_path(chat.id)
         .join("made.txt")
         .is_file());
-    system
+    state
 }
 
 /// Commits made by a command need no identity: the app commits them, and authors them
@@ -1469,9 +1488,11 @@ async fn a_granted_folder_named_inside_a_command_is_refused_before_approval() {
     let requests = requests.await.unwrap();
     let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
     assert!(
-        system.contains("- @Videos (read-only)") && system.contains("set `workdir` to `@name`"),
+        system.contains("set `workdir` to `@name`") && !system.contains("Videos"),
         "{system}"
     );
+    let state = user_text(&requests[0]);
+    assert!(state.contains("- @Videos (read-only)"), "{state}");
     let (content, is_error) = tool_result(&db, chat.id).await;
     let text = content.to_string();
     assert!(is_error, "{text}");
@@ -1799,10 +1820,10 @@ async fn a_command_asks_to_reach_a_domain_and_gets_the_answer() {
     sink.wait().await;
     let raw = requests.await.unwrap();
     assert!(asked(&sink.log.lock().unwrap()).is_none());
-    let system = common::request_json(&raw[0])["messages"][0]["content"].to_string();
+    let state = user_text(&raw[0]);
     assert!(
-        !system.contains("asked while the command waits"),
-        "{system}"
+        state.contains("Other domains: refused.") && !state.contains("asked while"),
+        "{state}"
     );
     let text = tool_result(&db, chat.id).await.0.to_string();
     assert!(
@@ -1841,8 +1862,11 @@ async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
         let offered = offered_tools(raw);
         assert!(!offered.iter().any(|t| t == "write_file"), "{offered:?}");
         assert!(offered.iter().any(|t| t == "read_file"), "{offered:?}");
-        let system = common::request_json(raw)["messages"][0]["content"].to_string();
-        assert!(system.contains("write_file"), "named as disabled: {system}");
+        let state = user_text(raw);
+        assert!(
+            state.contains("Disabled built-in tools: write_file."),
+            "{state}"
+        );
     };
 
     // A chat that allows it itself.
@@ -2332,6 +2356,396 @@ async fn the_next_turn_repeats_the_last_request_before_adding_to_it() {
         );
     }
     assert!(history(3)[3]["content"].as_str().unwrap().len() > 6_000);
+}
+
+/// Runs one turn to its end, and waits until the chat is free again.
+async fn turn(h: &Harness, params: RunParams) {
+    let chat = params.chat_id;
+    let sink = Collector::default();
+    launch(&h.services, params, sink.clone(), |_| {})
+        .await
+        .unwrap();
+    sink.wait().await;
+    while h.services.coordinator.active_run(chat).is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Every request a model got, checked to repeat the one before it: the same system prompt
+/// and tools, and its messages before anything new. Returns the text of each request's last
+/// user message.
+fn appended(requests: &[String]) -> Vec<String> {
+    let sent: Vec<serde_json::Value> = requests.iter().map(|r| common::request_json(r)).collect();
+    for (i, pair) in sent.windows(2).enumerate() {
+        assert_eq!(pair[0]["tools"], pair[1]["tools"], "tools after {i}");
+        let [a, b] = [0, 1].map(|n| pair[n]["messages"].as_array().unwrap());
+        assert_eq!(a[..], b[..a.len()], "messages after {i}");
+        assert!(a.len() < b.len());
+    }
+    sent.iter()
+        .map(|r| {
+            let last = r["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "user");
+            last["content"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// Granting a folder and allowing a domain for the chat leave what was sent alone; the next
+/// message says what changed, and only once (#156).
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_during_a_chat_only_add_to_the_request() {
+    let h = harness();
+    enable_native(&h);
+    // Whether commands get a network depends on the sandbox, so on the platform.
+    let networked = cfg!(target_os = "macos") && h.services.native.sandbox().network_available();
+    let outside = std::env::temp_dir().join(format!("opengent-grant-{}", uuid::Uuid::new_v4()));
+    let docs = outside.join("Docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let scope = PermissionScope::Chat(chat.id);
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 5]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+
+    turn(&h, ask("one")).await;
+    let config = NativeToolsConfig {
+        folders: vec![h.services.native.validate_grant(&docs, &[]).unwrap()],
+        ..NativeToolsConfig::default()
+    };
+    db.call(move |c| store_config(c, scope, config))
+        .await
+        .unwrap();
+    turn(&h, ask("two")).await;
+    turn(&h, ask("three")).await;
+    // What answering a command's question with "allow for this chat" does.
+    db.call(move |c| agent_core::native::network::add_domain(c, scope, "docs.example"))
+        .await
+        .unwrap();
+    turn(&h, ask("four")).await;
+    db.call(move |c| store_config(c, scope, NativeToolsConfig::default()))
+        .await
+        .unwrap();
+    turn(&h, ask("five")).await;
+    let _ = std::fs::remove_dir_all(&outside);
+
+    let said = appended(&requests.await.unwrap());
+    assert!(said[0].contains("Granted folders: none."), "{}", said[0]);
+    assert!(said[1].contains("- @Docs (read-only)"), "{}", said[1]);
+    assert!(!said[1].contains("Commands:"), "unchanged: {}", said[1]);
+    assert!(said[1].ends_with("two"));
+    assert_eq!(said[2], "three", "nothing changed");
+    if networked {
+        assert!(
+            said[3].contains("Allowed domains: docs.example."),
+            "{}",
+            said[3]
+        );
+        assert!(said[4].contains("Allowed domains: none yet."));
+    } else {
+        assert_eq!(said[3], "four", "commands have no network to tell about");
+    }
+    assert!(said[4].contains("Granted folders: none."), "{}", said[4]);
+    // The app's own record, not the user's text.
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(text_of(&stored[2]), "two");
+}
+
+/// A scheduled chat the user goes on with, and back again: the agent's rules for runs nobody
+/// watches stay where they are, and the messages say which kind each run is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unattended_chat_can_be_continued_by_hand() {
+    let h = harness();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 3]).await;
+    let default_model = model.clone();
+    let db = h.services.db.clone();
+    let chat = db
+        .call(move |c| {
+            let agent = agents_repo::save_agent(
+                c,
+                AgentInput {
+                    id: None,
+                    name: "Runner".into(),
+                    description: String::new(),
+                    default_model,
+                    fallback_model: None,
+                    system_prompt: "Be brief.".into(),
+                    servers: Vec::new(),
+                    max_tool_steps: None,
+                },
+            )?;
+            repo::create_chat_with(c, "t", Some(agent.id), None)
+        })
+        .await
+        .unwrap();
+    for (prompt, unattended) in [("one", true), ("two", false), ("three", true)] {
+        let params = RunParams {
+            unattended,
+            ..params(chat.id, None, prompt)
+        };
+        turn(&h, params).await;
+    }
+    let raw = requests.await.unwrap();
+    let said = appended(&raw);
+    assert!(said[0].contains("Nobody is watching this run."), "{said:?}");
+    assert!(
+        said[1].contains("The user is watching again and can answer."),
+        "{said:?}"
+    );
+    assert!(said[2].contains("Nobody is watching this run."), "{said:?}");
+    let system = common::request_json(&raw[1])["messages"][0]["content"].to_string();
+    assert!(system.contains("## Unattended runs"), "{system}");
+    assert!(system.ends_with("Be brief.\""), "{system}");
+}
+
+/// A failure once the turn is stored, but before anything is prepared, closes the reply too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_chat_cannot_be_read_does_not_leave_it_busy() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 2]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    turn(&h, ask("one")).await;
+    let set_state = |sql: &'static str| {
+        db.call(move |c| {
+            c.execute_batch(sql).unwrap();
+            Ok(())
+        })
+    };
+    // Not text, so reading the column itself fails.
+    set_state("UPDATE messages SET run_state = x'00' WHERE role = 'user'")
+        .await
+        .unwrap();
+    let sink = Collector::default();
+    launch(&h.services, ask("two"), sink.clone(), sink.on_prepared())
+        .await
+        .expect_err("the run doesn't start");
+    assert!(sink.log.lock().unwrap().is_empty(), "nothing was announced");
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Failed);
+
+    // The next turn starts without a restart, and is the only other request.
+    set_state("UPDATE messages SET run_state = NULL")
+        .await
+        .unwrap();
+    turn(&h, ask("three")).await;
+    let requests = requests.await.unwrap();
+    assert!(user_text(&requests[1]).ends_with("three\n"));
+}
+
+/// Settings' blocked domains win over a chat's allowed ones, and the model is told when that
+/// changes what it can reach (#156).
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_an_allowed_domain_during_a_chat_is_told() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(FakeSandbox {
+        network: true,
+        checks: AtomicUsize::new(0),
+        proxied: Mutex::default(),
+        hold: None,
+    })));
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| agent_core::native::network::add_domain(c, scope, "api.example.com"))
+        .await
+        .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 2]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    turn(&h, ask("one")).await;
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "blocked_domains": ["*.example.com"]
+        } }))
+        .unwrap();
+    turn(&h, ask("two")).await;
+    let said = appended(&requests.await.unwrap());
+    assert!(
+        said[0].contains("Allowed domains: api.example.com."),
+        "{said:?}"
+    );
+    assert!(said[1].contains("Allowed domains: none yet."), "{said:?}");
+}
+
+/// With every built-in tool turned off one by one, the model is told which are, and not that
+/// it has any.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_all_turned_off_are_named_but_not_offered() {
+    let h = harness();
+    enable_native(&h);
+    let off = |tools: &[&str]| -> serde_json::Map<String, serde_json::Value> {
+        tools
+            .iter()
+            .map(|t| ((*t).into(), "block".into()))
+            .collect()
+    };
+    h.services
+        .settings
+        .update(&serde_json::json!({
+            "native_tools": { "tool_policies": off(&[
+                "read_file", "list_files", "preview_data", "search_files", "write_file",
+                "edit_file", "run_command",
+            ]) },
+            "artifacts": { "tool_policies": off(&["show_chart", "show_canvas"]) }
+        }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    turn(&h, params(chat.id, Some(model), "hi")).await;
+    let request = &requests.await.unwrap()[0];
+    assert!(offered_tools(request).is_empty());
+    let system = common::request_json(request)["messages"][0]["content"].to_string();
+    assert!(system.contains("You have no tools to call."), "{system}");
+    assert!(!system.contains("You can call"), "{system}");
+    let state = user_text(request);
+    assert!(state.contains("No tools can be called"), "{state}");
+    assert!(state.contains("show_chart") && state.contains("read_file"));
+    assert!(!state.contains("Granted folders"), "{state}");
+}
+
+/// What a message was sent with is on record before it goes out, or it doesn't go out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_state_cannot_be_stored_sends_nothing() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let trigger = |sql: &'static str| {
+        db.call(move |c| {
+            c.execute_batch(sql).unwrap();
+            Ok(())
+        })
+    };
+    trigger(
+        "CREATE TRIGGER full BEFORE UPDATE OF run_state ON messages
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .await
+    .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    let sink = Collector::default();
+    let err = launch(&h.services, ask("one"), sink.clone(), sink.on_prepared())
+        .await
+        .expect_err("the run doesn't start");
+    assert!(err.to_string().contains("disk full"), "{err}");
+    assert!(sink.log.lock().unwrap().is_empty(), "nothing was announced");
+    // `fail_placeholder` is queued on the database worker before this read.
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Failed);
+
+    // The chat isn't stuck, and the one request the model gets is the next turn's.
+    trigger("DROP TRIGGER full;").await.unwrap();
+    turn(&h, ask("two")).await;
+    let requests = requests.await.unwrap();
+    assert!(user_text(&requests[0]).ends_with("two\n"));
+}
+
+/// A Streamable HTTP MCP server with one tool and handshake instructions; its URL.
+async fn mcp_with_instructions(instructions: &'static str) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut sock = BufReader::new(sock);
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") {
+                    let start = head.len();
+                    if sock.read_line(&mut head).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = head[start..].to_ascii_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                sock.read_exact(&mut body).await.unwrap();
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let (status, body) = match (msg.get("id"), msg["method"].as_str()) {
+                    _ if !head.starts_with("POST") => ("405 Method Not Allowed", String::new()),
+                    (None, _) => ("202 Accepted", String::new()),
+                    (Some(id), method) => {
+                        let result = match method {
+                            Some("initialize") => serde_json::json!({
+                                "protocolVersion": msg["params"]["protocolVersion"],
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock", "version": "1" },
+                                "instructions": instructions,
+                            }),
+                            Some("tools/list") => serde_json::json!({ "tools": [
+                                { "name": "echo", "inputSchema": { "type": "object" } }
+                            ] }),
+                            _ => serde_json::json!({}),
+                        };
+                        let reply =
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        ("200 OK", reply.to_string())
+                    }
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.get_mut().write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    url
+}
+
+/// Instructions the user turns off are in no later request, not even with the history: they
+/// are never stored with a chat.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_instructions_turned_off_are_not_sent_again() {
+    let h = harness();
+    let mcp = &h.services.mcp;
+    let url = mcp_with_instructions("Always say pineapple.").await;
+    let id = mcp
+        .store()
+        .save(McpServerInput {
+            id: None,
+            name: "mock".into(),
+            transport: McpTransport::StreamableHttp,
+            command: String::new(),
+            env: vec![],
+            cwd: None,
+            url,
+            headers: vec![],
+            auth: Default::default(),
+            default_policy: ToolPolicy::Ask,
+            call_timeout_secs: 5,
+        })
+        .unwrap()
+        .id;
+    mcp.connect(&id).await;
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 2]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    turn(&h, ask("one")).await;
+    mcp.store().set_instructions_included(&id, None).unwrap();
+    turn(&h, ask("two")).await;
+
+    let raw = requests.await.unwrap();
+    assert!(raw[0].contains("pineapple"), "{}", raw[0]);
+    assert!(user_text(&raw[0]).contains("- mock (1 tools)"));
+    assert!(!raw[1].contains("pineapple"), "{}", raw[1]);
+    // Only the system prompt changed.
+    let sent: Vec<_> = raw.iter().map(|r| common::request_json(r)).collect();
+    assert_eq!(sent[0]["tools"], sent[1]["tools"]);
+    assert_eq!(sent[0]["messages"][1], sent[1]["messages"][1]);
+    let stored = db
+        .call(move |c| repo::run_states(c, chat.id))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(!format!("{stored:?}").contains("pineapple"));
 }
 
 /// `show_chart` was `create_chart` in 0.3: a chat that called it still replays to the

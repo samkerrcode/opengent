@@ -37,7 +37,7 @@ pub(crate) struct RunNetwork {
     db: Db,
     scope: PermissionScope,
     asks: RunAsks,
-    /// The scope's allowed domains when the run started (for the system prompt; each
+    /// The scope's allowed domains when the run started (for the run state; each
     /// command reads the list anew).
     start_domains: Vec<String>,
     /// The user's answers in this run.
@@ -132,15 +132,23 @@ impl RunNetwork {
         }
     }
 
-    /// What the system prompt says about the network, from `settings` and the scope's list
+    /// What the model is told about the network, from `settings` and the scope's list
     /// at run start; `None` when it's off.
     pub fn brief(&self, settings: &NativeToolsSettings) -> Option<NetworkBrief> {
         if settings.network == CommandNetwork::Off {
             return None;
         }
-        let mut allowed = settings.allowed_domains.clone();
-        for d in &self.start_domains {
-            if !allowed.contains(d) {
+        // Lists are kept in the order they were added to. Only the first few are shown to the
+        // model, and one just allowed should be among them.
+        let blocked = parse_rules(&settings.blocked_domains);
+        let mut allowed: Vec<String> = Vec::new();
+        let own = self.start_domains.iter().rev();
+        for d in own.chain(settings.allowed_domains.iter().rev()) {
+            // As the gate has it: blocked entries win, and one it can't read opens nothing.
+            let opens = d
+                .parse::<DomainRule>()
+                .is_ok_and(|rule| !blocked.iter().any(|b| rule.is_blocked_by(b)));
+            if opens && !allowed.contains(d) {
                 allowed.push(d.clone());
             }
         }
@@ -508,6 +516,32 @@ mod tests {
             .update(&json!({ "native_tools": { "network": "off" } }))
             .unwrap();
         assert!(f.run(RunAsks::unattended()).command_gate().is_none());
+    }
+
+    /// What the model is told is open is, and the newest entries come first (#156).
+    #[test]
+    fn the_brief_leaves_out_what_is_blocked_and_puts_the_newest_first() {
+        let f = fixture(json!({
+            "network": "allowed",
+            "allowed_domains": ["old.test", "*.example.com", "new.test"],
+            "blocked_domains": ["gone.test", "bad.example.com"]
+        }));
+        for d in ["z.test", "gone.test", "old.test", "a.test"] {
+            f.add(d);
+        }
+        let run = RunNetwork::new(
+            f.settings.clone(),
+            f.db.clone(),
+            f.scope,
+            RunAsks::unattended(),
+            f.listed(),
+        );
+        let brief = run.brief(&f.settings.get().native_tools).unwrap();
+        // `*.example.com` stays: the block closes only a part of it.
+        assert_eq!(
+            brief.allowed,
+            ["a.test", "old.test", "z.test", "new.test", "*.example.com"]
+        );
     }
 
     #[tokio::test]

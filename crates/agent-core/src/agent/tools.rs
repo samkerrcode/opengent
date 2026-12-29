@@ -23,8 +23,16 @@ use crate::providers::{ToolSpec, MAX_TOOL_NAME};
 pub const FIND_TOOLS: &str = "find_tools";
 /// Cap on tool result text kept in history and sent back to the model.
 pub const MAX_TOOL_RESULT_CHARS: usize = 40_000;
-/// On-demand mode keeps at most this many loaded tools (most recently used win).
+/// On-demand mode keeps at most this many loaded tools.
 const MAX_LOADED_TOOLS: usize = 32;
+/// Going over that unloads the least recently used down to this many at once: each time
+/// changes the definitions already sent, which loses the provider's cache. No fewer than one
+/// `find_tools` call can load, so what it just found stays.
+const KEPT_LOADED_TOOLS: usize = 24;
+/// The most tools one `find_tools` call loads.
+const MAX_FOUND_TOOLS: usize = 20;
+/// The part of a `find_tools` result that names what it loaded.
+pub(crate) const LOADED_TOOLS_PART: &str = "loaded_tools";
 
 /// How tool definitions are sent to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -300,13 +308,14 @@ fn find_tools_spec(search_limit: usize) -> ToolSpec {
         description: "Search the tools available from the user's connected MCP servers and load \
             the best matches so you can call them. Use a few keywords describing the capability \
             you need (for example \"read file\" or \"create github issue\"). Loaded tools stay \
-            available for the rest of the conversation; search again if none fit."
+            available in later messages; when many are loaded, the ones unused the longest are \
+            unloaded, and searching loads them again."
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "Keywords describing the needed capability." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": format!("Maximum tools to load (default {search_limit}).") }
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_FOUND_TOOLS, "description": format!("Maximum tools to load (default {search_limit}).") }
             },
             "required": ["query"]
         }),
@@ -374,6 +383,14 @@ pub fn cap_result_with(content: Value, max_chars: usize) -> Value {
                     }
                 }
             }
+            Some(LOADED_TOOLS_PART) => {
+                // What a stored chat's loaded tools are restored from, so it survives any
+                // budget. Bounded like `find_tools`' own.
+                let mut names = loaded_names(&json!([p]));
+                names.truncate(MAX_FOUND_TOOLS);
+                names.retain(|n| n.len() <= MAX_TOOL_NAME);
+                p = json!({ "type": LOADED_TOOLS_PART, "names": names });
+            }
             Some(crate::artifacts::ARTIFACT_PART) => {
                 // A reference to a stored artifact (a chart or a canvas): small, and what the UI
                 // renders the result from, so it survives any budget. Only its known fields are
@@ -420,8 +437,10 @@ pub struct RunTools {
     /// Per-result character budget: `MAX_TOOL_RESULT_CHARS` capped further for small
     /// context windows so one result can't swamp the model.
     pub result_cap: usize,
-    /// On-demand mode: exposed names currently loaded, oldest first.
-    loaded: Vec<String>,
+    /// On-demand mode: the tools loaded by the messages so far.
+    loaded: Loaded,
+    /// Loaded by the step in progress: offered at once, and part of `loaded` when it ends.
+    loading: Vec<String>,
     /// Exposed names of user-disabled tools: never offered, but recognized at dispatch so
     /// the model is told "disabled" rather than "unknown" / "call find_tools".
     disabled: HashSet<String>,
@@ -441,28 +460,26 @@ impl RunTools {
         history: &[Message],
         context_window: u32,
     ) -> Self {
-        let mut loaded = Vec::new();
-        if on_demand {
-            let loadable = loadable(&catalog);
-            for m in history {
-                replay_use(&mut loaded, m, &loadable);
-            }
-        }
         let pinned = catalog
             .iter()
             .filter(|e| is_reserved_server(&e.server_id))
             .map(|e| e.spec.name.clone())
             .collect();
-        Self {
+        let mut tools = Self {
             host,
             catalog,
             on_demand,
-            search_limit: search_limit.clamp(1, 20),
+            search_limit: search_limit.clamp(1, MAX_FOUND_TOOLS),
             result_cap: result_cap_for(context_window),
-            loaded,
+            loaded: Loaded::default(),
+            loading: Vec::new(),
             disabled: HashSet::new(),
             pinned,
+        };
+        for m in history {
+            tools.finish_step(&m.blocks);
         }
+        tools
     }
 
     /// Registers the exposed names of user-disabled tools (see `is_disabled`).
@@ -485,29 +502,53 @@ impl RunTools {
 
     /// Whether the next request carries this entry's definition.
     fn offered(&self, name: &str) -> bool {
-        !self.on_demand || self.pinned.contains(name) || self.loaded.iter().any(|n| n == name)
+        !self.on_demand
+            || self.pinned.contains(name)
+            || self.loaded.contains(name)
+            || self.loading.iter().any(|n| n == name)
     }
 
-    fn touch(&mut self, name: &str) {
-        if self.pinned.contains(name) || !self.catalog.iter().any(|e| e.spec.name == name) {
+    /// In the catalog, and loaded on demand rather than always offered.
+    fn loadable(&self, name: &str) -> bool {
+        !self.pinned.contains(name) && self.catalog.iter().any(|e| e.spec.name == name)
+    }
+
+    /// Takes in the tools that a finished step loaded and called, from its blocks as they are
+    /// stored. A later run does the same with the stored history, so it offers exactly what
+    /// this one ended with.
+    pub fn finish_step(&mut self, blocks: &[ContentBlock]) {
+        self.loading.clear();
+        if !self.on_demand {
             return;
         }
-        touch_loaded(&mut self.loaded, name);
+        for name in tools_used(blocks) {
+            if self.loadable(&name) {
+                self.loaded.touch(&name);
+            }
+        }
     }
 
-    /// Definitions to send with the next request.
+    /// Definitions to send with the next request: built-in tools in their fixed order, then
+    /// loaded ones in the order they were loaded, so one more changes nothing before it.
     pub fn specs(&self) -> Vec<ToolSpec> {
         if !self.on_demand {
             return self.catalog.iter().map(|e| e.spec.clone()).collect();
         }
         let mut specs = vec![find_tools_spec(self.search_limit)];
-        specs.extend(
-            self.catalog
-                .iter()
-                .filter(|e| self.offered(&e.spec.name))
-                .map(|e| e.spec.clone()),
-        );
+        specs.extend(self.offered_on_demand().map(|e| e.spec.clone()));
         specs
+    }
+
+    fn offered_on_demand(&self) -> impl Iterator<Item = &ToolEntry> {
+        let find = |name: &String| self.catalog.iter().find(|e| e.spec.name == *name);
+        let pinned = self
+            .catalog
+            .iter()
+            .filter(|e| self.pinned.contains(&e.spec.name));
+        let loading = self.loading.iter().filter(|n| !self.loaded.contains(n));
+        pinned
+            .chain(self.loaded.names().filter_map(find))
+            .chain(loading.filter_map(find))
     }
 
     /// Estimated prompt cost of the definitions `specs()` will send (cached per entry, so
@@ -517,38 +558,8 @@ impl RunTools {
             return self.catalog.iter().map(|e| e.def_tokens).sum();
         }
         let find = find_tools_spec(self.search_limit);
-        let mut tokens = definitions_tokens([&find]);
-        tokens += self
-            .catalog
-            .iter()
-            .filter(|e| self.offered(&e.spec.name))
-            .map(|e| e.def_tokens)
-            .sum::<u32>();
-        tokens
-    }
-
-    /// `definition_tokens` as it was at each message of `history`, when only the tools
-    /// loaded by then were offered. Empty when tools don't load on demand: it never changed.
-    pub fn definition_tokens_at(&self, history: &[Message]) -> Vec<u32> {
-        if !self.on_demand {
-            return Vec::new();
-        }
-        let always = definitions_tokens([&find_tools_spec(self.search_limit)])
-            + self
-                .catalog
-                .iter()
-                .filter(|e| self.pinned.contains(&e.spec.name))
-                .map(|e| e.def_tokens)
-                .sum::<u32>();
-        let loadable = loadable(&self.catalog);
-        let mut loaded = Vec::new();
-        history
-            .iter()
-            .map(|m| {
-                replay_use(&mut loaded, m, &loadable);
-                always + loaded.iter().map(|n| loadable[n.as_str()]).sum::<u32>()
-            })
-            .collect()
+        let loaded: u32 = self.offered_on_demand().map(|e| e.def_tokens).sum();
+        definitions_tokens([&find]) + loaded
     }
 
     /// Marks a catalog tool as loaded so the next request offers its definition. Returns
@@ -557,7 +568,9 @@ impl RunTools {
         if !self.catalog.iter().any(|e| e.spec.name == name) {
             return false;
         }
-        self.touch(name);
+        if !self.offered(name) {
+            self.loading.push(name.to_owned());
+        }
         true
     }
 
@@ -583,7 +596,7 @@ impl RunTools {
         let limit = arguments
             .get("limit")
             .and_then(Value::as_u64)
-            .map(|l| (l as usize).clamp(1, 20))
+            .map(|l| (l as usize).clamp(1, MAX_FOUND_TOOLS))
             .unwrap_or(self.search_limit);
         // Pinned tools are always available; searching only ranks the rest.
         let hits: Vec<usize> = search(&self.catalog, query, limit + self.pinned.len())
@@ -630,50 +643,55 @@ impl RunTools {
             .collect::<Vec<_>>()
             .join("\n");
         for n in &names {
-            self.touch(n);
+            self.load(n);
         }
         ToolOutput {
             content: json!([
                 { "type": "text", "text": format!("Loaded {} tool(s); you can call them now:\n{lines}", names.len()) },
-                { "type": "loaded_tools", "names": names },
+                { "type": LOADED_TOOLS_PART, "names": names },
             ]),
             is_error: false,
         }
     }
 }
 
-/// Makes `name` the most recently used of the loaded tools, dropping the oldest over the limit.
-fn touch_loaded(loaded: &mut Vec<String>, name: &str) {
-    loaded.retain(|n| n != name);
-    loaded.push(name.to_owned());
-    if loaded.len() > MAX_LOADED_TOOLS {
-        loaded.remove(0);
+/// The tools loaded on demand, in the order they were loaded. At most `MAX_LOADED_TOOLS`.
+#[derive(Debug, Default)]
+struct Loaded {
+    /// Each with when it was last used.
+    tools: Vec<(String, u64)>,
+    uses: u64,
+}
+
+impl Loaded {
+    fn contains(&self, name: &str) -> bool {
+        self.tools.iter().any(|(n, _)| n == name)
     }
-}
 
-/// The catalog's tools that load on demand, with what their definitions cost. Built-in tools
-/// are always offered instead.
-fn loadable(catalog: &[ToolEntry]) -> HashMap<&str, u32> {
-    catalog
-        .iter()
-        .filter(|e| !is_reserved_server(&e.server_id))
-        .map(|e| (e.spec.name.as_str(), e.def_tokens))
-        .collect()
-}
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.tools.iter().map(|(n, _)| n)
+    }
 
-/// Brings `loaded` up to date with the tools a stored message used. The one replay behind
-/// both what a run offers and what past requests are costed at, so the two agree.
-fn replay_use(loaded: &mut Vec<String>, m: &Message, loadable: &HashMap<&str, u32>) {
-    for name in tools_used(m) {
-        if loadable.contains_key(name.as_str()) {
-            touch_loaded(loaded, &name);
+    /// Loads `name`, or marks it used where it is.
+    fn touch(&mut self, name: &str) {
+        self.uses += 1;
+        if let Some((_, used)) = self.tools.iter_mut().find(|(n, _)| n == name) {
+            *used = self.uses;
+            return;
+        }
+        self.tools.push((name.to_owned(), self.uses));
+        if self.tools.len() > MAX_LOADED_TOOLS {
+            let mut uses: Vec<u64> = self.tools.iter().map(|(_, used)| *used).collect();
+            uses.sort_unstable();
+            let oldest_kept = uses[uses.len() - KEPT_LOADED_TOOLS];
+            self.tools.retain(|(_, used)| *used >= oldest_kept);
         }
     }
 }
 
-/// Names of the tools a stored message called or loaded, in order.
-fn tools_used(m: &Message) -> Vec<String> {
-    m.blocks
+/// Names of the tools that a stored message or step called or loaded, in order.
+fn tools_used(blocks: &[ContentBlock]) -> Vec<String> {
+    blocks
         .iter()
         .flat_map(|b| match b {
             ContentBlock::ToolCall { name, .. } => vec![name.clone()],
@@ -688,7 +706,7 @@ fn loaded_names(content: &Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p.get("type").and_then(Value::as_str) == Some("loaded_tools"))
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some(LOADED_TOOLS_PART))
         .flat_map(|p| {
             p.get("names")
                 .and_then(Value::as_array)
@@ -827,61 +845,159 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn past_definition_costs_count_only_what_was_loaded_by_then() {
+    fn many(n: usize) -> Vec<ToolEntry> {
         let mut namer = ToolNamer::new();
-        let mut catalog: Vec<ToolEntry> = (0..MAX_LOADED_TOOLS + 2)
-            .map(|i| entry("fs", &format!("t{i}"), &"d".repeat(30 * i), &mut namer))
-            .collect();
-        let names: Vec<String> = catalog.iter().map(|e| e.spec.name.clone()).collect();
-        catalog.push(pinned_entry("read_file"));
-        let loads = |names: &[String]| Message {
-            role: Role::Assistant,
-            blocks: vec![ContentBlock::ToolResult {
-                call_id: "c".into(),
-                content: json!([{ "type": "loaded_tools", "names": names }]),
-                is_error: false,
-                status: None,
-            }],
-        };
-        let history = [
-            Message::text(Role::User, "hi"),
-            loads(&names[..2]),
-            Message::text(Role::User, "more"),
-            // Past the limit: the oldest are no longer offered.
-            loads(&names[2..]),
-            Message::text(Role::User, "again"),
-            // A built-in tool takes no slot, so using one drops nothing.
-            Message {
-                role: Role::Assistant,
-                blocks: vec![ContentBlock::ToolCall {
-                    id: "r".into(),
-                    name: "read_file".into(),
-                    arguments: json!({}),
-                    server: None,
-                    tool: None,
-                }],
-            },
-            Message::text(Role::User, "and again"),
-        ];
-        let tools = |history: &[Message], on_demand| {
-            let host = Arc::new(NoopHost);
-            RunTools::new(host, catalog.clone(), on_demand, 5, history, 8192)
-        };
-        let at = tools(&history, true).definition_tokens_at(&history);
-        // What a run started at each message was offered.
-        let then: Vec<u32> = (1..=history.len())
-            .map(|n| tools(&history[..n], true).definition_tokens())
-            .collect();
-        assert_eq!(at, then);
-        assert!(at[0] < at[1] && at[1] == at[2] && at[2] < at[3], "{at:?}");
-        assert_eq!(at[3], at[6], "{at:?}");
-        for name in &names[2..] {
-            assert!(tools(&history, true).entry(name).is_some(), "{name}");
+        (0..n)
+            .map(|i| entry("fs", &format!("t{i}"), "d", &mut namer))
+            .collect()
+    }
+
+    fn names(t: &RunTools) -> Vec<String> {
+        t.specs().into_iter().map(|s| s.name).skip(1).collect()
+    }
+
+    fn call(name: &str) -> ContentBlock {
+        ContentBlock::ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: json!({}),
+            server: None,
+            tool: None,
         }
-        assert!(tools(&history, false)
-            .definition_tokens_at(&history)
-            .is_empty());
+    }
+
+    fn result(content: Value) -> ContentBlock {
+        ContentBlock::ToolResult {
+            call_id: "c".into(),
+            content,
+            is_error: false,
+            status: None,
+        }
+    }
+
+    fn found(names: &[String]) -> ContentBlock {
+        result(json!([{ "type": LOADED_TOOLS_PART, "names": names }]))
+    }
+
+    /// Definitions already sent stay where they are: a new one goes last, and using one
+    /// doesn't move it.
+    #[test]
+    fn loaded_tools_are_offered_in_the_order_they_were_loaded() {
+        let host = Arc::new(NoopHost);
+        let mut catalog = many(5);
+        catalog.push(pinned_entry("read_file"));
+        let mut tools = RunTools::new(host, catalog, true, 5, &[], 8192);
+        for step in [
+            vec![call("fs__t3"), call("fs__t1")],
+            vec![call("fs__t3")],
+            vec![call("fs__t0"), call("read_file"), call("fs__t1")],
+        ] {
+            let before = names(&tools);
+            tools.finish_step(&step);
+            assert!(names(&tools).starts_with(&before), "{before:?}");
+        }
+        assert_eq!(names(&tools), ["read_file", "fs__t3", "fs__t1", "fs__t0"]);
+    }
+
+    #[test]
+    fn going_over_the_limit_unloads_the_least_recently_used_at_once() {
+        let catalog = many(MAX_LOADED_TOOLS + MAX_FOUND_TOOLS);
+        let all: Vec<String> = catalog.iter().map(|e| e.spec.name.clone()).collect();
+        let mut tools = RunTools::new(Arc::new(NoopHost), catalog, true, 5, &[], 8192);
+        tools.finish_step(&[found(&all[..MAX_LOADED_TOOLS])]);
+        // The first loaded, but used since.
+        tools.finish_step(&[call(&all[0])]);
+        assert_eq!(names(&tools), all[..MAX_LOADED_TOOLS], "at the limit");
+        tools.finish_step(&[found(&all[MAX_LOADED_TOOLS..=MAX_LOADED_TOOLS])]);
+        let mut left = vec![all[0].clone()];
+        let kept = MAX_LOADED_TOOLS + 2 - KEPT_LOADED_TOOLS;
+        left.extend_from_slice(&all[kept..=MAX_LOADED_TOOLS]);
+        assert_eq!(names(&tools), left, "one step down, in the same order");
+        assert_eq!(left.len(), KEPT_LOADED_TOOLS);
+        assert!(tools.entry(&all[1]).is_none(), "no longer callable");
+        // Whatever was loaded, one search's finds are all still there afterwards.
+        for n in 0..=MAX_LOADED_TOOLS {
+            let mut tools = RunTools::new(Arc::new(NoopHost), many(all.len()), true, 5, &[], 8192);
+            tools.finish_step(&[found(&all[..n])]);
+            let last = &all[all.len() - MAX_FOUND_TOOLS..];
+            tools.finish_step(&[found(last)]);
+            let offered = names(&tools);
+            assert!(last.iter().all(|t| offered.contains(t)), "after {n}");
+            assert!(offered.len() <= MAX_LOADED_TOOLS);
+        }
+    }
+
+    /// Whatever a run does, the next turn, from the stored blocks, offers what it ended with.
+    #[test]
+    fn a_later_run_restores_exactly_what_a_run_ended_with() {
+        use crate::agent::compaction::tests::Rng;
+        let catalog = many(60);
+        let tools = |history: &[Message]| {
+            RunTools::new(Arc::new(NoopHost), catalog.clone(), true, 5, history, 8192)
+        };
+        let mut evictions = 0;
+        for seed in 0..30 {
+            let mut rng = Rng(seed);
+            let mut live = tools(&[]);
+            let mut history = Vec::new();
+            for _ in 0..15 {
+                let mut stored = Vec::new();
+                for _ in 0..rng.below(6) {
+                    let mut step = Vec::new();
+                    let mut results = Vec::new();
+                    for _ in 0..1 + rng.below(4) {
+                        let name = format!("fs__t{}", rng.below(60));
+                        if rng.chance(40) {
+                            step.push(call(FIND_TOOLS));
+                            let query =
+                                json!({ "query": format!("t{}", rng.below(9)), "limit": 9 });
+                            results.push(result(cap_result_with(
+                                live.find_tools(&query).content,
+                                2_000,
+                            )));
+                        } else {
+                            // As the coordinator does for a tool that isn't loaded yet.
+                            live.load(&name);
+                            assert!(live.entry(&name).is_some(), "callable at once");
+                            step.push(call(&name));
+                            results.push(result(json!([])));
+                        }
+                    }
+                    step.append(&mut results);
+                    let before = names(&live).len();
+                    live.finish_step(&step);
+                    evictions += usize::from(names(&live).len() < before);
+                    stored.extend(step);
+                }
+                history.push(Message {
+                    role: Role::Assistant,
+                    blocks: stored,
+                });
+                assert_eq!(names(&tools(&history)), names(&live), "seed {seed}");
+                assert_eq!(
+                    tools(&history).definition_tokens(),
+                    live.definition_tokens()
+                );
+            }
+        }
+        assert!(evictions > 20, "{evictions}");
+    }
+
+    /// Without its names, what a search loaded would be gone on the next step.
+    #[test]
+    fn cap_result_keeps_the_names_of_loaded_tools() {
+        let all: Vec<String> = (0..MAX_FOUND_TOOLS + 3).map(|i| format!("t{i}")).collect();
+        let capped = cap_result_with(
+            json!([
+                { "type": "text", "text": "x".repeat(100) },
+                { "type": LOADED_TOOLS_PART, "names": all, "extra": "y".repeat(1000) },
+                { "type": LOADED_TOOLS_PART, "names": ["z".repeat(1000)] },
+            ]),
+            10,
+        );
+        assert_eq!(capped[1]["names"], json!(all[..MAX_FOUND_TOOLS]));
+        assert!(capped[1].get("extra").is_none());
+        assert_eq!(capped[2]["names"], json!([]));
     }
 
     #[test]
@@ -907,7 +1023,7 @@ pub(crate) mod tests {
             .unwrap()
             .contains(&json!("read_file")));
         assert!(
-            tools.loaded.iter().all(|n| n != "read_file"),
+            !tools.loaded.contains("read_file") && !tools.loading.contains(&"read_file".into()),
             "no loaded slot"
         );
 

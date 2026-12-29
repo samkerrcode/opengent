@@ -27,7 +27,7 @@ use crate::sandbox::proxy::{Proxy, SystemUpstream};
 use crate::settings::{NativeToolsSettings, Settings, SettingsStore};
 use crate::storage::{self, AttachmentMeta, AttachmentStore, Db};
 
-/// What the system prompt says about the built-in tools.
+/// What the model is told about the built-in tools.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BuiltinBrief {
     /// Set when the native file tools are offered (or all turned off) in this run.
@@ -52,10 +52,11 @@ pub struct NativeBrief {
     pub network: Option<NetworkBrief>,
 }
 
-/// What the system prompt says about commands' network access.
+/// What the model is told about commands' network access.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetworkBrief {
-    /// Settings' and the chat's or agent's allowed domains.
+    /// The chat's or agent's allowed domains, then Settings', the newest first in each: the
+    /// model is shown only so many. Without those that a blocked entry closes.
     pub allowed: Vec<String>,
     /// The user is asked about other domains while the command waits.
     pub asks: bool,
@@ -492,9 +493,9 @@ impl BuiltinHost {
         (brief.native.is_some() || brief.artifacts.is_some()).then_some((entries, disabled, brief))
     }
 
-    /// What confined commands may reach, for the system prompt. Until a command has needed
+    /// What confined commands may reach, for the run state. Until a command has needed
     /// the network, nobody knows whether the sandbox can hold one to a proxy, and a run that
-    /// may never use it isn't the place to find out: the prompt then describes the rules a
+    /// may never use it isn't the place to find out: the state then describes the rules a
     /// proxied command gets, and if the check fails, the command's result says it had no
     /// network (`NetworkUse::Unavailable`).
     fn network_brief(&self, settings: &Settings) -> Option<NetworkBrief> {
