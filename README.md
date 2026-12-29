@@ -219,8 +219,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
   - *Google Gemini* — AI Studio keys only; no Vertex AI, and no images inside tool results.
   - *Anthropic* — no Bedrock or Vertex, and no prompt caching until [Phase 6](#roadmap).
   - *xAI* — no file search or `previous_response_id` chaining.
-- **Context.** When a chat outgrows the model's context window, the oldest turns are trimmed;
-  there is no summarization yet.
+- **Context.** When a chat outgrows the model's context window, old tool results and images are
+  reduced first, then the oldest turns are left out; there is no summarization yet.
 - **Native tools** work on UTF-8 text files only, and a workspace has no total size limit.
   Per-tool limits are in the [feature guide](docs/features.md#native-tools--workspace).
 - **Commands on Windows.** `run_command` has no sandbox on Windows 10 or Windows 11 before
