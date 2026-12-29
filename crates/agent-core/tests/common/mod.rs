@@ -68,10 +68,15 @@ pub async fn serve_once(
 }
 
 /// Reads one request, then answers with `body` (200 OK) once `delay` has passed; with no
-/// `delay` it holds the connection open and never answers. Returns the origin.
-pub async fn serve_late(body: &'static [u8], delay: Option<Duration>) -> String {
+/// `delay` it holds the connection open and never answers. Returns the origin, and a receiver
+/// that resolves once the whole request has been read.
+pub async fn serve_late(
+    body: &'static [u8],
+    delay: Option<Duration>,
+) -> (String, oneshot::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (received_tx, received) = oneshot::channel();
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; 64 * 1024];
@@ -82,6 +87,7 @@ pub async fn serve_late(body: &'static [u8], delay: Option<Duration>) -> String 
                 Ok(n) => req.extend_from_slice(&buf[..n]),
             }
         }
+        let _ = received_tx.send(());
         let Some(delay) = delay else {
             // Until the client gives up.
             let _ = sock.read(&mut buf).await;
@@ -95,7 +101,7 @@ pub async fn serve_late(body: &'static [u8], delay: Option<Duration>) -> String 
         let _ = sock.write_all(head.as_bytes()).await;
         let _ = sock.write_all(body).await;
     });
-    origin
+    (origin, received)
 }
 
 /// Accepts one connection per entry, serving `responses[i]` (an SSE body, 200 OK) to request

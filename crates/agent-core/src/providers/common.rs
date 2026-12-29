@@ -47,9 +47,10 @@ where
 }
 
 /// Sends `req` and fails on a non-success status with a readable, bounded error message.
-/// `idle_timeout` bounds the wait for the response headers, as `pump_sse` bounds each wait
-/// after them: a busy provider may accept a request long before it starts to answer. An
-/// unreachable server fails sooner, through the HTTP client's own connect timeout.
+/// `idle_timeout` bounds everything up to the response headers (connecting, sending the
+/// request and the wait for an answer), as `pump_sse` bounds each wait after them: a busy
+/// provider may accept a request long before it starts to answer. An unreachable server fails
+/// sooner, through the HTTP client's own connect timeout.
 pub async fn send_checked(
     req: reqwest::RequestBuilder,
     base_url: &str,
@@ -59,8 +60,8 @@ pub async fn send_checked(
         .await
         .map_err(|_| {
             Error::Provider(format!(
-                "no response from {base_url} for {idle_timeout:?} — the provider may be \
-                 overloaded, try again later"
+                "no response from {base_url} within {idle_timeout:?} — the provider may be busy \
+                 or still loading the model, or the request may be slow to send; try again later"
             ))
         })?
         .map_err(|e| map_transport(base_url, e))?;

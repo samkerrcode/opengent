@@ -259,10 +259,11 @@ input where the model does. More native providers are on the
 [roadmap](../README.md#planned-features).
 
 **Slow or unreachable servers.** A server that can't be reached within 15 seconds fails the
-reply with *could not connect*. Once connected, the app waits for the reply to start, and
-then for each next part of it, for up to 3 minutes (xAI: 3 minutes 45 seconds,
-OpenAI-compatible: 90 seconds) before it reports that the provider went silent. You can stop
-the reply at any time while it waits.
+reply with *could not connect*. Otherwise the app allows up to 3 minutes (xAI: 3 minutes 45
+seconds, OpenAI-compatible: 90 seconds) for the reply to start, and as long again for each
+next part of it, before it reports that nothing came. The time for the reply to start includes
+connecting and sending the request, so large attachments on a slow connection count towards
+it. You can stop the reply at any time while it waits.
 
 #### OpenAI
 

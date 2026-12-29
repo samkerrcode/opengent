@@ -10,6 +10,7 @@ use agent_core::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvi
 use agent_core::providers::{CompletionRequest, ModelProvider, ProviderEvent};
 use common::Collected;
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// One-shot server; returns the `/v1` API root.
@@ -125,18 +126,23 @@ async fn connection_refused_is_friendly() {
     assert!(c.err.unwrap().contains("could not connect"));
 }
 
-/// A provider on `serve_late`, giving up after `idle` of silence.
-async fn late(delay: Option<Duration>, idle: Duration) -> OpenAiCompatProvider {
-    let origin = common::serve_late(OK_BODY, delay).await;
+/// A provider on `serve_late`, giving up after `idle` of silence, and the server's signal that
+/// it has read the request.
+async fn late(
+    delay: Option<Duration>,
+    idle: Duration,
+) -> (OpenAiCompatProvider, oneshot::Receiver<()>) {
+    let (origin, received) = common::serve_late(OK_BODY, delay).await;
     let mut config = OpenAiCompatConfig::new("t", format!("{origin}/v1"));
     config.idle_timeout = idle;
-    OpenAiCompatProvider::new(config, agent_core::http::client().unwrap())
+    let provider = OpenAiCompatProvider::new(config, agent_core::http::client().unwrap());
+    (provider, received)
 }
 
 /// Longer than the 15 s allowed for connecting, which must not cover this wait (#279).
 #[tokio::test]
 async fn slow_response_headers_are_waited_for() {
-    let provider = late(Some(Duration::from_secs(16)), Duration::from_secs(60)).await;
+    let (provider, _) = late(Some(Duration::from_secs(16)), Duration::from_secs(60)).await;
     let c = collect(&provider).await;
     assert_eq!(c.err, None);
     assert_eq!(c.text, "Hello → 世界");
@@ -145,7 +151,7 @@ async fn slow_response_headers_are_waited_for() {
 
 #[tokio::test]
 async fn missing_response_headers_fail_without_blaming_the_connection() {
-    let provider = late(None, Duration::from_millis(300)).await;
+    let (provider, _) = late(None, Duration::from_millis(300)).await;
     let err = collect(&provider).await.err.unwrap();
     assert!(
         err.contains("no response from") && err.contains("300ms"),
@@ -156,11 +162,19 @@ async fn missing_response_headers_fail_without_blaming_the_connection() {
 
 #[tokio::test]
 async fn cancellation_stops_the_wait_for_response_headers() {
-    let provider = late(None, Duration::from_secs(60)).await;
+    let (provider, received) = late(None, Duration::from_secs(60)).await;
     let cancel = CancellationToken::new();
     let mut rx = provider.stream(&request(), cancel.clone()).unwrap();
-    let early = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
-    assert!(early.is_err(), "ended before the cancel: {early:?}");
+    // Only the response is missing now, so this cancels that wait and not the connecting.
+    tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the request never arrived")
+        .unwrap();
+    let early = rx.try_recv();
+    assert!(
+        matches!(early, Err(mpsc::error::TryRecvError::Empty)),
+        "ended before the cancel: {early:?}"
+    );
     cancel.cancel();
     let end = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
     assert!(matches!(end, Ok(None)), "{end:?}");
@@ -179,7 +193,12 @@ async fn a_connection_that_never_completes_still_fails_early() {
     let started = std::time::Instant::now();
     let err = collect(&provider).await.err.unwrap();
     assert!(err.contains("could not connect"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(30), "{err}");
+    // Not at once either: that would be some other connection failure.
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(30)).contains(&elapsed),
+        "failed after {elapsed:?}: {err}"
+    );
 }
 
 #[tokio::test]
