@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::db::{now_ms, sql_err};
+use crate::agent::run_state::SentState;
 use crate::artifacts;
 use crate::domain::{
     AgentId, ChatId, ContentBlock, Message, Role, RunId, ScheduleId, StopReason, Usage,
@@ -563,6 +566,44 @@ pub fn start_turn(
     Ok((user, assistant))
 }
 
+/// Records what a user message was sent with. Called once the run is prepared and before
+/// its request goes out, so a message without a state was never sent with one.
+pub fn set_run_state(conn: &Connection, message_id: &str, state: &SentState) -> Result<()> {
+    let n = conn
+        .execute(
+            "UPDATE messages SET run_state = ?2 WHERE id = ?1",
+            params![message_id, json(state)?],
+        )
+        .map_err(sql_err)?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("message {message_id}")));
+    }
+    Ok(())
+}
+
+/// What a chat's user messages were sent with, by message id. Kept out of `StoredMessage`,
+/// which goes to the webview.
+pub fn run_states(conn: &Connection, chat_id: ChatId) -> Result<HashMap<String, SentState>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, run_state FROM messages WHERE chat_id = ?1 AND run_state IS NOT NULL",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![chat_id.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(sql_err)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, stored) = row.map_err(sql_err)?;
+        if let Some(state) = SentState::parse(&stored) {
+            out.insert(id, state);
+        }
+    }
+    Ok(out)
+}
+
 fn insert_message(
     tx: &Connection,
     chat_id: ChatId,
@@ -987,6 +1028,41 @@ mod tests {
                 text: "half".into()
             }]
         );
+    }
+
+    #[test]
+    fn run_states_belong_to_their_message_and_go_with_it() {
+        let mut c = conn();
+        let chat = create_chat(&c, "x").unwrap();
+        let ask = |c: &mut Connection, from: Option<&str>| {
+            let text = [ContentBlock::Text { text: "a".into() }];
+            let (user, reply) =
+                start_turn(c, chat.id, from, &text, &[], RunId::new(), "p", "m").unwrap();
+            finalize_assistant_message(c, &reply, &text, MessageStatus::Complete, None, None, None)
+                .unwrap();
+            user
+        };
+        let first = ask(&mut c, None);
+        let second = ask(&mut c, None);
+        assert!(run_states(&c, chat.id).unwrap().is_empty());
+        let sent = |tokens| SentState::new(Default::default(), tokens);
+        set_run_state(&c, &first, &sent(1)).unwrap();
+        set_run_state(&c, &second, &sent(2)).unwrap();
+        assert_eq!(run_states(&c, chat.id).unwrap()[&second], sent(2));
+        // A retry replaces the message, and what it was sent with.
+        let retried = ask(&mut c, Some(&second));
+        let states = run_states(&c, chat.id).unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states.contains_key(&first) && !states.contains_key(&retried));
+        assert!(set_run_state(&c, &second, &sent(3)).is_err(), "gone");
+        // One this build can't read is left out; the chat still opens.
+        c.execute(
+            "UPDATE messages SET run_state = 'x' WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+        assert!(run_states(&c, chat.id).unwrap().is_empty());
+        assert_eq!(list_messages(&c, chat.id).unwrap().len(), 4);
     }
 
     #[test]

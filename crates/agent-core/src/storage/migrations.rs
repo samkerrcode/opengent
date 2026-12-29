@@ -137,6 +137,10 @@ const MIGRATIONS: &[&str] = &[
     // Pages stored before are unknown (0); `pdf::RENDER_VERSION` 3 re-renders them when the
     // file is attached again.
     "ALTER TABLE attachment_pages ADD COLUMN looks_blank INTEGER NOT NULL DEFAULT 0;",
+    // v11: what the model was told about the chat's folders, network and tools with a user
+    // message (JSON `agent::run_state::SentState`, #156). NULL for older messages, for
+    // replies, and for a message whose request was never sent.
+    "ALTER TABLE messages ADD COLUMN run_state TEXT;",
 ];
 
 /// The schema version this build creates and understands.
@@ -378,5 +382,30 @@ mod tests {
             .query_row("SELECT looks_blank FROM attachment_pages", [], |r| r.get(0))
             .unwrap();
         assert!(!blank);
+    }
+
+    /// A v10 database gains the messages' run state; existing messages have none.
+    #[test]
+    fn v11_upgrades_a_database_stopped_at_v10() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(10).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c', 't', 0, 0);
+             INSERT INTO messages (id, chat_id, seq, role, blocks, status, created_at, updated_at)
+             VALUES ('m', 'c', 0, 'user', '[]', 'complete', 0, 0);",
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), latest());
+        let state: Option<String> = conn
+            .query_row("SELECT run_state FROM messages WHERE id = 'm'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, None);
     }
 }

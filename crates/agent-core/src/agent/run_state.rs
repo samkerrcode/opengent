@@ -148,6 +148,47 @@ impl ToolState {
     }
 }
 
+/// The version of `SentState`'s stored form.
+const STORED_VERSION: u32 = 1;
+
+/// What a user message was sent with, as stored with it (`messages.run_state`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentState {
+    v: u32,
+    #[serde(flatten)]
+    pub state: RunState,
+    /// The estimated cost of the tool definitions that went with it: an input to trimming
+    /// (`compaction`), which can't be worked out later, when other tools may be connected.
+    /// Never shown to the model.
+    pub definition_tokens: u32,
+}
+
+impl SentState {
+    pub fn new(state: RunState, definition_tokens: u32) -> Self {
+        Self {
+            v: STORED_VERSION,
+            state,
+            definition_tokens,
+        }
+    }
+
+    /// Reads the stored form. One this build can't read counts as not recorded: a chat must
+    /// open whatever is in it.
+    pub fn parse(json: &str) -> Option<Self> {
+        match serde_json::from_str::<Self>(json) {
+            Ok(s) if s.v == STORED_VERSION => Some(s),
+            Ok(s) => {
+                tracing::warn!(version = s.v, "unknown run state version ignored");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "unreadable run state ignored");
+                None
+            }
+        }
+    }
+}
+
 /// One part of the state: what it says now, and what an update says once it says nothing.
 /// Something withdrawn has to be said, or the model goes by the last it heard.
 struct Part {
@@ -565,16 +606,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stored_state_reads_back_and_tolerates_missing_parts() {
+    fn a_stored_state_reads_back_and_a_bad_one_counts_as_none() {
         for seed in 0..100 {
-            let state = random(&mut Rng(seed));
-            let json = serde_json::to_string(&state).unwrap();
-            assert_eq!(serde_json::from_str::<RunState>(&json).unwrap(), state);
+            let sent = SentState::new(random(&mut Rng(seed)), 7);
+            let json = serde_json::to_string(&sent).unwrap();
+            assert_eq!(SentState::parse(&json), Some(sent));
         }
+        let least = r#"{"v":1,"definition_tokens":0}"#;
         assert_eq!(
-            serde_json::from_str::<RunState>("{}").unwrap(),
-            RunState::default()
+            SentState::parse(least),
+            Some(SentState::new(RunState::default(), 0))
         );
+        for bad in ["", "{}", "[1]", r#"{"v":2,"definition_tokens":0}"#] {
+            assert_eq!(SentState::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]
