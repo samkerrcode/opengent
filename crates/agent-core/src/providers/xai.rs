@@ -38,8 +38,8 @@ pub struct XAiConfig {
     pub api_key: Option<String>,
     /// Maximum silence before the response starts and between stream events. Same
     /// rationale as OpenAI's: reasoning models can think for a long time before the first
-    /// event. The whole-request deadline is 4× this (`common::request_timeout`), so 225 s
-    /// gives the 900 s xAI recommends for high-effort reasoning.
+    /// event. Higher than theirs because xAI recommends allowing a whole request 900 s for
+    /// high-effort reasoning, much of which can pass in silence.
     pub idle_timeout: Duration,
 }
 

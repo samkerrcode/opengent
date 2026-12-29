@@ -140,8 +140,7 @@ impl OpenAiCompatProvider {
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut req = self
             .http
-            .request(method, format!("{}{path}", self.config.base_url))
-            .timeout(request_timeout(self.config.idle_timeout));
+            .request(method, format!("{}{path}", self.config.base_url));
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }
@@ -168,6 +167,7 @@ impl OpenAiCompatProvider {
     async fn fetch_models_doc(&self) -> Result<Value> {
         let resp = self
             .request(reqwest::Method::GET, "/models")
+            .timeout(request_timeout(self.config.idle_timeout))
             .send()
             .await
             .map_err(|e| map_transport(&self.config.base_url, e))?;

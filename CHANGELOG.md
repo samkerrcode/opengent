@@ -57,6 +57,10 @@ under *Unreleased*.
   instead of leaving the chat busy until the app restarts (#156).
 - **Commands**: models are no longer told that a domain is allowed when *Blocked domains* closes
   it, nor that they have tools when all of them are turned off (#156).
+- **Providers**: a long reply is no longer cut off after a fixed total time (6 minutes on
+  OpenAI-compatible servers, 12 to 15 on the others) while the model is still writing, which
+  mostly hit slow local models. Only silence ends a reply now, and when a connection breaks
+  the error says why instead of just "error decoding response body" (#285).
 
 ## 0.5.1 — 2026-12-28
 

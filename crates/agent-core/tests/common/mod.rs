@@ -67,6 +67,45 @@ pub async fn serve_once(
     }
 }
 
+/// Idle timeout for `serve_slowly`: well above its pauses, so a busy machine doesn't trip it.
+pub const SLOW_IDLE: Duration = Duration::from_millis(600);
+
+/// `serve_once` with `body` spread over at least 3 s: far longer than four times `SLOW_IDLE`,
+/// the total limit that used to end healthy replies (#285), but never silent for long.
+pub async fn serve_slowly(body: &'static [u8]) -> MockServer {
+    serve_once(
+        "200 OK",
+        body,
+        body.len().div_ceil(32),
+        Duration::from_millis(100),
+    )
+    .await
+}
+
+/// Reads one request, sends `response` (head and all) and then either holds the connection
+/// open in silence or, with `drop`, closes it. Returns the origin.
+pub async fn serve_partial(response: &'static str, drop: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut req = Vec::new();
+        while !request_complete(&req) {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = sock.write_all(response.as_bytes()).await;
+        if !drop {
+            // Until the client gives up.
+            let _ = sock.read(&mut buf).await;
+        }
+    });
+    origin
+}
+
 /// Reads one request, then answers with `body` (200 OK) once `delay` has passed; with no
 /// `delay` it holds the connection open and never answers. Returns the origin, and a receiver
 /// that resolves once the whole request has been read.

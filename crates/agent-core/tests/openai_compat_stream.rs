@@ -441,3 +441,70 @@ async fn ollama_discovery_reads_tool_support_from_show() {
     assert!(raw[2].starts_with("POST /api/show "), "{}", raw[2]);
     assert!(raw[2].contains(r#""model":"broken:1b""#), "{}", raw[2]);
 }
+
+/// No total limit: only silence ends a reply (#285).
+#[tokio::test]
+async fn a_long_reply_is_not_cut_off_while_data_arrives() {
+    let server = common::serve_slowly(OK_BODY).await;
+    let provider = impatient(&server.origin, common::SLOW_IDLE);
+    let started = std::time::Instant::now();
+    let c = collect(&provider).await;
+    assert_eq!(c.err, None);
+    assert_eq!(c.text, "Hello → 世界");
+    assert!(
+        started.elapsed() > common::SLOW_IDLE * 4,
+        "too fast to prove anything"
+    );
+}
+
+fn impatient(origin: &str, idle: Duration) -> OpenAiCompatProvider {
+    let mut config = OpenAiCompatConfig::new("t", format!("{origin}/v1"));
+    config.idle_timeout = idle;
+    OpenAiCompatProvider::new(config, agent_core::http::client().unwrap())
+}
+
+/// Part of a reply whose head promises more than ever arrives.
+const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 5000\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+
+#[tokio::test]
+async fn a_reply_that_goes_silent_fails_after_the_idle_timeout() {
+    let origin = common::serve_partial(CUT_SHORT, false).await;
+    let c = collect(&impatient(&origin, Duration::from_millis(300))).await;
+    assert_eq!(c.text, "Hel");
+    let err = c.err.unwrap();
+    assert!(err.contains("no data from provider for 300ms"), "{err}");
+}
+
+#[tokio::test]
+async fn a_dropped_connection_says_why_the_stream_broke() {
+    let origin = common::serve_partial(CUT_SHORT, true).await;
+    let c = collect(&impatient(&origin, Duration::from_secs(30))).await;
+    assert_eq!(c.text, "Hel");
+    let err = c.err.unwrap();
+    let cause = err.split_once("error decoding response body: ");
+    assert!(cause.is_some_and(|(_, c)| !c.is_empty()), "{err}");
+    assert!(!err.contains("127.0.0.1"), "no URL: {err}");
+}
+
+#[tokio::test]
+async fn an_error_reply_that_stalls_still_reports_its_status() {
+    let origin = common::serve_partial(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5000\r\n\r\n{",
+        false,
+    )
+    .await;
+    let provider = impatient(&origin, Duration::from_millis(300));
+    let c = tokio::time::timeout(Duration::from_secs(20), collect(&provider)).await;
+    let err = c.expect("waited without end").err.unwrap();
+    assert!(err.contains("500"), "{err}");
+}
+
+/// Model listings aren't streamed, so they keep a total limit.
+#[tokio::test]
+async fn a_model_listing_that_stalls_gives_up() {
+    let origin =
+        common::serve_partial("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{", false).await;
+    let provider = impatient(&origin, Duration::from_millis(100));
+    let listing = tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await;
+    assert!(listing.expect("waited without end").is_err());
+}

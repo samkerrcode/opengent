@@ -325,3 +325,20 @@ data: {"type":"response.completed","response":{"status":"completed"}}
         .get("reasoning")
         .is_none());
 }
+
+/// No total limit: only silence ends a reply (#285).
+#[tokio::test]
+async fn a_long_reply_is_not_cut_off_while_data_arrives() {
+    let server = common::serve_slowly(TEXT_BODY).await;
+    let mut config = OpenAiConfig::new("t", format!("{}/v1", server.origin));
+    config.idle_timeout = common::SLOW_IDLE;
+    let provider = OpenAiProvider::new(config, agent_core::http::client().unwrap());
+    let started = std::time::Instant::now();
+    let c = common::collect(&provider, &request("gpt-5")).await;
+    assert_eq!(c.err, None);
+    assert!(c.done.is_some());
+    assert!(
+        started.elapsed() > common::SLOW_IDLE * 4,
+        "too fast to prove anything"
+    );
+}

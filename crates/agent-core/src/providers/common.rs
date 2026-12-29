@@ -67,7 +67,10 @@ pub async fn send_checked(
         .map_err(|e| map_transport(base_url, e))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(status_error(resp).await);
+        // The request has no total limit, so an error body that stalls is given up here.
+        return Err(tokio::time::timeout(idle_timeout, status_error(resp))
+            .await
+            .unwrap_or_else(|_| map_status(status, "")));
     }
     Ok(resp)
 }
@@ -143,7 +146,7 @@ where
             _ = cancel.cancelled() => return Ok(StreamEnd::Abandoned),
             c = tokio::time::timeout(idle_timeout, resp.chunk()) => match c {
                 Err(_) => return Err(Error::Provider(format!("no data from provider for {idle_timeout:?}"))),
-                Ok(Err(e)) => return Err(Error::Provider(format!("stream error: {e}"))),
+                Ok(Err(e)) => return Err(stream_error(e)),
                 Ok(Ok(None)) => return Ok(StreamEnd::Eof),
                 Ok(Ok(Some(bytes))) => bytes,
             },
@@ -162,8 +165,27 @@ where
     }
 }
 
-/// Whole-request deadline for a streaming call: the idle timeout governs the stream itself,
-/// this only bounds the worst case.
+/// A stream that broke, with its causes: reqwest's own message ("error decoding response
+/// body") is the same for a dropped connection, a timeout and a malformed response.
+fn stream_error(e: reqwest::Error) -> Error {
+    let e = e.without_url();
+    let mut message = format!("stream error: {e}");
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        let text = c.to_string();
+        // Wrappers often repeat the message of the error they wrap.
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        cause = c.source();
+    }
+    Error::Provider(message)
+}
+
+/// Total limit for a request whose response isn't streamed (model listings). Never for a
+/// streaming one: a long reply from a slow model is healthy for as long as data arrives, so
+/// `send_checked` and `pump_sse` bound only the silence (#285).
 pub fn request_timeout(idle: Duration) -> Duration {
     idle * 4
 }
