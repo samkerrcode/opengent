@@ -78,7 +78,11 @@ granting a folder, allowing a domain or turning off a tool: the model gets a sho
 the change with your next message, and what it was told before is left as it was. You don't see
 these notes in the chat. Some changes still make the provider read the chat again: switching
 the model, adding or removing tools, editing an agent's instructions, a connected server's
-instructions coming or going, and changing *Share environment with models*. When the history no longer fits the model's context
+instructions coming or going, and changing *Share environment with models*. The notes are
+stored with the chat and sent again with it, like the rest of its history, also to another
+provider if you switch: taking away a folder or a domain changes what the model can reach from
+then on, not what the chat already told it. They name folders by their alias, never their path.
+When the history no longer fits the model's context
 window, or shortening long tool results would free more than half of the room for it, the
 chat is trimmed: long tool results are shortened and images left out, oldest first, and only
 if that isn't enough are the oldest turns left out, with an "older messages were left out"
@@ -1254,8 +1258,8 @@ the model, and the reason is logged. If the check itself breaks off, Settings sh
 and **Try again**, and the next command that may use the network also starts it again. If commands never use the network, nothing is checked.
 
 A command's result tells the model which domains it reached and which were refused and
-why, and the model is told with your message which domains are allowed (up to 30, this
-chat's or agent's own first) and whether you'll be asked, so it can name a domain for you to allow rather than try other ways. Models can't change
+why, and the model is told with your message which domains are allowed (up to 30: this
+chat's or agent's own first, then those in Settings, the newest first; any that *Blocked domains* closes are left out) and whether you'll be asked, so it can name a domain for you to allow rather than try other ways. Models can't change
 the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a question.
 
 **Limits.**

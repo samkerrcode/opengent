@@ -2498,6 +2498,114 @@ async fn an_unattended_chat_can_be_continued_by_hand() {
     assert!(system.ends_with("Be brief.\""), "{system}");
 }
 
+/// A failure once the turn is stored, but before anything is prepared, closes the reply too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_chat_cannot_be_read_does_not_leave_it_busy() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 2]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    turn(&h, ask("one")).await;
+    let set_state = |sql: &'static str| {
+        db.call(move |c| {
+            c.execute_batch(sql).unwrap();
+            Ok(())
+        })
+    };
+    // Not text, so reading the column itself fails.
+    set_state("UPDATE messages SET run_state = x'00' WHERE role = 'user'")
+        .await
+        .unwrap();
+    let sink = Collector::default();
+    launch(&h.services, ask("two"), sink.clone(), sink.on_prepared())
+        .await
+        .expect_err("the run doesn't start");
+    assert!(sink.log.lock().unwrap().is_empty(), "nothing was announced");
+    let stored = messages(&db, chat.id).await;
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Failed);
+
+    // The next turn starts without a restart, and is the only other request.
+    set_state("UPDATE messages SET run_state = NULL")
+        .await
+        .unwrap();
+    turn(&h, ask("three")).await;
+    let requests = requests.await.unwrap();
+    assert!(user_text(&requests[1]).ends_with("three\n"));
+}
+
+/// Settings' blocked domains win over a chat's allowed ones, and the model is told when that
+/// changes what it can reach (#156).
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_an_allowed_domain_during_a_chat_is_told() {
+    let h = harness_with(Sandbox::with_backend(Arc::new(FakeSandbox {
+        network: true,
+        checks: AtomicUsize::new(0),
+        proxied: Mutex::default(),
+        hold: None,
+    })));
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let scope = PermissionScope::Chat(chat.id);
+    db.call(move |c| agent_core::native::network::add_domain(c, scope, "api.example.com"))
+        .await
+        .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 2]).await;
+    let ask = |prompt: &str| params(chat.id, Some(model.clone()), prompt);
+    turn(&h, ask("one")).await;
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "blocked_domains": ["*.example.com"]
+        } }))
+        .unwrap();
+    turn(&h, ask("two")).await;
+    let said = appended(&requests.await.unwrap());
+    assert!(
+        said[0].contains("Allowed domains: api.example.com."),
+        "{said:?}"
+    );
+    assert!(said[1].contains("Allowed domains: none yet."), "{said:?}");
+}
+
+/// With every built-in tool turned off one by one, the model is told which are, and not that
+/// it has any.
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_all_turned_off_are_named_but_not_offered() {
+    let h = harness();
+    enable_native(&h);
+    let off = |tools: &[&str]| -> serde_json::Map<String, serde_json::Value> {
+        tools
+            .iter()
+            .map(|t| ((*t).into(), "block".into()))
+            .collect()
+    };
+    h.services
+        .settings
+        .update(&serde_json::json!({
+            "native_tools": { "tool_policies": off(&[
+                "read_file", "list_files", "preview_data", "search_files", "write_file",
+                "edit_file", "run_command",
+            ]) },
+            "artifacts": { "tool_policies": off(&["show_chart", "show_canvas"]) }
+        }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    turn(&h, params(chat.id, Some(model), "hi")).await;
+    let request = &requests.await.unwrap()[0];
+    assert!(offered_tools(request).is_empty());
+    let system = common::request_json(request)["messages"][0]["content"].to_string();
+    assert!(system.contains("You have no tools to call."), "{system}");
+    assert!(!system.contains("You can call"), "{system}");
+    let state = user_text(request);
+    assert!(state.contains("No tools can be called"), "{state}");
+    assert!(state.contains("show_chart") && state.contains("read_file"));
+    assert!(!state.contains("Granted folders"), "{state}");
+}
+
 /// What a message was sent with is on record before it goes out, or it doesn't go out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_whose_state_cannot_be_stored_sends_nothing() {

@@ -305,44 +305,48 @@ pub async fn launch<S: RunSink>(
                 &pid,
                 &mdl,
             )?;
-            let messages = repo::list_messages(conn, chat_id)?;
-            let states = repo::run_states(conn, chat_id)?;
-            // Attachment payloads for earlier turns too, so history stays coherent.
-            let mut seen: HashSet<&str> = attachment_ids.iter().map(String::as_str).collect();
-            let mut earlier = Vec::new();
-            for m in &messages {
-                for b in &m.blocks {
-                    if let ContentBlock::Attachment { id, .. } = b {
-                        if seen.insert(id) {
-                            if let Some(meta) = store.get(conn, id)? {
-                                earlier.push(store.source(conn, meta, images)?);
+            // The placeholder exists from here on: a failure must close it, or the chat would
+            // report busy (`start_turn`) until the next startup recovery.
+            let load = || -> Result<_> {
+                let messages = repo::list_messages(conn, chat_id)?;
+                let states = repo::run_states(conn, chat_id)?;
+                // Attachment payloads for earlier turns too, so history stays coherent.
+                let mut seen: HashSet<&str> = attachment_ids.iter().map(String::as_str).collect();
+                let mut earlier = Vec::new();
+                for m in &messages {
+                    for b in &m.blocks {
+                        if let ContentBlock::Attachment { id, .. } = b {
+                            if seen.insert(id) {
+                                if let Some(meta) = store.get(conn, id)? {
+                                    earlier.push(store.source(conn, meta, images)?);
+                                }
                             }
                         }
                     }
                 }
-            }
-            let chat = repo::get_summary(conn, chat_id)?;
-            // Copied into the native tool workspace before the first request; not needed
-            // when the native tools are off for this run.
-            let inputs = if native_enabled {
-                store.for_chat(conn, chat_id)?
-            } else {
-                Vec::new()
+                let chat = repo::get_summary(conn, chat_id)?;
+                // Copied into the native tool workspace before the first request; not needed
+                // when the native tools are off for this run.
+                let inputs = if native_enabled {
+                    store.for_chat(conn, chat_id)?
+                } else {
+                    Vec::new()
+                };
+                Ok((messages, states, earlier, chat, inputs))
             };
-            Ok((
-                user_id,
-                assistant_id,
-                messages,
-                states,
-                earlier,
-                chat,
-                inputs,
-            ))
+            match load() {
+                Ok(loaded) => Ok((user_id, assistant_id, loaded)),
+                Err(e) => {
+                    if let Err(error) = close_placeholder(conn, &assistant_id, &e.to_string()) {
+                        tracing::error!(%error, "a reply that never started couldn't be closed");
+                    }
+                    Err(e)
+                }
+            }
         })
         .await?;
-    let (user_id, assistant_id, messages, mut states, earlier, chat, inputs) = prepared;
-    // From here on the placeholder exists: a failure must close it, or the chat would
-    // report busy (`start_turn`) until the next startup recovery.
+    let (user_id, assistant_id, (messages, mut states, earlier, chat, inputs)) = prepared;
+    // A failure still has to close the placeholder.
     let fail = |e: Error| {
         fail_placeholder(&services.db, &assistant_id, &e);
         e
@@ -578,15 +582,17 @@ pub async fn launch<S: RunSink>(
 /// Stores a placeholder whose run never started as failed.
 fn fail_placeholder(db: &Db, message_id: &str, e: &Error) {
     let (id, msg) = (message_id.to_owned(), e.to_string());
-    db.spawn_job(move |c| {
-        repo::finalize_assistant_message(
-            c,
-            &id,
-            &[],
-            crate::storage::MessageStatus::Failed,
-            None,
-            None,
-            Some(&msg),
-        )
-    });
+    db.spawn_job(move |c| close_placeholder(c, &id, &msg));
+}
+
+fn close_placeholder(conn: &rusqlite::Connection, message_id: &str, error: &str) -> Result<()> {
+    repo::finalize_assistant_message(
+        conn,
+        message_id,
+        &[],
+        crate::storage::MessageStatus::Failed,
+        None,
+        None,
+        Some(error),
+    )
 }

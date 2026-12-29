@@ -55,7 +55,8 @@ pub struct NativeBrief {
 /// What the model is told about commands' network access.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetworkBrief {
-    /// Settings' and the chat's or agent's allowed domains.
+    /// The chat's or agent's allowed domains, then Settings', the newest first in each: the
+    /// model is shown only so many. Without those that a blocked entry closes.
     pub allowed: Vec<String>,
     /// The user is asked about other domains while the command waits.
     pub asks: bool,

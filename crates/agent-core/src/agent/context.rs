@@ -190,7 +190,7 @@ pub struct OfferedTools {
     pub mcp: bool,
     /// Those are found and loaded through `find_tools`.
     pub on_demand: bool,
-    /// The native file tools.
+    /// At least one native tool, so the workspace and granted folders are in reach.
     pub files: bool,
     pub search_files: bool,
     pub run_command: bool,
@@ -207,7 +207,7 @@ impl OfferedTools {
         Self {
             mcp,
             on_demand,
-            files: native.is_some(),
+            files: native.is_some_and(|n| n.tool_count > 0),
             search_files: native.is_some_and(|n| n.search),
             run_command: native.is_some_and(|n| n.commands.is_some()),
             show_chart: artifacts.is_some_and(|a| a.chart),
@@ -217,6 +217,10 @@ impl OfferedTools {
     }
 }
 
+const DISABLED_TOOLS: &str = " Tools the run state lists as disabled exist but were turned off \
+    by the user and cannot be called. If a request needs one, tell the user it is disabled (they \
+    can re-enable it in the Tools menu) instead of working around it with other tools.";
+
 /// System prompt section for the tools a run offers.
 pub fn tools_prompt(offered: &OfferedTools) -> String {
     let builtins = if offered.files {
@@ -225,6 +229,9 @@ pub fn tools_prompt(offered: &OfferedTools) -> String {
         "built-in tools"
     };
     let any_builtin = offered.files || offered.show_chart || offered.show_canvas;
+    if !any_builtin && !offered.mcp {
+        return format!("\n\n## Tools\nYou have no tools to call.{DISABLED_TOOLS}");
+    }
     let source = match (any_builtin, offered.mcp) {
         (false, true) => "tools provided by the user's connected MCP servers".to_owned(),
         (true, true) => format!("{builtins} and tools from the user's connected MCP servers"),
@@ -243,11 +250,7 @@ pub fn tools_prompt(offered: &OfferedTools) -> String {
             super::tools::FIND_TOOLS
         ));
     }
-    s.push_str(
-        " Tools the run state lists as disabled exist but were turned off by the user and cannot \
-         be called. If a request needs one, tell the user it is disabled (they can re-enable it \
-         in the Tools menu) instead of working around it with other tools.",
-    );
+    s.push_str(DISABLED_TOOLS);
     if offered.files {
         s.push_str(&files_section(offered.search_files));
     }
@@ -299,18 +302,27 @@ const GIT_COMMITS: &str = " Git sees none of the user's settings, but commits ne
     user rather than turning it off. If a commit still fails with \"Author identity \
     unknown\", git is older than 2.32: tell the user.";
 
-/// How commands use the network where the run state gives them any.
+/// How sandboxed commands use the network where the run state gives them any. Unsandboxed ones
+/// have no proxy (`commands_section`).
 fn network_rules() -> String {
     format!(
-        "\nWhere commands have network access, it is only through a proxy (already set in \
-         `HTTP_PROXY` and `HTTPS_PROXY`), for HTTP and HTTPS to the allowed domains; no DNS \
-         lookups, SSH or other protocols, private network addresses only where the allowed \
-         domains list the address or its range, and this computer only on ports listed as \
-         `localhost:<port>`. {LOCAL_PORTS} If the user is asked about another domain and denies \
+        "\nWhere sandboxed commands have network access, it is only through a proxy (already set \
+         in `HTTP_PROXY` and `HTTPS_PROXY`), for HTTP and HTTPS to the allowed domains; no SSH or \
+         other protocols, private network addresses only where the allowed domains list the \
+         address or its range, and this computer only on ports listed as `localhost:<port>`. \
+         {NAME_LOOKUPS} {LOCAL_PORTS} What the user has blocked is refused even where an allowed \
+         domain covers it. If the user is asked about another domain and denies \
          it, don't try it again; if other domains are refused and the task needs one, ask the \
          user to allow it (⚒ Tools menu → Native tools → Network)."
     )
 }
+
+// Windows' sandbox can't stop them (`Sandbox::network_resolves_names`).
+#[cfg(windows)]
+const NAME_LOOKUPS: &str = "Looking up a name (DNS) can work for any domain and doesn't mean \
+    that it can be reached.";
+#[cfg(not(windows))]
+const NAME_LOOKUPS: &str = "Commands can't look up names (DNS) themselves; the proxy does.";
 
 // Windows' sandbox reaches those ports only through the proxy (`sandbox::mxc`).
 #[cfg(windows)]
@@ -358,8 +370,8 @@ fn commands_section(search: bool) -> String {
     let mut s = format!(
         "\n`run_command` runs shell commands in the workspace (or `workdir`). The run state says \
          whether they are sandboxed. If they are, {SANDBOXED_COMMANDS} If they are not, they \
-         run with the user's own permissions and the folder limits above don't apply to them: \
-         keep them to the workspace and granted folders unless the user asks otherwise. Prefer \
+         run with the user's own permissions and network access: the folder limits above and the \
+         proxy and domain rules below don't apply to them. Even so, keep them to the workspace and granted folders unless the user asks otherwise. Prefer \
          the file tools for reading and editing files."
     );
     s.push_str(&commands_in_folders());
@@ -1181,30 +1193,19 @@ pub struct CompiledContext {
 impl CompiledContext {
     /// The request's last user message as a model that takes no tools should get it, with
     /// its place in the request: it says that there are none now, which overrules what the
-    /// messages before it say of them. `None` when that changes nothing.
+    /// messages before it say of them. It always says so: the switch can come after steps that
+    /// called tools. `None` only for a request without run state.
     pub fn message_without_tools(&self) -> Option<(usize, Message)> {
         let (index, told, block) = self.current.as_ref()?;
-        let state = RunState {
-            tools: None,
-            ..told.state.clone()
-        };
         let first = self.request.messages[..*index]
             .iter()
             .all(|m| m.role != Role::User);
-        let without = match &told.before {
-            Some(before) if !first => state.update(before),
-            _ => state.full(),
-        };
-        if without == *block {
-            return None;
-        }
+        let before = told.before.as_ref().filter(|_| !first);
         let mut m = self.request.messages.get(*index)?.clone();
         if let Some(block) = block {
             take_state(&mut m, block);
         }
-        if let Some(without) = &without {
-            put_state(&mut m, without);
-        }
+        put_state(&mut m, &told.state.without_tools(before));
         Some((*index, m))
     }
 }
@@ -1802,6 +1803,29 @@ mod tests {
         assert!(tools_prompt(&on_demand).contains("call `find_tools`"));
     }
 
+    /// A group whose tools are all turned off is there to name them, not to offer anything.
+    #[test]
+    fn tools_that_are_all_turned_off_are_not_offered() {
+        let off = BuiltinBrief {
+            native: Some(NativeBrief {
+                folders: vec![("Videos".into(), true)],
+                disabled: vec!["read_file".into()],
+                ..NativeBrief::default()
+            }),
+            artifacts: Some(crate::native::ArtifactsBrief {
+                disabled: vec!["show_chart".into()],
+                ..Default::default()
+            }),
+        };
+        let none = tools_prompt(&OfferedTools::new(Some(&off), false, false));
+        assert!(none.contains("You have no tools to call."), "{none}");
+        assert!(none.contains("the run state lists as disabled"), "{none}");
+        assert!(!none.contains("You can call") && !none.contains("workspace"));
+        let mcp = tools_prompt(&OfferedTools::new(Some(&off), true, false));
+        assert!(mcp.contains("You can call tools provided by the user's connected MCP servers."));
+        assert!(!mcp.contains("Native tools:"), "{mcp}");
+    }
+
     #[test]
     fn file_guidance_says_what_paths_mean_and_what_is_out_of_reach() {
         let p = tools_prompt(&FILES);
@@ -1832,7 +1856,20 @@ mod tests {
         };
         assert!(p.contains("If they are, they can read") && p.contains(denial));
         assert!(p.contains("not the user's home"));
-        assert!(p.contains("If they are not, they run with the user's own permissions"));
+        // The network rules are the sandbox's; a command without one isn't held to them.
+        assert!(
+            p.contains("If they are not, they run with the user's own permissions and network")
+                && p.contains("proxy and domain rules below don't apply to them")
+                && p.contains("Where sandboxed commands have network access"),
+            "{p}"
+        );
+        let lookups = if cfg!(windows) {
+            "Looking up a name (DNS) can work for any domain"
+        } else {
+            "Commands can't look up names (DNS)"
+        };
+        assert!(p.contains(lookups) && !p.contains("no DNS"), "{p}");
+        assert!(p.contains("blocked is refused even where an allowed domain covers it"));
         // How to reach a granted folder (#247).
         assert!(
             p.contains("set `workdir` to `@name` (or `@name/sub`)")
@@ -1946,6 +1983,7 @@ mod tests {
         let brief = BuiltinBrief {
             native: Some(NativeBrief {
                 folders: vec![(folder.into(), true)],
+                tool_count: 1,
                 ..NativeBrief::default()
             }),
             artifacts: None,
@@ -2120,11 +2158,10 @@ mod tests {
         let a = granted("a");
         let one = compile_sent(&turns(1, 10), vec![sent(a.clone(), 0)], 100_000);
         let (i, m) = one.message_without_tools().unwrap();
-        assert_eq!(
-            (i, &m),
-            (0, &turns(1, 10)[0]),
-            "nothing said, nothing to deny"
-        );
+        assert_eq!(i, 0);
+        // Said on the first message too: the run may have called tools before the switch.
+        assert!(first_text(&m).contains("\nNo tools are available now.\n"));
+        assert!(!first_text(&m).contains("@a") && !first_text(&m).contains("Changed since"));
         let alone = RunState {
             unattended: true,
             ..a.clone()

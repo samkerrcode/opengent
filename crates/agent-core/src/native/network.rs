@@ -138,14 +138,20 @@ impl RunNetwork {
         if settings.network == CommandNetwork::Off {
             return None;
         }
-        // The scope's own first: only the first few are shown to the model, and a domain just
-        // allowed for a chat or an agent should be among them.
-        let mut allowed = self.start_domains.clone();
-        allowed.sort();
-        let mut global = settings.allowed_domains.clone();
-        global.sort();
-        global.retain(|d| !allowed.contains(d));
-        allowed.append(&mut global);
+        // Lists are kept in the order they were added to. Only the first few are shown to the
+        // model, and one just allowed should be among them.
+        let blocked = parse_rules(&settings.blocked_domains);
+        let mut allowed: Vec<String> = Vec::new();
+        let own = self.start_domains.iter().rev();
+        for d in own.chain(settings.allowed_domains.iter().rev()) {
+            // As the gate has it: blocked entries win, and one it can't read opens nothing.
+            let opens = d
+                .parse::<DomainRule>()
+                .is_ok_and(|rule| !blocked.iter().any(|b| rule.is_blocked_by(b)));
+            if opens && !allowed.contains(d) {
+                allowed.push(d.clone());
+            }
+        }
         Some(NetworkBrief {
             allowed,
             asks: settings.network == CommandNetwork::Ask && self.asks.can_ask(),
@@ -510,6 +516,32 @@ mod tests {
             .update(&json!({ "native_tools": { "network": "off" } }))
             .unwrap();
         assert!(f.run(RunAsks::unattended()).command_gate().is_none());
+    }
+
+    /// What the model is told is open is, and the newest entries come first (#156).
+    #[test]
+    fn the_brief_leaves_out_what_is_blocked_and_puts_the_newest_first() {
+        let f = fixture(json!({
+            "network": "allowed",
+            "allowed_domains": ["old.test", "*.example.com", "new.test"],
+            "blocked_domains": ["gone.test", "bad.example.com"]
+        }));
+        for d in ["z.test", "gone.test", "old.test", "a.test"] {
+            f.add(d);
+        }
+        let run = RunNetwork::new(
+            f.settings.clone(),
+            f.db.clone(),
+            f.scope,
+            RunAsks::unattended(),
+            f.listed(),
+        );
+        let brief = run.brief(&f.settings.get().native_tools).unwrap();
+        // `*.example.com` stays: the block closes only a part of it.
+        assert_eq!(
+            brief.allowed,
+            ["a.test", "old.test", "z.test", "new.test", "*.example.com"]
+        );
     }
 
     #[tokio::test]

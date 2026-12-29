@@ -1614,6 +1614,56 @@ mod tests {
         }
     }
 
+    /// The switch can come after steps that called tools: they stay in the request, and the
+    /// message before them says that there are none now.
+    #[tokio::test]
+    async fn a_fallback_without_tools_after_a_tool_step_is_told_so() {
+        let (mut req, sent) = scripted_tool_run(
+            vec![
+                tool_step("c1"),
+                vec![ProviderEvent::Error("model is offline".into())],
+            ],
+            5,
+        );
+        let backup = Arc::new(Mutex::new(Vec::new()));
+        req.fallback = Some(FallbackModel {
+            provider: Arc::new(ScriptedProvider {
+                steps: Mutex::new(vec![vec![
+                    ProviderEvent::TextDelta("answer".into()),
+                    ProviderEvent::Done(StopReason::EndTurn),
+                ]]),
+                requests: backup.clone(),
+            }),
+            provider_id: "local".into(),
+            model: "backup".into(),
+            without_tools: Some(WithoutTools {
+                system: "base".into(),
+                message: Some((0, Message::text(Role::User, "no tools; ping"))),
+            }),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        RunCoordinator::new(1, Handle::current())
+            .start(req, tx)
+            .unwrap();
+        let events = collect(rx).await;
+        assert!(matches!(
+            events.last().unwrap().payload,
+            RunEventPayload::Completed { .. }
+        ));
+        let sent = sent.lock().unwrap();
+        let backup = backup.lock().unwrap();
+        let [request] = backup.as_slice() else {
+            panic!("one fallback request: {backup:?}");
+        };
+        assert!(request.tools.is_empty());
+        assert_eq!(
+            request.messages[0],
+            Message::text(Role::User, "no tools; ping")
+        );
+        assert_eq!(request.messages.len(), 3, "the step's call and result");
+        assert_eq!(request.messages[1..], sent[1].messages[1..]);
+    }
+
     #[tokio::test]
     async fn a_fallback_that_takes_no_tools_is_offered_none() {
         let done = || {

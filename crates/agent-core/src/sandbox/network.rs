@@ -373,6 +373,36 @@ impl DomainRule {
         self.lists_or_omits(target.port) && self.covers(&target.host)
     }
 
+    /// As an allowed entry: whether the blocked entry `block` covers all that it opens, so
+    /// that it opens nothing. What several blocked entries only cover together isn't seen.
+    pub fn is_blocked_by(&self, block: &Self) -> bool {
+        let hosts = match (&self.pattern, &block.pattern) {
+            (Pattern::Exact(host), _) => block.covers(host),
+            (Pattern::Below(domain), Pattern::Below(blocked)) => {
+                domain == blocked || block.covers(&Host::Name(domain.clone()))
+            }
+            (Pattern::Range(net), Pattern::Range(blocked)) => blocked.contains_net(net),
+            (Pattern::Local, Pattern::Local) => true,
+            _ => false,
+        };
+        let ports = match (&self.ports, &block.ports) {
+            (_, None) => true,
+            (Some(own), Some(blocked)) => own
+                .ranges()
+                .iter()
+                .all(|&(lo, hi)| (lo..=hi).all(|p| blocked.contains(p))),
+            // An address entry without ports opens every port to names that resolve to it
+            // (`grants_address`).
+            (None, Some(blocked)) => {
+                matches!(
+                    self.pattern,
+                    Pattern::Exact(Host::Name(_)) | Pattern::Below(_)
+                ) && DEFAULT_PORTS.iter().all(|&p| blocked.contains(p))
+            }
+        };
+        hosts && ports
+    }
+
     /// Whether this rule lists `port`, or no ports at all.
     fn lists_or_omits(&self, port: u16) -> bool {
         self.ports.as_ref().is_none_or(|p| p.contains(port))
@@ -839,6 +869,35 @@ mod tests {
         assert!(long.parse::<DomainRule>().is_err());
         let too_many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.com")).collect();
         assert!(normalize_domains(&too_many).is_err());
+    }
+
+    #[test]
+    fn an_allowed_entry_a_block_covers_whole_opens_nothing() {
+        let rule = |s: &str| s.parse::<DomainRule>().unwrap();
+        for (allowed, block, whole) in [
+            ("a.example.com", "a.example.com", true),
+            ("a.example.com:8080", "a.example.com", true),
+            ("a.example.com", "*.example.com", true),
+            ("*.a.example.com", "*.example.com", true),
+            ("*.example.com", "*.example.com", true),
+            ("a.example.com", "a.example.com:80,443", true),
+            ("10.1.0.0/16", "10.0.0.0/8", true),
+            ("10.1.2.3", "10.0.0.0/8", true),
+            ("localhost:5432", "localhost:5430-5440", true),
+            // Something is left.
+            ("a.example.com", "a.example.com:443", false),
+            ("a.example.com:8080", "a.example.com:80,443", false),
+            ("example.com", "*.example.com", false),
+            ("*.example.com", "a.example.com", false),
+            ("*.example.com", "*.a.example.com", false),
+            ("*.badexample.com", "*.example.com", false),
+            ("10.0.0.0/8", "10.1.0.0/16", false),
+            ("10.1.2.3", "10.0.0.0/8:80,443", false),
+            ("localhost:5432-5433", "localhost:5432", false),
+        ] {
+            let (a, b) = (rule(allowed), rule(block));
+            assert_eq!(a.is_blocked_by(&b), whole, "{allowed} under {block}");
+        }
     }
 
     #[test]

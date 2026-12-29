@@ -172,6 +172,14 @@ OpenGent, and nothing of yours is given to them), so they can reach the provider
 They are kept in one file in the app's data folder, which commands can read but not change,
 and removed from it when you turn the setting off.
 
+A message you send may also carry a note on the tools and permissions the model had with it:
+the aliases of granted folders (never their paths) and whether they are read-only, how
+commands run and the domains they may reach, the names of connected servers and of disabled
+tools, and whether anyone is watching. These notes are stored locally with the chat and sent
+again as part of its history, also after you switch the chat to another provider. Taking away
+access changes what the model can do from then on, but doesn't remove earlier notes; start a
+new chat, or delete this one, if a provider shouldn't see them.
+
 What still differs between providers is **who processes a request and what they may keep
 afterwards**. OpenGent groups that into four levels. They are this project's shorthand for
 data exposure, not certifications — a formal compliance requirement (SOC 2, HIPAA, GDPR, a
