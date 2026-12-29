@@ -24,11 +24,19 @@ failed: boolean,
 reason: string | null, 
 /**
  * Commands can be given network access to allowed domains through a proxy (the
- * sandbox lets them reach the proxy and nothing else). False when not enforced.
+ * sandbox lets them reach the proxy and nothing else). False when not enforced, and
+ * until that has been checked (`network_pending`).
  */
 network: boolean, 
 /**
- * With `network`, commands can also look up any domain name (Windows), so network is
- * used only once the user allows that (`NativeToolsSettings::allow_name_lookups`).
+ * The sandbox is enforced, but whether it can hold commands to a proxy hasn't been
+ * checked yet: that waits until a command or Settings needs to know. No command has
+ * network before the check has passed.
+ */
+network_pending: boolean, 
+/**
+ * With `network` (or while that is pending), commands can also look up any domain name
+ * (Windows), so network is used only once the user allows that
+ * (`NativeToolsSettings::allow_name_lookups`).
  */
 network_resolves_names: boolean, };

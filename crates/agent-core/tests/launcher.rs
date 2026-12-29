@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,9 @@ use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
 };
-use agent_core::sandbox::{NullBackend, Sandbox};
+use agent_core::sandbox::{
+    Confined, Launch, Network, NullBackend, Probe, Sandbox, SandboxBackend, SandboxPolicy,
+};
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::agents as agents_repo;
@@ -1040,6 +1043,118 @@ async fn run_command_needs_the_unsandboxed_opt_in_and_runs_in_the_workspace() {
     let ws = h.services.native.workspace_path(chat.id);
     assert!(ws.join("made.txt").is_file(), "ran in the workspace");
     assert!(ws.join(".home").is_dir() && ws.join(".tmp").is_dir());
+}
+
+/// Enforces nothing but says it does; counts its network checks and records which commands
+/// came with a proxy.
+struct FakeSandbox {
+    network: bool,
+    checks: AtomicUsize,
+    proxied: Mutex<Vec<bool>>,
+}
+
+impl SandboxBackend for FakeSandbox {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn probe(&self) -> Probe {
+        Probe::Enforced
+    }
+    fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
+        let proxied = matches!(policy.network, Network::Proxy { .. });
+        self.proxied.lock().unwrap().push(proxied);
+        Ok(Confined::Launch(launch))
+    }
+    fn probe_network(&self) -> bool {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        self.network
+    }
+}
+
+/// The sandbox's network check waits for the first command that may use the network (#169):
+/// runs without one, and commands without network, never start it. Until it has passed no
+/// command gets a proxy, and where it fails the model is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_networked_command_runs_the_network_check() {
+    /// Runs one turn; returns the system prompt.
+    async fn turn(h: &Harness, chat_id: ChatId, responses: Vec<&'static str>) -> String {
+        let (model, requests) = scripted(h, responses).await;
+        let sink = Collector::default();
+        launch(
+            &h.services,
+            params(chat_id, Some(model), "go"),
+            sink.clone(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        sink.wait().await;
+        let requests = requests.await.unwrap();
+        assert!(offered_tools(&requests[0])
+            .iter()
+            .any(|t| t == "run_command"));
+        common::request_json(&requests[0])["messages"][0]["content"].to_string()
+    }
+
+    for works in [true, false] {
+        let backend = Arc::new(FakeSandbox {
+            network: works,
+            checks: AtomicUsize::new(0),
+            proxied: Mutex::default(),
+        });
+        let h = harness_with(Sandbox::with_backend(backend.clone()));
+        let checks = || backend.checks.load(Ordering::SeqCst);
+        let set_network = |mode: &str| {
+            h.services
+                .settings
+                .update(&serde_json::json!({ "native_tools": {
+                    "enabled": true,
+                    "network": mode,
+                    "tool_policies": { "run_command": "always_allow" }
+                } }))
+                .unwrap();
+        };
+        let db = h.services.db.clone();
+        let new_chat = || db.call(|c| repo::create_chat(c, "t"));
+
+        // Commands may use the network, but none runs.
+        set_network("ask");
+        let chat = new_chat().await.unwrap();
+        let before = turn(&h, chat.id, vec![DONE_TEXT]).await;
+        assert!(before.contains("only through a proxy"), "{before}");
+        assert_eq!(checks(), 0, "a run without a command");
+
+        // A command runs, without network.
+        set_network("off");
+        let chat = new_chat().await.unwrap();
+        let system = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        assert!(system.contains("no network access"), "{system}");
+        assert_eq!(checks(), 0, "a command without network");
+
+        // The first that may use it, then another.
+        set_network("ask");
+        let chat = new_chat().await.unwrap();
+        turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        assert_eq!(checks(), 1);
+        let (content, is_error) = tool_result(&db, chat.id).await;
+        let text = content.to_string();
+        assert!(!is_error && text.contains("Exit code: 0"), "{text}");
+        assert_eq!(
+            text.contains("[Network: none for commands"),
+            !works,
+            "{text}"
+        );
+        let chat = new_chat().await.unwrap();
+        let after = turn(&h, chat.id, vec![RUN_CALL, DONE_TEXT]).await;
+        assert_eq!(checks(), 1, "the result is kept");
+        if works {
+            // The same prompt as before the check, so providers' caches still hold.
+            assert_eq!(after, before);
+        } else {
+            assert!(after.contains("no network access"), "{after}");
+        }
+        assert_eq!(*backend.proxied.lock().unwrap(), [false, works, works]);
+    }
 }
 
 /// macOS: Seatbelt confines commands, so `run_command` is offered without the opt-in and

@@ -421,8 +421,9 @@ pub async fn launch<S: RunSink>(
             let folders = if native_ready {
                 let native = services.native.clone();
                 let (folders, dropped) = blocking(move || {
-                    // Probed here, off the runtime: the tool catalog reads it.
-                    native.sandbox().network_available();
+                    // Probed here, off the runtime: the tool catalog reads it. Not its
+                    // network: that waits for a command that would use it.
+                    native.sandbox().probe();
                     Ok(native.roots_for(&native_config))
                 })
                 .await

@@ -248,7 +248,10 @@ export const commands = {
     invoke<boolean>("resolve_tool_ask", { runId, askId, decision }),
 
   // Built-in native tools. Folders are picked natively and named by alias, never by path.
+  /** Never starts the sandbox's network check: `sandbox.network_pending` until something has. */
   getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
+  /** The status once the sandbox's network check is done; the first call runs it (seconds). */
+  checkCommandNetwork: () => invoke<NativeToolsStatus>("check_command_network"),
   /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
   setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
   setNameLookups: (allow: boolean) => invoke<Settings>("set_name_lookups", { allow }),

@@ -14,6 +14,14 @@ under *Unreleased*.
 
 ## Unreleased
 
+### Changed
+
+- **Commands**: the app and `opengent run` no longer check at startup whether the sandbox can
+  hold commands to the allowed domains. The first command that may use the network does, or
+  *Settings → Native tools* when you open it; until the check has passed, no command has
+  network. On Windows, the app also no longer starts a network relay when it opens, so the
+  first such command takes a few seconds longer to start (#169).
+
 ## 0.5.1 — 2026-12-28
 
 ### Changed

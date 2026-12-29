@@ -472,12 +472,24 @@ fn network_notes(report: &Report) -> String {
     notes
 }
 
-/// The model's view of a finished command; `network` is its proxy's report, if it had one.
-/// A timeout is a tool error that still carries the output so far.
+/// What a finished command had of the network, for its result.
+#[derive(Clone, Copy)]
+pub(crate) enum NetworkUse<'a> {
+    /// None: the settings give commands none, or it ran unsandboxed.
+    Off,
+    /// Its own proxy, which reports this.
+    Proxied(&'a Report),
+    /// None, though the settings allow it: this computer's sandbox can't hold a command to a
+    /// proxy. The run's instructions may have been written before that was checked.
+    Unavailable,
+}
+
+/// The model's view of a finished command and its `network`. A timeout is a tool error that
+/// still carries the output so far.
 pub(crate) fn format(
     ran: &Ran,
     timeout: Duration,
-    network: Option<&Report>,
+    network: NetworkUse<'_>,
     scrub: &PathScrub,
 ) -> PathResult<String> {
     // The whole result: output, the sandbox's notes (which can name a repository's files)
@@ -488,7 +500,7 @@ pub(crate) fn format(
 }
 
 /// [`format`] before host paths are replaced.
-fn describe(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResult<String> {
+fn describe(ran: &Ran, timeout: Duration, network: NetworkUse<'_>) -> PathResult<String> {
     let o = &ran.outcome;
     let output = if o.output.trim().is_empty() {
         "(no output)".to_owned()
@@ -507,10 +519,9 @@ fn describe(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResul
     }
     // A model that takes a denial for a wrong path keeps probing; say what it is.
     if ran.enforced && denied(&o.output) {
-        let network = if network.is_some() {
-            "the network only through their proxy"
-        } else {
-            "no network"
+        let network = match network {
+            NetworkUse::Proxied(_) => "the network only through their proxy",
+            NetworkUse::Off | NetworkUse::Unavailable => "no network",
         };
         notes.push_str(&format!(
             "\n[{DENIAL_NAME} here most likely means the sandbox blocked it: commands reach \
@@ -520,8 +531,14 @@ fn describe(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResul
              folder…).]"
         ));
     }
-    if let Some(report) = network {
-        notes.push_str(&network_notes(report));
+    match network {
+        NetworkUse::Off => {}
+        NetworkUse::Proxied(report) => notes.push_str(&network_notes(report)),
+        NetworkUse::Unavailable => notes.push_str(
+            "\n[Network: none for commands here. This computer's sandbox failed the check that \
+             it can keep them to the allowed domains, so downloads and package installs fail, \
+             whatever the domain. If the task needs the network, tell the user.]",
+        ),
     }
     match o.exit {
         Exit::TimedOut => Err(format!(
@@ -590,6 +607,7 @@ mod tests {
 
     /// The tests' `format`: no host paths to replace.
     fn format(ran: &Ran, timeout: Duration, network: Option<&Report>) -> PathResult<String> {
+        let network = network.map_or(NetworkUse::Off, NetworkUse::Proxied);
         super::format(ran, timeout, network, &PathScrub::default())
     }
 
@@ -851,7 +869,7 @@ mod tests {
             "Moved aside {} while the command ran",
             host("/projects/repo/.git/config")
         )];
-        let text = super::format(&noted, t, None, &scrub).unwrap();
+        let text = super::format(&noted, t, NetworkUse::Off, &scrub).unwrap();
         assert!(text.contains(&format!("@Videos{sep}a.mp4")), "{text}");
         assert!(
             text.contains(&format!(
@@ -864,7 +882,7 @@ mod tests {
             "{text}"
         );
         let timed_out = ran(Exit::TimedOut, &host("/data/ws/c1/out.log"));
-        let e = super::format(&timed_out, t, None, &scrub).unwrap_err();
+        let e = super::format(&timed_out, t, NetworkUse::Off, &scrub).unwrap_err();
         assert!(e.contains(&format!("{WORKSPACE_REF}{sep}out.log")), "{e}");
     }
 
@@ -1028,6 +1046,16 @@ mod tests {
         assert!(format(&confined, t, None)
             .unwrap()
             .contains("and no network"));
+        // Settings allow it but the sandbox can't hold a command to the proxy: the run's
+        // instructions may say otherwise, so the result says so, whatever the output was.
+        let text = super::format(
+            &ran(Exit::Code(0), "ok"),
+            t,
+            NetworkUse::Unavailable,
+            &PathScrub::default(),
+        )
+        .unwrap();
+        assert!(text.contains("[Network: none for commands here."), "{text}");
     }
 
     #[test]

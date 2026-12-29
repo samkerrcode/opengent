@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::command::{self, RUN_COMMAND};
+use super::command::{self, NetworkUse, RUN_COMMAND};
 use super::files::{self, ToolDef};
 use super::network::RunNetwork;
 use super::paths::{Root, Roots};
@@ -48,7 +48,7 @@ pub struct NativeBrief {
     /// `run_command` is offered; `Some(true)` when a sandbox confines it.
     pub commands: Option<bool>,
     /// What confined commands may reach on the network; `None` when they get none (it's
-    /// off, or this computer's sandbox can't hold a command to a proxy).
+    /// off, or this computer's sandbox was found unable to hold a command to a proxy).
     pub network: Option<NetworkBrief>,
 }
 
@@ -492,10 +492,16 @@ impl BuiltinHost {
         (brief.native.is_some() || brief.artifacts.is_some()).then_some((entries, disabled, brief))
     }
 
-    /// What confined commands may reach, for the system prompt. The launcher probed
-    /// network support on a blocking thread before this runs, so it's cached.
+    /// What confined commands may reach, for the system prompt. Until a command has needed
+    /// the network, nobody knows whether the sandbox can hold one to a proxy, and a run that
+    /// may never use it isn't the place to find out: the prompt then describes the rules a
+    /// proxied command gets, and if the check fails, the command's result says it had no
+    /// network (`NetworkUse::Unavailable`).
     fn network_brief(&self, settings: &Settings) -> Option<NetworkBrief> {
-        if !self.inner.native.commands_network(&settings.native_tools) {
+        let native = &self.inner.native;
+        if !native.network_wanted(&settings.native_tools)
+            || native.sandbox().network_checked() == Some(false)
+        {
             return None;
         }
         self.inner.network.brief(&settings.native_tools)
@@ -594,7 +600,8 @@ impl BuiltinHost {
 /// read from the settings file by `command::prepare`, never from this copy.) A
 /// confined command gets a proxy of its own when commands may use the network
 /// (`NativeTools::commands_network`: this computer's sandbox can hold it to the proxy, on
-/// the user's terms); the proxy stops with the command.
+/// the user's terms; the first one waits for that check, before its time limit starts); the
+/// proxy stops with the command.
 fn run_command(
     inner: &Inner,
     roots: &Roots,
@@ -611,12 +618,11 @@ fn run_command(
     }
     let data_root = inner.native.data_root().to_path_buf();
     let (launch, mut policy) = command::prepare(roots, &req, data_root)?;
-    let network = inner.native.commands_network(settings);
     let mut limits = command::limits(&req, inner.result_cap);
     let sandbox = inner.native.sandbox();
-    let gate = (sandbox.enforced() && network)
-        .then(|| inner.network.command_gate())
-        .flatten();
+    let wanted = sandbox.enforced() && inner.native.network_wanted(settings);
+    let network = wanted && inner.native.commands_network(settings);
+    let gate = network.then(|| inner.network.command_gate()).flatten();
     let local_ports = gate.as_ref().map(|g| g.local_ports()).unwrap_or_default();
     let proxy = match gate {
         Some(gate) => Some(
@@ -637,7 +643,12 @@ fn run_command(
     // The model is never told where the workspace and granted folders are on disk.
     let scrub = inner.scrub(roots);
     let ran = ran.map_err(|e| scrub.apply(&e))?;
-    command::format(&ran, req.timeout, report.as_ref(), &scrub)
+    let network = match &report {
+        Some(report) => NetworkUse::Proxied(report),
+        None if wanted && !network => NetworkUse::Unavailable,
+        None => NetworkUse::Off,
+    };
+    command::format(&ran, req.timeout, network, &scrub)
 }
 
 /// Validates and stores a chart; the result is the summary for the model plus the part

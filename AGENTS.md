@@ -102,6 +102,12 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `0.0.0.0` bind with `SO_REUSEADDR`). `Seatbelt::probe_network` checks the macOS identification,
   and that a private address is refused with the kernel's EPERM (#168): never connect to the local network from the
   host on macOS, where 15 and later would ask the user to allow it.
+  `probe_network` runs on first use, never at startup, in the launcher or for a plain status (#169): only
+  `Sandbox::network_available` runs it (cached), called for a command that may use the network
+  (`NativeTools::commands_network`; `network_wanted` is the part settings decide) or for Settings
+  (`check_command_network`). Anything else reads `network_checked`/`SandboxStatus::network_pending`, where unknown
+  is never a yes; the system prompt then describes the proxy rules, and `command::NetworkUse::Unavailable` tells the
+  model in the command's result if the check failed.
   A backend gets `Network::Proxy { port }` only when `probe_network` holds (seatbelt: that loopback port only; mxc:
   Windows can't open one loopback port (host loopback opens them all), so `mxc/relay.rs` starts a per-command
   `Relay` — its own AppContainer profile `opengent.commandrelay.<pid>.<rand>` running a PowerShell TCP listener
@@ -111,9 +117,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   at the relay's port. The relay is claimed only once the request has passed its first check. Once a
   proxied command has started, the next one's relay is started in the background (`mxc/spare.rs`: at most one
   spare and one thread; a spare is bound to no proxy until claimed, never reused, and dropped after
-  `SPARE_IDLE` or by `Sandbox::shutdown`, which every host calls on a clean exit). The probe starts none; only the
-  app asks for one at startup (`NativeTools::warm_network`, if its settings let commands use the network; called
-  once nothing in startup can fail any more, so exit always cleans it up). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
+  `SPARE_IDLE` or by `Sandbox::shutdown`, which every host calls on a clean exit). The probe starts none, nor
+  does any host at startup (#169). The probe proves an echo round trip through the relay and that other IPv4/IPv6 loopback
   ports, the default gateway and the internet are refused; the gateway (`mxc/gateway.rs`) only when the host itself
   connects to its port 80, else that part is skipped and logged, #168; stale relay profiles are pruned). Inbound-on (`privateNetworkClientServer`,
   which Windows requires for the proxy and won't pair with an ingress table) also lets Private-network devices connect

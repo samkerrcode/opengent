@@ -39,6 +39,17 @@ class NativeStore {
     this.scheduleReload();
   }
 
+  /** Has the sandbox's network checked, if nothing has yet, and shows the result. Only for
+   * a view that needs the answer: it can take seconds and start test processes. */
+  async checkNetwork() {
+    try {
+      this.status = await commands.checkCommandNetwork();
+    } catch (e) {
+      this.error = describeError(e);
+    }
+    this.scheduleReload();
+  }
+
   /** A failed sandbox check can pass later, in the background: keep reloading until it
    * does. One timer at a time; a load in the meantime replaces it. */
   private scheduleReload() {
