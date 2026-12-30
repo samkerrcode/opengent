@@ -85,6 +85,9 @@ under *Unreleased*.
 - **Providers**: the 4 MiB limit on one event of a streamed reply now also holds when the event
   is sent as many lines, so a misbehaving server can't make the app use more and more memory
   (#291).
+- **Agents**: a Gemini fallback model can now take over after the default model has used tools,
+  instead of failing with "missing a thought_signature". The same goes for a chat switched to
+  Gemini (#286).
 
 ## 0.5.1 — 2026-12-28
 

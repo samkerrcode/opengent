@@ -136,7 +136,22 @@ struct Chat<'a> {
     ids: u64,
 }
 
-impl Chat<'_> {
+impl<'a> Chat<'a> {
+    fn new(adapter: &'a Adapter, seed: u64, window: u32) -> Self {
+        Self {
+            adapter,
+            rng: Rng(seed),
+            window,
+            history: Vec::new(),
+            contents: AttachmentContents::new(),
+            paths: InputPaths::new(),
+            stamps: Vec::new(),
+            state: RunState::default(),
+            sent: Vec::new(),
+            ids: 0,
+        }
+    }
+
     fn id(&mut self) -> u64 {
         self.ids += 1;
         self.ids
@@ -338,18 +353,7 @@ impl Chat<'_> {
 
 /// Runs a chat of `turns` turns and returns at how many of them it was trimmed.
 fn check(adapter: &Adapter, seed: u64, window: u32, turns: usize) -> usize {
-    let mut chat = Chat {
-        adapter,
-        rng: Rng(seed),
-        window,
-        history: Vec::new(),
-        contents: AttachmentContents::new(),
-        paths: InputPaths::new(),
-        stamps: Vec::new(),
-        state: RunState::default(),
-        sent: Vec::new(),
-        ids: 0,
-    };
+    let mut chat = Chat::new(adapter, seed, window);
     let forms = |p: Plan| {
         [
             p.first_kept,
@@ -467,5 +471,33 @@ fn a_file_attached_again_only_appends() {
         assert_eq!(count(&again[next.len()..], &full), 1, "{}", adapter.name);
         let last = ask(vec![text("thanks")]);
         assert!(last.starts_with(&again), "{}", adapter.name);
+    }
+}
+
+/// A chat whose model is changed, or whose run falls back after tool calls: the new provider
+/// reads another one's calls and state, and its own requests still only append.
+#[test]
+fn a_chat_switched_to_another_provider_only_appends() {
+    for from in &ADAPTERS {
+        for to in ADAPTERS.iter().filter(|to| to.name != from.name) {
+            for seed in 0..3 {
+                let mut chat = Chat::new(from, seed, 20_000_000);
+                let mut last: Vec<String> = Vec::new();
+                for turn in 0..8 {
+                    if turn == 4 {
+                        chat.adapter = to;
+                    }
+                    let (requests, _) = chat.turn();
+                    // A fallback takes over the run's requests as they are, so the turn before
+                    // the change is read as the new provider would read it, too.
+                    for request in requests.iter().filter(|_| turn >= 3) {
+                        let sent = to.read(request);
+                        let at = format!("{} to {} seed {seed} turn {turn}", from.name, to.name);
+                        assert!(sent.starts_with(&last), "{at}");
+                        last = sent;
+                    }
+                }
+            }
+        }
     }
 }

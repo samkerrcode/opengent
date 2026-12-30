@@ -12,6 +12,10 @@
 //!   as the turn's `Thinking` block either way.
 //! - `{"call_signature": {"id", "signature"}}` — a `function_call` step's signature, attached
 //!   back onto the matching `function_call` step when history is rebuilt.
+//!
+//! A step's calls that another model made (before a fallback, or before the chat's model was
+//! changed) have no such state. Gemini refuses them unsigned, so the first one is sent with
+//! `UNSIGNED_CALL`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -40,6 +44,11 @@ pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1
 /// Schema revision marker. The legacy schema was removed in June 2026 and the server now
 /// ignores this header; it is sent so requests stay explicit about the `steps` schema.
 const API_REVISION: &str = "2026-05-20";
+/// Sent as the signature of a call Gemini didn't make. Gemini 3 and later refuse a request in
+/// which the first call of a step has none; this value is documented (for `generateContent`)
+/// to skip that check for calls taken over from another model:
+/// <https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures#faqs>
+const UNSIGNED_CALL: &str = "skip_thought_signature_validator";
 /// Listing pages are large (`pageSize=1000`); this only bounds a misbehaving server.
 const MAX_LISTING_PAGES: usize = 10;
 /// Bounds per-stream bookkeeping against a hostile server inventing step indices.
@@ -149,6 +158,13 @@ impl GeminiProvider {
                     }
                 }
                 Role::Assistant => {
+                    // One message is one step. Gemini signs only the first of its parallel
+                    // calls, or the thought before them, so a call without a signature is
+                    // another model's only if nothing in its step is Gemini's. Decided by the
+                    // step alone, never by its place in the chat: later requests must repeat it.
+                    let foreign = !m.blocks.iter().any(|b| own_opaque(b).is_some());
+                    let mut stand_in =
+                        (foreign && requires_signatures(&request.model)).then_some(UNSIGNED_CALL);
                     for b in &m.blocks {
                         match b {
                             ContentBlock::Text { text } if !text.trim().is_empty() => {
@@ -170,7 +186,8 @@ impl GeminiProvider {
                                     "name": name,
                                     "arguments": arguments_object(arguments),
                                 });
-                                if let Some(sig) = call_signatures.get(id.as_str()) {
+                                let own = call_signatures.get(id.as_str()).copied();
+                                if let Some(sig) = own.or_else(|| stand_in.take()) {
                                     step["signature"] = json!(sig);
                                 }
                                 input.push(step);
@@ -253,6 +270,15 @@ impl GeminiProvider {
 /// The payload of an opaque block this adapter produced.
 fn own_opaque(b: &ContentBlock) -> Option<&Value> {
     opaque_of(b, FAMILY)
+}
+
+/// Whether the model refuses unsigned calls. Gemini 2.5 and older treat signatures as optional
+/// and Gemma has none. Unknown names (`gemini-flash-latest`) are taken for current models.
+fn requires_signatures(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    !["gemma", "gemini-1.", "gemini-2."]
+        .iter()
+        .any(|m| model.contains(m))
 }
 
 fn call_signature(data: &Value) -> Option<(&str, &str)> {
@@ -1028,6 +1054,64 @@ mod tests {
         assert_eq!(input[5]["is_error"], false);
         assert_eq!(input[6]["is_error"], true);
         assert_eq!(input[6]["result"][0]["text"], "boom");
+    }
+
+    /// The signatures of the `function_call` steps in the body, in order.
+    fn sent_signatures(model: &str, steps: Vec<Vec<ContentBlock>>) -> Vec<Option<String>> {
+        let mut messages = vec![Message::text(Role::User, "read them")];
+        messages.extend(steps.into_iter().map(|blocks| Message {
+            role: Role::Assistant,
+            blocks,
+        }));
+        let mut req = request(messages);
+        req.model = model.into();
+        let body = GeminiProvider::build_body(&req);
+        let input = body["input"].as_array().unwrap();
+        input
+            .iter()
+            .filter(|s| s["type"] == "function_call")
+            .map(|s| Some(s.get("signature")?.as_str()?.to_owned()))
+            .collect()
+    }
+
+    /// #286: a run that falls back to Gemini, or a chat switched to it, holds calls it never
+    /// signed.
+    #[test]
+    fn another_models_calls_are_sent_with_a_stand_in_signature() {
+        let read = |id: &str| call(id, "fs__read", json!({ "path": "a.txt" }));
+        let other = |provider: &str| ContentBlock::ProviderOpaque {
+            provider: provider.into(),
+            data: json!({ "step": { "type": "thought", "signature": "x" } }),
+        };
+        let stand_in = Some(UNSIGNED_CALL.to_owned());
+        let sig = |s: &str| Some(s.to_owned());
+        let signed =
+            |id: &str, s: &str| opaque(json!({ "call_signature": { "id": id, "signature": s } }));
+
+        // Every step needs one, on its first call only, as Gemini signs its own.
+        let foreign = vec![
+            vec![read("a1"), read("a2")],
+            vec![other("anthropic"), read("b1")],
+        ];
+        assert_eq!(
+            sent_signatures("gemini-3.5-flash-lite", foreign.clone()),
+            [stand_in.clone(), None, stand_in.clone()]
+        );
+
+        // Steps Gemini adds after the switch, and its parallel calls, stay as received.
+        let mut mixed = foreign.clone();
+        mixed.push(vec![signed("c1", "sig-c"), read("c1"), read("c2")]);
+        let thought = json!({ "step": { "type": "thought", "signature": "sig-t" } });
+        mixed.push(vec![opaque(thought), read("d1")]);
+        assert_eq!(
+            sent_signatures("gemini-flash-latest", mixed),
+            [stand_in.clone(), None, stand_in, sig("sig-c"), None, None]
+        );
+
+        // Models that don't require signatures get the calls as before.
+        for model in ["gemini-2.5-flash", "gemma-4-31b-it"] {
+            assert_eq!(sent_signatures(model, foreign.clone()), [None, None, None]);
+        }
     }
 
     #[test]
