@@ -50,6 +50,8 @@ use ts_rs::TS;
 #[cfg(windows)]
 pub(crate) use exec::plain;
 pub use exec::{shell_launch, CommandOutcome, Exit, Limits, Pause, ShellDirs};
+#[cfg(all(windows, feature = "native-sandbox"))]
+pub(crate) use mxc::python_homes;
 pub use output::Output;
 pub use peer::CommandId;
 

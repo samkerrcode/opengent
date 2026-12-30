@@ -6,7 +6,8 @@
 //! command may do:
 //! - read and write the workspace and read-write folders; read the read-only folders and the
 //!   system's program folders (`Program Files`, `Program Files (x86)`, `ProgramData`, and
-//!   Windows itself, which every container reads); nothing else on disk;
+//!   Windows itself, which every container reads); read the Python installed only for the
+//!   user, which [`python`] finds for each command; nothing else on disk;
 //! - list names but not read contents on the drives those folders are on: the drive roots
 //!   are "enumerable" (Node's `realpath` and PowerShell look them up), which the SDK applies
 //!   to everything below them. So that the names in the user's home folder and the app's
@@ -62,6 +63,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mxc_sdk::v1;
 
 mod gateway;
+mod python;
 mod relay;
 mod repos;
 mod spare;
@@ -71,6 +73,7 @@ use super::{
     proxy_env, shell_launch, CommandId, Confined, Launch, Network, Output, Probe, SandboxBackend,
     SandboxPolicy, ShellDirs, Started,
 };
+pub(crate) use python::homes as python_homes;
 use relay::Relay;
 use repos::Guard;
 
@@ -110,9 +113,12 @@ impl SandboxBackend for Mxc {
         }
     }
 
-    fn confine(&self, launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
+    fn confine(&self, mut launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
         let support = host().map_err(HostError::into_reason)?;
-        let started = start(launch, policy, support)?;
+        // Here and not in `start`: the host checks don't need it.
+        let mut policy = policy.clone();
+        python::offer(&mut launch.env, &mut policy);
+        let started = start(launch, &policy, support)?;
         if started.relay.is_some() {
             // For the next command.
             relay::warm_spare();
@@ -2456,6 +2462,73 @@ mod tests {
             out.contains(&plain(&h.workspace).display().to_string()),
             "{out}"
         );
+    }
+
+    /// Also covers what comes with the grant: the interpreter can't be changed, packages go
+    /// to the workspace, and nothing else in `AppData` shows up.
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later, and a python.org Python installed for the user"]
+    async fn live_a_python_installed_for_the_user_runs() {
+        let h = Host::new();
+        let (exit, out) = h
+            .run(
+                "python -c \"import sys, json, ssl, sqlite3; print('hello', sys.prefix)\"; \
+                 python -m pip --version; \
+                 python -m venv --without-pip env; \
+                 env\\Scripts\\python.exe -c \"import sys; print('venv', sys.prefix != sys.base_prefix)\"; \
+                 python -c \"import site; print('user', site.getuserbase())\"",
+                MINUTE,
+            )
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains("hello ") && out.contains("venv True"), "{out}");
+        assert!(out.contains("pip "), "{out}");
+        let home = plain(&h.workspace).join(".home").display().to_string();
+        assert!(out.contains(&format!("user {home}")), "{out}");
+
+        // A wheel made here, so nothing is downloaded.
+        std::fs::write(
+            h.workspace.join("wheel.py"),
+            "import zipfile\n\
+             info = 'opengent_probe-1.0.dist-info/'\n\
+             with zipfile.ZipFile('opengent_probe-1.0-py3-none-any.whl', 'w') as z:\n    \
+                 z.writestr('opengent_probe.py', 'where = __file__')\n    \
+                 z.writestr(info + 'METADATA', 'Metadata-Version: 2.1\\nName: opengent-probe\\nVersion: 1.0\\n')\n    \
+                 z.writestr(info + 'WHEEL', 'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n    \
+                 z.writestr(info + 'RECORD', '')\n",
+        )
+        .unwrap();
+        let (exit, out) = h
+            .run(
+                "python wheel.py; \
+                 python -m pip install --no-index --disable-pip-version-check \
+                 .\\opengent_probe-1.0-py3-none-any.whl; \
+                 python -c \"import opengent_probe; print('installed', opengent_probe.where)\"",
+                MINUTE,
+            )
+            .await;
+        eprintln!("{out}");
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains(&format!("installed {home}")), "{out}");
+
+        let (_, out) = h
+            .run(
+                "python -c \"import sys, os; open(os.path.join(sys.prefix, 'opengent.txt'), 'w')\"; \
+                 $local = [IO.Path]::GetFullPath((Join-Path (python -c \"import sys; print(sys.prefix)\") '..\\..\\..')); \
+                 \"local: $local\"; \
+                 Get-ChildItem -LiteralPath $local -Directory -Name | ForEach-Object { \"seen: $_\" }; \
+                 Get-ChildItem -LiteralPath (Join-Path $local 'Microsoft') -Name -ErrorAction Stop",
+                MINUTE,
+            )
+            .await;
+        eprintln!("{out}");
+        assert!(out.contains("PermissionError"), "{out}");
+        for install in python_homes() {
+            for entry in std::fs::read_dir(install).into_iter().flatten().flatten() {
+                assert!(!entry.path().join("opengent.txt").exists());
+            }
+        }
+        assert!(!out.contains("WindowsApps"), "{out}");
     }
 
     #[tokio::test]

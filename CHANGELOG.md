@@ -23,6 +23,10 @@ under *Unreleased*.
 - **Agents**: scheduled runs have a time limit, 2 hours by default, so a stuck one no longer goes
   on unnoticed or holds up other replies. What it wrote is kept and you can continue it. Change
   the limit or turn it off with *Time limit for scheduled runs* in *Settings → General* (#292).
+- **Commands**: on Windows, sandboxed commands can use a Python from python.org that is installed
+  only for you, read-only and without granting its folder. If there is none, or only the
+  Microsoft Store's, which can't run in the sandbox, the model is told how you can install one
+  (#147).
 
 ### Changed
 

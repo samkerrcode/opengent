@@ -79,7 +79,9 @@ matter:
   is re-tested before shipping (see [docs/releasing.md](docs/releasing.md)), and a kernel
   bug that breaks Seatbelt itself is Apple's to fix (report it to us too).
 - What the Windows sandbox allows by design: reading Windows, `Program Files`,
-  `Program Files (x86)` and `ProgramData`; reading (not writing) the whole registry,
+  `Program Files (x86)` and `ProgramData`; reading (not writing) the folders of a python.org
+  Python installed only for you, its packages and any `pip.ini` in them included; reading (not
+  writing) the whole registry,
   `HKEY_CURRENT_USER` included — both can hold tokens, license keys and saved sessions, which
   a command can print into the chat; writing git's hooks and configuration in the
   repositories of read-write granted folders it doesn't protect — one a command creates, one
@@ -88,7 +90,8 @@ matter:
   outside the sandbox ([listed in docs/features.md](docs/features.md#commands)); seeing the
   size and dates of some files it can't read; and listing names, not contents, on the drives
   of the workspace and granted folders — in the home folder and the app's data folder only
-  the folders along the way to a grant, up to about 500 hidden folders, those two folders'
+  the folders along the way to a grant (or to that Python, which shows the names in
+  `AppData\Local`), up to about 500 hidden folders, those two folders'
   first (see [the Windows
   sandbox](docs/features.md#the-windows-sandbox)). With network for commands allowed (an
   opt-in confirmed in a native dialog), a command can also look up any domain name through

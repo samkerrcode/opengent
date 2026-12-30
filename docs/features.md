@@ -1006,13 +1006,32 @@ in your temporary folder at a start more than an hour later. A sandbox folder in
 that holds other files is left alone.
 
 What this means in practice: programs installed for all users work (Windows' own tools,
-Git, Node.js, Python or .NET installed in `Program Files`), but programs installed only for
-you can't run: those under `AppData` (per-user Python, `AppData\Roaming\npm` global npm
-packages, Scoop) or in your home folder (`.cargo`, `.rustup`), and the Microsoft Store's
-`python` alias. Grant their folder read-only if a command needs one — keeping in mind that
-such folders can also hold credentials (for example `.cargo\credentials.toml`), which
+Git, Node.js, Python or .NET installed in `Program Files`), and so does a Python from
+python.org installed only for you (see below). Other programs installed only for you can't
+run: those under `AppData` (`AppData\Roaming\npm` global npm packages, Scoop) or in your home
+folder (`.cargo`, `.rustup`). Grant their folder read-only if a command needs one — keeping in
+mind that such folders can also hold credentials (for example `.cargo\credentials.toml`), which
 commands can then read. Downloads and package installs work only once their domains are
 allowed. A command takes about half a second longer to start than unsandboxed.
+
+**Python on Windows.** Which Python a sandboxed command can use:
+
+| Python | In the sandbox |
+|---|---|
+| python.org installer, for all users (`Program Files`) | Works |
+| python.org installer, only for you (`AppData\Local\Programs\Python\Python3…`) | Works, as `python` |
+| Python install manager (`AppData\Local\Python\pythoncore-3…`) | Works, as `python` |
+| Microsoft Store | Doesn't run: Windows won't start Store apps in this sandbox |
+| Others in your own folders (uv, pyenv, Conda) | Not found; grant the folder read-only and run its `python.exe` by its full path |
+
+Before each command the app looks for the ones installed only for you, so one you just
+installed works without a restart. A Python your `PATH` leads to first is still the one used;
+otherwise `python` is the newest found. The `py` launcher and the install manager's own
+commands aren't available, and free-threaded builds aren't offered. Commands can read those
+Python folders (the packages installed there, and a `pip.ini` if you keep one in it) but not
+change them: `pip install` puts packages in the workspace's `.home` instead, or use a virtual
+environment (`python -m venv`). Output shows these folders as `[Python]`. If a command finds no
+Python, the model is told why and how you can install one.
 
 What the Windows sandbox can't hide: a command can read (not change) the whole registry,
 your own part of it (`HKEY_CURRENT_USER`) included, and everything in `ProgramData`. Both can
@@ -1024,7 +1043,9 @@ list folder and file names — not contents — on the drives of the workspace a
 folders. In your home folder and the app's data folder it sees only the names of the
 folders along the way to the workspace and granted folders (your home folder's top-level
 folders, OneDrive included, for instance, but nothing inside them; a link such as a junction
-is hidden only as well as the folder it points to). About 500 folders are hidden at most,
+is hidden only as well as the folder it points to). With a Python installed only for you, that
+includes the names in `AppData\Local` and its `Programs` folder, which show some of the
+programs you use. About 500 folders are hidden at most,
 those in your home folder and the app's data folder first: past that (with very many chats,
 or a granted folder that sits beside hundreds of others) the names in the rest become
 listable.

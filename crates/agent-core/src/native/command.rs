@@ -217,6 +217,10 @@ fn alias_refusal(command: &str, workdir: Option<&str>, folders: &[Root]) -> Opti
 
 /// How the app's data folder (outside the workspace) is shown in a command's result.
 pub(crate) const APP_DATA_REF: &str = "[app data]";
+/// How output shows the folders holding the Python installed only for the user, which
+/// sandboxed commands may read on Windows (`sandbox::mxc::python`).
+#[cfg(all(windows, feature = "native-sandbox"))]
+const PYTHON_REF: &str = "[Python]";
 
 /// The path after `@name/` in a command, as an example of what to write instead, when it
 /// can be read without parsing the shell: not quoted, and ending plainly at whitespace or
@@ -265,6 +269,12 @@ impl PathScrub {
         named.push((data_root.to_path_buf(), APP_DATA_REF.to_owned()));
         if let Ok(canonical) = std::fs::canonicalize(data_root) {
             named.push((canonical, APP_DATA_REF.to_owned()));
+        }
+        // Python's own paths (tracebacks, `sys.prefix`) would show the user's account name.
+        #[cfg(all(windows, feature = "native-sandbox"))]
+        for home in crate::sandbox::python_homes() {
+            named.extend(std::fs::canonicalize(&home).map(|c| (c, PYTHON_REF.to_owned())));
+            named.push((home, PYTHON_REF.to_owned()));
         }
         let mut rules = Vec::new();
         for (path, to) in named {
@@ -484,6 +494,34 @@ pub(crate) enum NetworkUse<'a> {
     Unavailable,
 }
 
+/// What to do about a Python command Windows didn't find (#147), as a note; else empty. The
+/// sandbox offers a python.org Python by the name `python` only, and can't start one from
+/// the Microsoft Store, whose alias it hides: the error alone reads as if none were
+/// installed, or as if the model should look for it.
+#[cfg(any(windows, test))]
+fn python_note(output: &str) -> &'static str {
+    let output = output.to_ascii_lowercase();
+    // PowerShell's error record, whose category line isn't translated, and cmd's message.
+    let missing = |name: &str| {
+        [name.to_owned(), format!("{name}.exe")].iter().any(|n| {
+            output.contains(&format!("objectnotfound: ({n}:string)"))
+                || output.contains(&format!("'{n}' is not recognized"))
+        })
+    };
+    if missing("python") {
+        "\n[Commands here have no Python: none from python.org was found, and one from the \
+         Microsoft Store can't run in the sandbox. Don't look for it elsewhere. If the task \
+         needs Python, ask the user to install it themselves, for example with `winget install \
+         --id Python.Python.3.14 --scope user`; the next command can then use it, without a \
+         restart.]"
+    } else if ["py", "python3", "pip", "pip3"].into_iter().any(missing) {
+        "\n[Only `python` is sure to work here: use it instead of `py` or `python3`, and \
+         `python -m pip` instead of `pip`.]"
+    } else {
+        ""
+    }
+}
+
 /// The model's view of a finished command and its `network`. A timeout is a tool error that
 /// still carries the output so far.
 pub(crate) fn format(
@@ -530,6 +568,10 @@ fn describe(ran: &Ran, timeout: Duration, network: NetworkUse<'_>) -> PathResult
              these, ask them to grant it (⚒ Tools menu → Native tools → Folders → Add \
              folder…).]"
         ));
+    }
+    #[cfg(windows)]
+    if ran.enforced {
+        notes.push_str(python_note(&o.output));
     }
     match network {
         NetworkUse::Off => {}
@@ -974,6 +1016,63 @@ mod tests {
         let mut fine = ran(Exit::Code(0), "ok");
         fine.enforced = true;
         assert!(!format(&fine, t, None).unwrap().contains("sandbox"));
+    }
+
+    #[test]
+    fn a_missing_python_is_explained() {
+        let powershell = |name: &str| {
+            format!(
+                "{name} : Die Benennung \"{name}\" wurde nicht als Name eines Cmdlet erkannt.\n    \
+                 + CategoryInfo          : ObjectNotFound: ({name}:String) [], \
+                 CommandNotFoundException"
+            )
+        };
+        let cmd = |name: &str| format!("'{name}' is not recognized as an internal or external");
+        for name in ["python", "Python.exe"] {
+            for output in [powershell(name), cmd(name)] {
+                let note = python_note(&output);
+                assert!(note.contains("winget install"), "{output}: {note}");
+            }
+        }
+        for name in ["py", "python3", "pip", "pip3.exe"] {
+            for output in [powershell(name), cmd(name)] {
+                let note = python_note(&output);
+                assert!(note.contains("python -m pip"), "{output}: {note}");
+                assert!(!note.contains("winget"), "{output}: {note}");
+            }
+        }
+        for output in [
+            "hello",
+            "python: can't open file 'x.py'",
+            &powershell("pytest"),
+        ] {
+            assert_eq!(python_note(output), "", "{output}");
+        }
+        // Only the sandbox hides a Python that is there.
+        #[cfg(windows)]
+        {
+            let t = Duration::from_secs(30);
+            let mut ran = ran(Exit::Code(1), &powershell("python"));
+            ran.enforced = true;
+            assert!(format(&ran, t, None).unwrap().contains("winget"));
+            ran.enforced = false;
+            assert!(!format(&ran, t, None).unwrap().contains("winget"));
+        }
+    }
+
+    #[cfg(all(windows, feature = "native-sandbox"))]
+    #[test]
+    fn the_users_python_folders_are_not_shown() {
+        for home in crate::sandbox::python_homes() {
+            let line = format!(
+                r#"  File "{}\Python312\Lib\json\decoder.py", line 1"#,
+                home.display()
+            );
+            assert_eq!(
+                test_scrub().apply(&line),
+                r#"  File "[Python]\Python312\Lib\json\decoder.py", line 1"#
+            );
+        }
     }
 
     #[test]

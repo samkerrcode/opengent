@@ -278,9 +278,9 @@ const SANDBOXED_COMMANDS: &str = "they can read system programs and libraries, t
 const SANDBOXED_COMMANDS: &str = "they can read Windows and the programs installed for all \
     users, the workspace and granted folders, and write only to the workspace and read-write \
     folders. Programs installed only for the user (under their AppData or home folder) can't \
-    run. `~`, `$HOME` and `$env:USERPROFILE` are a private folder in the workspace, not the \
-    user's home. Anything else fails with \"Access is denied\" or a similar access error; \
-    don't retry it another way.";
+    run, except Python: call it as `python`, not `py` or `python3`. `~`, `$HOME` and \
+    `$env:USERPROFILE` are a private folder in the workspace, not the user's home. Anything \
+    else fails with \"Access is denied\" or a similar access error; don't retry it another way.";
 
 /// When a command is the better search, where both are offered.
 const COMMANDS_VS_SEARCH: &str = " Search with search_files; use run_command for it only \
