@@ -40,6 +40,10 @@ under *Unreleased*.
   their reasoning from turn to turn. Long tool results are no longer cut to 2,000 characters
   on the next message. When a chat outgrows the model, old tool results and images are
   reduced before any message is left out, in larger and rarer steps (#155).
+- **Chat**: when a chat outgrows the model, long text files attached to older messages are cut to
+  their first 2,000 characters before any message is left out, so a large file no longer pushes
+  out the conversation. The model can read the rest from the workspace when native tools are on;
+  otherwise attach the file again (#124).
 - **Chat**: granting a folder, allowing a domain, turning off a tool or continuing a scheduled
   chat yourself no longer changes the start of every later request, so providers can keep
   reusing what they cached. The model is told about the change with your next message

@@ -84,9 +84,9 @@ provider if you switch: taking away a folder or a domain changes what the model 
 then on, not what the chat already told it. They name folders by their alias, never their path.
 When the history no longer fits the model's context
 window, or shortening long tool results would free more than half of the room for it, the
-chat is trimmed: long tool results are shortened and images left out, oldest first, and only
-if that isn't enough are the oldest turns left out, with an "older messages were left out"
-notice. Trimming frees about a third of the room at once, so it happens now and then rather
+chat is trimmed: long tool results and text attachments are shortened and images left out,
+oldest first, and only if that isn't enough are the oldest turns left out, with an "older
+messages were left out" notice. Trimming frees about a third of the room at once, so it happens now and then rather
 than on every message, and what was left out stays out. Token usage is shown when the provider
 reports it. A streaming caret marks where the next token will appear, including inside lists,
 tables, blockquotes and code blocks.
@@ -205,7 +205,18 @@ A new message always gets the room it needs: when the allowance is spent, the im
 oldest messages are left out, with some to spare for the next ones, and the model is told
 which attachments were omitted. They stay out; attach a file again to bring it back into view.
 
+A text file is sent with every message, up to its first 60,000 characters, until the chat
+outgrows the model's context window and is [trimmed](#chat). Then long text files in older
+messages are cut to their first 2,000 characters, oldest first, before any message is left out.
+Files in the message you just sent, and files of about 2,000 characters or less, are never cut
+this way. The model is told that the rest was left out. With native tools on, it can read or
+search the copy in `inputs/`; otherwise attach the file again to send it in full.
+
 **Limits.** 20 files per message. Text files and images: 2 MiB each. PDFs: 32 MiB each.
+A text file at the 60,000-character limit is about 20,000 tokens. Once an older one is cut, the
+model sees the workspace copy as it is now, with any edits made since, not the original. Reading
+it back needs your approval if *Read file* is set to *Ask*, and `read_file` shows only the start
+of a very long line, such as minified JSON; `search_files` can still find text in it.
 Each image counts as roughly 1,500 tokens of context, and so does each PDF page — a 20-page
 PDF is about 30,000 tokens, re-sent with every message until the chat is trimmed, so long
 PDFs need a model with a large context window. Only the first 20 pages of a PDF are

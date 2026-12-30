@@ -148,10 +148,25 @@ impl Chat<'_> {
     }
 
     fn attach(&mut self, blocks: &mut Vec<ContentBlock>) {
+        // A file can be attached again, whatever became of it in an older message.
+        let again = self
+            .history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .find_map(|b| match b {
+                ContentBlock::Attachment { .. } => Some(b.clone()),
+                _ => None,
+            });
+        if let Some(again) = again.filter(|b| !blocks.contains(b)) {
+            if self.rng.chance(15) {
+                blocks.push(again);
+                return;
+            }
+        }
         let id = format!("a{}", self.id());
         let page = |n: u64| PageData::new("image/png".into(), format!("page {n}").as_bytes());
         let (name, content) = match self.rng.below(3) {
-            0 => ("notes.txt", AttachmentContent::Text(self.words(2_000))),
+            0 => ("notes.txt", AttachmentContent::Text(self.words(8_000))),
             1 => (
                 "photo.png",
                 AttachmentContent::image("image/png".into(), id.as_bytes()),
@@ -335,7 +350,14 @@ fn check(adapter: &Adapter, seed: u64, window: u32, turns: usize) -> usize {
         sent: Vec::new(),
         ids: 0,
     };
-    let forms = |p: Plan| (p.first_kept, p.short_results_before, p.no_images_before);
+    let forms = |p: Plan| {
+        [
+            p.first_kept,
+            p.short_results_before,
+            p.short_attachments_before,
+            p.no_images_before,
+        ]
+    };
     let mut trims = 0;
     let mut last: Option<(Vec<Message>, Vec<String>, Plan)> = None;
     let mut system = None;

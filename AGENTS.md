@@ -37,8 +37,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   every adapter's body by `append_only_tests.rs`). `compaction::plan` is pure and linear, stores nothing, and
   replays the whole chat, deciding only at user messages; an input of a past decision (`MessageCost`) must come from
   the chat up to that message, never from later turns (hence `run_state::SentState`, stored with it). It shortens old tool
-  results and leaves out old images before dropping turns; anything new that can be re-fetched (#124) should be one
-  more such step. A run's steps and the stored reply go through the one renderer, `context::render_turn`, and the
+  results and text attachments (#124, `context::TextForm`) and leaves out old images before dropping turns; anything
+  new that can be re-fetched should be one more such step. What is reduced goes by a message's place in the chat,
+  never by attachment id (a file can be attached twice) or by whether the native tools are on. A run's steps and the stored reply go through the one renderer, `context::render_turn`, and the
   recorder stores a step's calls in the model's order before they run (`RunSink::record_step`).
 - `crates/agent-core/src/agent/run_state.rs` – what the model is told about a chat that can change during it (#156):
   folders, commands' network, disabled tools, connected servers, `unattended`. **New prompt text**: a rule, or guidance

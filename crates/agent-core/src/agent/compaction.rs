@@ -4,7 +4,8 @@
 //!
 //! A **trim point** is a user message at which the chat was over a limit. It frees a third of
 //! the room rather than just enough, so the next ones are far apart: first long tool results
-//! are shortened and images left out, oldest first; only then are the oldest turns dropped.
+//! and text attachments are shortened and images left out, oldest first; only then are the
+//! oldest turns dropped.
 //! Between trim points nothing already sent changes.
 //!
 //! Trim points are not stored. `plan` replays the whole chat, deciding at each user message
@@ -34,6 +35,9 @@ pub struct MessageCost {
     pub full_state: u64,
     /// Saved by shortening its long tool results.
     pub result_savings: u64,
+    /// Saved by shortening its long text attachments. With `image_savings` it can be a token
+    /// off: both change the same text, and each is rounded on its own.
+    pub attachment_savings: u64,
     /// Saved by leaving its images out.
     pub image_savings: u64,
     pub images: u64,
@@ -57,6 +61,8 @@ pub struct Plan {
     pub first_kept: usize,
     /// Messages before this one have their long tool results shortened.
     pub short_results_before: usize,
+    /// Messages before this one have their long text attachments shortened.
+    pub short_attachments_before: usize,
     /// Messages before this one have their images left out.
     pub no_images_before: usize,
     /// Estimated tokens of the history as planned, without the overhead.
@@ -88,6 +94,7 @@ pub fn plan(costs: &[MessageCost], limits: &Limits) -> Plan {
         plan: Plan {
             first_kept: first,
             short_results_before: first,
+            short_attachments_before: first,
             no_images_before: first,
             tokens: 0,
         },
@@ -143,7 +150,8 @@ impl Planner<'_> {
         // A run adds its own results on top of where it starts, and nothing is trimmed until
         // it ends, so results are shortened early once that would free over half the room.
         // This is no cap on what results take: only dropping turns could enforce one, and
-        // the conversation is worth more than that while everything fits.
+        // the conversation is worth more than that while everything fits. So are the files
+        // the user attached, which aren't shortened early.
         let results = room / 2;
         if self.recoverable_results > results {
             while self.recoverable_results > low(results) && self.plan.short_results_before < now {
@@ -154,15 +162,23 @@ impl Planner<'_> {
         if self.plan.tokens > room {
             let tokens = target(room, current.tokens);
             while self.plan.tokens > tokens {
-                let (images, results) =
-                    (self.plan.no_images_before, self.plan.short_results_before);
-                if images.min(results) == now {
+                let (results, attachments, images) = (
+                    self.plan.short_results_before,
+                    self.plan.short_attachments_before,
+                    self.plan.no_images_before,
+                );
+                // The oldest message first. Of one message, the images go last: nothing is
+                // left of them.
+                let oldest = results.min(attachments).min(images);
+                if oldest == now {
                     break;
                 }
-                if images < results {
-                    self.leave_out_images();
-                } else {
+                if results == oldest {
                     self.shorten_results();
+                } else if attachments == oldest {
+                    self.shorten_attachments();
+                } else {
+                    self.leave_out_images();
                 }
             }
             while self.plan.tokens > tokens && self.plan.first_kept < now {
@@ -186,6 +202,11 @@ impl Planner<'_> {
         self.plan.short_results_before += 1;
     }
 
+    fn shorten_attachments(&mut self) {
+        self.plan.tokens -= self.costs[self.plan.short_attachments_before].attachment_savings;
+        self.plan.short_attachments_before += 1;
+    }
+
     /// Drops the oldest turn, which passes the state on to the next one. By then everything
     /// before the current message is reduced.
     fn drop_turn(&mut self) {
@@ -193,7 +214,7 @@ impl Planner<'_> {
         let mut tokens = costs[self.plan.first_kept].tokens_first();
         loop {
             let c = &costs[self.plan.first_kept];
-            self.plan.tokens -= tokens - c.result_savings - c.image_savings;
+            self.plan.tokens -= tokens - c.result_savings - c.attachment_savings - c.image_savings;
             self.plan.first_kept += 1;
             let next = &costs[self.plan.first_kept];
             tokens = next.tokens;
@@ -271,6 +292,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// A message that costs `tokens`, all but `short` of it in long text attachments.
+    fn with_file(tokens: u64, short: u64) -> MessageCost {
+        MessageCost {
+            attachment_savings: tokens - short,
+            ..user(tokens)
+        }
+    }
+
     /// What `plan` sends of `costs`, added up from scratch: tokens, tokens that shortening
     /// results would still save, images, image bytes.
     fn sent(costs: &[MessageCost], plan: &Plan) -> [u64; 4] {
@@ -285,6 +314,9 @@ pub(crate) mod tests {
             } else {
                 out[1] += c.result_savings;
             }
+            if i < plan.short_attachments_before {
+                out[0] -= c.attachment_savings;
+            }
             if i < plan.no_images_before {
                 out[0] -= c.image_savings;
             } else {
@@ -295,8 +327,14 @@ pub(crate) mod tests {
         out
     }
 
-    fn positions(p: &Plan) -> [usize; 3] {
-        [p.first_kept, p.short_results_before, p.no_images_before]
+    /// First kept, short results before, short attachments before, no images before.
+    fn positions(p: &Plan) -> [usize; 4] {
+        [
+            p.first_kept,
+            p.short_results_before,
+            p.short_attachments_before,
+            p.no_images_before,
+        ]
     }
 
     #[test]
@@ -308,7 +346,7 @@ pub(crate) mod tests {
     #[test]
     fn a_chat_exactly_at_the_limit_is_not_trimmed() {
         let mut costs = vec![user(400), reply(400), user(200)];
-        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [0, 0, 0]);
+        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [0; 4]);
         costs[2].tokens += 1;
         assert_eq!(plan(&costs, &NO_IMAGES).first_kept, 2);
     }
@@ -334,6 +372,10 @@ pub(crate) mod tests {
                     c.image_bytes = 1 + rng.below(limits.image_bytes);
                     c.image_savings = c.images * 100;
                     c.tokens += c.image_savings;
+                }
+                if rng.chance(30) {
+                    c.attachment_savings = rng.below(3_000);
+                    c.tokens += c.attachment_savings;
                 }
                 c.full_state = rng.below(300);
                 if rng.chance(30) {
@@ -405,11 +447,57 @@ pub(crate) mod tests {
         // 1,050 tokens, to be trimmed to 800: the oldest result and then the images are
         // enough, so the newer result stays.
         let p = plan(&costs, &NO_IMAGES);
-        assert_eq!(positions(&p), [0, 3, 3]);
+        assert_eq!(positions(&p), [0, 3, 3, 3]);
         assert_eq!(p.tokens, 1_050 - 180 - 199);
         // Turns go only once nothing before the current message is left to reduce.
         costs.extend([reply(500), user(100)]);
-        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [6, 6, 6]);
+        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [6; 4]);
+    }
+
+    #[test]
+    fn long_attachments_are_shortened_before_any_turn_is_dropped() {
+        // 1,010 tokens, to be trimmed to 670: shortening the older file is enough.
+        let mut costs = vec![with_file(450, 50), reply(50), with_file(450, 50), reply(50)];
+        costs.push(user(10));
+        let p = plan(&costs, &NO_IMAGES);
+        assert_eq!(positions(&p), [0, 1, 1, 0]);
+        assert_eq!(p.tokens, 610);
+        // It stays short, and the newer one is next.
+        costs.extend([reply(440), user(10)]);
+        let p = plan(&costs, &NO_IMAGES);
+        assert_eq!((p.first_kept, p.short_attachments_before), (0, 3));
+        assert_eq!(p.tokens, 660);
+    }
+
+    #[test]
+    fn of_one_message_files_are_shortened_before_images_are_left_out() {
+        let mut both = with_images(400, 2);
+        both.image_savings = 100;
+        both.attachment_savings = 250;
+        let costs = [both, reply(560), user(100)];
+        assert_eq!(
+            positions(&plan(&costs, &NO_IMAGES)),
+            [2; 4],
+            "both aren't enough"
+        );
+        let costs = [both, reply(300), user(310)];
+        // 1,010 tokens, to be trimmed to 770.
+        let p = plan(&costs, &NO_IMAGES);
+        assert_eq!((positions(&p), p.tokens), ([0, 1, 1, 0], 760));
+    }
+
+    /// The early limit is for what runs add, not for files the user attached.
+    #[test]
+    fn attachments_stay_in_full_while_everything_fits() {
+        let costs = [with_file(900, 10), reply(50), user(50)];
+        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [0; 4]);
+    }
+
+    #[test]
+    fn the_file_just_sent_goes_out_in_full() {
+        let costs = [with_file(300, 10), reply(10), with_file(5_000, 10)];
+        let p = plan(&costs, &NO_IMAGES);
+        assert_eq!((positions(&p), p.tokens), ([2; 4], 5_000));
     }
 
     /// The reply to a message can't affect how that message was sent.
@@ -438,7 +526,7 @@ pub(crate) mod tests {
             reply(20),
             with(60, 10),
         ];
-        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [0, 0, 0]);
+        assert_eq!(positions(&plan(&costs, &NO_IMAGES)), [0; 4]);
         let snapshot: Vec<_> = costs
             .iter()
             .map(|c| MessageCost {
@@ -446,7 +534,7 @@ pub(crate) mod tests {
                 ..*c
             })
             .collect();
-        assert_ne!(positions(&plan(&snapshot, &NO_IMAGES)), [0, 0, 0]);
+        assert_ne!(positions(&plan(&snapshot, &NO_IMAGES)), [0; 4]);
     }
 
     /// The first message sent says the whole state, so what it costs depends on which one
@@ -497,7 +585,7 @@ pub(crate) mod tests {
         ];
         // 630 of 1,000 tokens: it fits, but a run needs room for its own results.
         let p = plan(&costs, &NO_IMAGES);
-        assert_eq!(positions(&p), [0, 2, 0]);
+        assert_eq!(positions(&p), [0, 2, 0, 0]);
     }
 
     /// The early limit is on what shortening would free, not on what results take.
@@ -505,13 +593,13 @@ pub(crate) mod tests {
     fn results_that_shortening_would_not_help_stay_while_they_fit() {
         // Results take 600 of 1,000 tokens, but shortening them frees only 400.
         let long = [user(10), tool_reply(600, 200), user(10)];
-        assert_eq!(positions(&plan(&long, &NO_IMAGES)), [0, 0, 0]);
+        assert_eq!(positions(&plan(&long, &NO_IMAGES)), [0; 4]);
         // Many short results: nothing to free, and no turn is dropped for them.
         let mut short: Vec<_> = (0..12)
             .flat_map(|_| [user(10), tool_reply(60, 60)])
             .collect();
         short.push(user(10));
-        assert_eq!(positions(&plan(&short, &NO_IMAGES)), [0, 0, 0]);
+        assert_eq!(positions(&plan(&short, &NO_IMAGES)), [0; 4]);
     }
 
     #[test]
@@ -524,11 +612,11 @@ pub(crate) mod tests {
         let mut costs = vec![with_images(50, 4), reply(1), with_images(50, 4), reply(1)];
         costs.push(with_images(50, 4));
         // 12 images. The current 4 leave room for 6, trimmed to 4.
-        assert_eq!(positions(&plan(&costs, &limits)), [0, 0, 1]);
+        assert_eq!(positions(&plan(&costs, &limits)), [0, 0, 0, 1]);
         costs[0].image_bytes = 990;
         costs[0].images = 1;
         costs[4].image_bytes = 7;
-        assert_eq!(positions(&plan(&costs, &limits)), [0, 0, 1], "bytes");
+        assert_eq!(positions(&plan(&costs, &limits)), [0, 0, 0, 1], "bytes");
         // Images left out stay out, though there is room for them again.
         costs.extend([reply(1), user(1)]);
         assert_eq!(plan(&costs, &limits).no_images_before, 1);
@@ -541,9 +629,9 @@ pub(crate) mod tests {
                 overhead,
                 ..with_images(50_000, 80)
             };
-            assert_eq!(positions(&plan(&[big], &NO_IMAGES)), [0, 0, 0]);
+            assert_eq!(positions(&plan(&[big], &NO_IMAGES)), [0; 4]);
             let p = plan(&[user(10), tool_reply(500, 5), big], &NO_IMAGES);
-            assert_eq!(positions(&p), [2, 2, 2]);
+            assert_eq!(positions(&p), [2; 4]);
             assert_eq!(p.tokens, 50_000);
         }
     }

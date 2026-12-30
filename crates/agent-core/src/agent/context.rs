@@ -19,7 +19,7 @@ use crate::providers::CompletionRequest;
 
 /// Bump whenever the system prompt text changes: every chat's cached prefix is lost with it.
 /// A record for now; nothing reads it (#161 will).
-pub const SYSTEM_PROMPT_VERSION: u16 = 9;
+pub const SYSTEM_PROMPT_VERSION: u16 = 10;
 
 /// Used when the provider does not report a context window.
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
@@ -45,7 +45,7 @@ pub fn system_prompt() -> String {
 }
 
 /// Bump whenever the agent system prompt text changes (like `SYSTEM_PROMPT_VERSION`).
-pub const AGENT_PROMPT_VERSION: u16 = 5;
+pub const AGENT_PROMPT_VERSION: u16 = 6;
 
 /// A user-configured agent as seen by the prompt compiler.
 #[derive(Debug, Clone)]
@@ -180,6 +180,12 @@ const MIN_INSTRUCTIONS_ROOM: usize = 200;
 const INSTRUCTIONS_TAG: &str = "server_instructions";
 /// Character budget for a tool result shortened at a trim point (`compaction`).
 const SHORT_RESULT_CHARS: usize = 2_000;
+/// What is kept of a long text attachment then.
+const SHORT_ATTACHMENT_CHARS: usize = SHORT_RESULT_CHARS;
+/// More than the note on a shortened attachment takes: one that is over the limit by no more
+/// than this stays as it is. The same whichever note it gets, so whether the native tools
+/// are on doesn't decide what is shortened.
+const SHORT_ATTACHMENT_SLACK: usize = 200;
 
 /// Which tools a run offers: all that the tool guidance may depend on. Definitions change
 /// with these anyway, so the guidance costs no cached prefix of its own; anything else a run
@@ -341,7 +347,8 @@ fn files_section(search: bool) -> String {
          attached to this chat are copied into `inputs/`: when an <attachment> tag has a `path`, \
          read or edit the file at that path. The inline attachment is the original; the workspace \
          copy may have later edits, so read it before changing it, and never recreate it from the \
-         inline attachment with write_file. Paths are always relative: `notes.txt` and \
+         inline attachment with write_file. An attachment shown truncated is complete at its \
+         path: read the rest there. Paths are always relative: `notes.txt` and \
          `inputs/data.csv` are workspace paths. Use `@name/path` only for a folder listed as \
          granted, and never put `@` before a workspace path such as `inputs/…`. Absolute paths, \
          `..` and `~` are rejected. Files you write stay in the workspace for the rest of the \
@@ -351,8 +358,8 @@ fn files_section(search: bool) -> String {
         s.push_str(
             " To find text in files, use search_files with `pattern`, then read_file with \
              `offset` for the lines around a hit; to find files of any type by name (videos, \
-             images), use search_files with `glob` alone, such as `*name*`. An attachment shown \
-             truncated is complete at its path: search it there.",
+             images), use search_files with `glob` alone, such as `*name*`. Search a truncated \
+             attachment at its path instead of reading all of it.",
         );
     }
     // Without this, a model asked about "my Desktop" probes for it call after call.
@@ -657,12 +664,42 @@ const OVER_IMAGE_LIMIT: &str =
 const OLD_IMAGE: &str =
     "left out of this older message to make room; attach the file again to include it";
 
+/// How much of a message's text attachments is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextForm {
+    /// Up to `MAX_ATTACHMENT_CHARS` of each.
+    Full,
+    /// The start of each long one: the message is old, and the chat needed the room.
+    Short,
+}
+
+const SHORT_WITH_PATH: &str =
+    "; the rest was left out of this older message to make room, and is in the file at its path";
+const SHORT_WITHOUT_PATH: &str = "; the rest was left out of this older message to make room; \
+    attach the file again to include it";
+
+/// Whether `TextForm::Short` makes a text attachment of `chars` characters any shorter.
+fn is_long_attachment(chars: usize) -> bool {
+    chars > SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK
+}
+
+fn has_long_attachment(m: &Message, contents: &AttachmentContents) -> bool {
+    m.blocks.iter().any(|b| match b {
+        ContentBlock::Attachment { id, .. } => matches!(
+            contents.get(id),
+            Some(AttachmentContent::Text(text)) if is_long_attachment(text.chars().count())
+        ),
+        _ => false,
+    })
+}
+
 fn expand_attachment(
     id: &str,
     name: &str,
     mime: &str,
     contents: &AttachmentContents,
     path: &str,
+    form: TextForm,
 ) -> String {
     let Some(AttachmentContent::Text(text)) = contents.get(id) else {
         return format!(
@@ -672,13 +709,17 @@ fn expand_attachment(
     };
     let total = text.chars().count();
     let text = neutralize_state_tag(text);
-    let (body, truncated) = if total > MAX_ATTACHMENT_CHARS {
-        (
-            text.chars().take(MAX_ATTACHMENT_CHARS).collect::<String>(),
-            true,
-        )
+    let short = form == TextForm::Short && is_long_attachment(total);
+    let shown = if short {
+        SHORT_ATTACHMENT_CHARS
     } else {
-        (text.into_owned(), false)
+        MAX_ATTACHMENT_CHARS
+    };
+    let truncated = total > shown;
+    let body = if truncated {
+        text.chars().take(shown).collect::<String>()
+    } else {
+        text.into_owned()
     };
     let mut out = format!(
         "<attachment name=\"{}\" type=\"{}\" chars=\"{total}\"{path}>\n{body}",
@@ -686,8 +727,13 @@ fn expand_attachment(
         escape(mime)
     );
     if truncated {
+        let rest = match (short, path.is_empty()) {
+            (false, _) => "",
+            (true, false) => SHORT_WITH_PATH,
+            (true, true) => SHORT_WITHOUT_PATH,
+        };
         out.push_str(&format!(
-            "\n[… truncated: showing {MAX_ATTACHMENT_CHARS} of {total} characters]"
+            "\n[… truncated: showing {shown} of {total} characters{rest}]"
         ));
     }
     out.push_str("\n</attachment>");
@@ -772,18 +818,21 @@ pub fn render_message(
         contents,
         images_supported,
         &InputPaths::new(),
+        TextForm::Full,
         &mut ImageBudget::unlimited(),
     )
 }
 
 /// `render_message`, spending `budget` on images: an image that does not fit becomes a
-/// placeholder, and a PDF keeps the leading pages that fit. An attachment in `paths` gets
-/// its workspace path on its tag; an image sent as an image gets a tag for it too.
+/// placeholder, and a PDF keeps the leading pages that fit. Text attachments are sent in the
+/// form `text`. An attachment in `paths` gets its workspace path on its tag; an image sent as
+/// an image gets a tag for it too.
 pub fn render_message_within(
     m: &Message,
     contents: &AttachmentContents,
     images_supported: bool,
     paths: &InputPaths,
+    text: TextForm,
     budget: &mut ImageBudget,
 ) -> Message {
     if m.role == Role::Assistant {
@@ -795,7 +844,7 @@ pub fn render_message_within(
     let mut other = Vec::new();
     for b in &m.blocks {
         match b {
-            ContentBlock::Text { text } => text_parts.push(neutralize_state_tag(text).into_owned()),
+            ContentBlock::Text { text: t } => text_parts.push(neutralize_state_tag(t).into_owned()),
             ContentBlock::Attachment { id, name, mime, .. } => {
                 let path = path_attr(paths, id);
                 match contents.get(id) {
@@ -857,7 +906,7 @@ pub fn render_message_within(
                         | AttachmentContent::Pages { .. }
                         | AttachmentContent::Omitted,
                     ) => attachments.push(omitted(name, mime, NO_VISION, &path)),
-                    _ => attachments.push(expand_attachment(id, name, mime, contents, &path)),
+                    _ => attachments.push(expand_attachment(id, name, mime, contents, &path, text)),
                 }
             }
             // Reasoning is displayed in the UI but must never be replayed to the model:
@@ -927,16 +976,19 @@ pub fn render_turn(
         contents,
         images_supported,
         &InputPaths::new(),
+        TextForm::Full,
         &mut ImageBudget::unlimited(),
     )
 }
 
-/// `render_turn`, spending `budget` on the images it includes (`render_message_within`).
+/// `render_turn`, with text attachments in the form `text` and spending `budget` on the
+/// images it includes (`render_message_within`).
 pub fn render_turn_within(
     m: &Message,
     contents: &AttachmentContents,
     images_supported: bool,
     paths: &InputPaths,
+    text: TextForm,
     budget: &mut ImageBudget,
 ) -> Vec<Message> {
     let has_tools = m.blocks.iter().any(|b| {
@@ -946,7 +998,7 @@ pub fn render_turn_within(
         )
     });
     if m.role != Role::Assistant || !has_tools {
-        let r = render_message_within(m, contents, images_supported, paths, budget);
+        let r = render_message_within(m, contents, images_supported, paths, text, budget);
         return if r.blocks.is_empty() {
             Vec::new()
         } else {
@@ -1229,13 +1281,14 @@ pub fn compile(
     env: &EnvContext,
 ) -> CompiledContext {
     let window = context_window.unwrap_or(DEFAULT_CONTEXT_TOKENS);
-    let render = |i: usize, mut images: ImageBudget| {
+    let render = |i: usize, text: TextForm, mut images: ImageBudget| {
         let m = &history[i];
         let mut rendered = render_turn_within(
             m,
             contents,
             images_supported,
             &tools.input_paths,
+            text,
             &mut images,
         );
         if let (Role::User, Some(first), Some(Some(stamp))) =
@@ -1251,7 +1304,7 @@ pub fn compile(
     // nothing (e.g. an assistant turn of only reasoning, once Thinking blocks are excluded)
     // is an empty group: empty content confuses providers.
     let groups: Vec<Vec<Message>> = (0..history.len())
-        .map(|i| render(i, ImageBudget::default()))
+        .map(|i| render(i, TextForm::Full, ImageBudget::default()))
         .collect();
     let starts_turn = |i: usize| history[i].role == Role::User && !groups[i].is_empty();
     let mut told = told(&tools.sent, |i| i < history.len() && starts_turn(i));
@@ -1304,13 +1357,20 @@ pub fn compile(
                 _ => {}
             }
         }
-        if cost.images > 0 {
-            let without: u64 = render(i, ImageBudget::none())
-                .iter()
-                .map(|m| u64::from(message_tokens(m)))
-                .sum();
-            cost.image_savings = cost.tokens.saturating_sub(without);
-        }
+        let saved = |reduced: Vec<Message>| {
+            let left: u64 = reduced.iter().map(|m| u64::from(message_tokens(m))).sum();
+            cost.tokens.saturating_sub(left)
+        };
+        let image_savings = match cost.images {
+            0 => 0,
+            _ => saved(render(i, TextForm::Full, ImageBudget::none())),
+        };
+        let attachment_savings = match has_long_attachment(&history[i], contents) {
+            false => 0,
+            true => saved(render(i, TextForm::Short, ImageBudget::default())),
+        };
+        cost.image_savings = image_savings;
+        cost.attachment_savings = attachment_savings;
         if let (Some(t), Some(first)) = (&told[i], group.first()) {
             cost.update = state_tokens(first, t.update.as_deref());
             cost.full_state = state_tokens(first, t.full.as_deref());
@@ -1338,8 +1398,20 @@ pub fn compile(
     let mut messages = Vec::new();
     let mut current = None;
     for (i, mut group) in groups.into_iter().enumerate().skip(plan.first_kept) {
-        if i < plan.no_images_before && costs[i].images > 0 {
-            group = render(i, ImageBudget::none());
+        let no_images = i < plan.no_images_before && costs[i].images > 0;
+        let short_text = i < plan.short_attachments_before && costs[i].attachment_savings > 0;
+        if no_images || short_text {
+            // By the message's place, not the attachment: the same file attached again later
+            // is sent in full there.
+            let text = match short_text {
+                true => TextForm::Short,
+                false => TextForm::Full,
+            };
+            let images = match no_images {
+                true => ImageBudget::none(),
+                false => ImageBudget::default(),
+            };
+            group = render(i, text, images);
         }
         if i < plan.short_results_before {
             group
@@ -1905,7 +1977,7 @@ mod tests {
             on.contains("use search_files with `pattern`, then read_file with `offset`"),
             "{on}"
         );
-        assert!(on.contains("An attachment shown truncated is complete at its path"));
+        assert!(on.contains("Search a truncated attachment at its path"));
         assert!(on.contains("use search_files with `glob` alone"), "{on}");
         assert!(
             !on.contains("Search with search_files"),
@@ -1913,6 +1985,10 @@ mod tests {
         );
         let off = prompt(false, false);
         assert!(!off.contains("use search_files"), "{off}");
+        // Where the rest of a shortened attachment is, is said with any of the file tools.
+        for p in [&on, &off] {
+            assert!(p.contains("An attachment shown truncated is complete at its path"));
+        }
         let both = prompt(true, true);
         assert!(
             both.contains("use run_command for it only when the results feed further processing"),
@@ -2535,8 +2611,14 @@ mod tests {
             .map(|(id, name)| (id.to_string(), format!("inputs/{name}"))),
         );
         let text = |images: bool, paths: &InputPaths| {
-            let r =
-                render_message_within(&msg, &contents, images, paths, &mut ImageBudget::default());
+            let r = render_message_within(
+                &msg,
+                &contents,
+                images,
+                paths,
+                TextForm::Full,
+                &mut ImageBudget::default(),
+            );
             let ContentBlock::Text { text } = &r.blocks[0] else {
                 panic!()
             };
@@ -2761,7 +2843,14 @@ mod tests {
             blocks: vec![pdf_block("a", "a.pdf", 3, 3), pdf_block("b", "b.pdf", 3, 3)],
         };
         let mut budget = ImageBudget::new(2, usize::MAX);
-        let r = render_message_within(&msg, &contents, true, &InputPaths::new(), &mut budget);
+        let r = render_message_within(
+            &msg,
+            &contents,
+            true,
+            &InputPaths::new(),
+            TextForm::Full,
+            &mut budget,
+        );
         assert_eq!(image_count(&r), 2);
         let ContentBlock::Text { text } = &r.blocks[0] else {
             panic!()
@@ -2776,7 +2865,14 @@ mod tests {
         // Bytes count too: an image larger than what is left does not fit.
         let one_page = PageData::new(String::new(), b"page 0").data_base64.len();
         let mut budget = ImageBudget::new(100, one_page * 2 - 1);
-        let r = render_message_within(&msg, &contents, true, &InputPaths::new(), &mut budget);
+        let r = render_message_within(
+            &msg,
+            &contents,
+            true,
+            &InputPaths::new(),
+            TextForm::Full,
+            &mut budget,
+        );
         assert_eq!(image_count(&r), 1);
     }
 
@@ -2864,6 +2960,162 @@ mod tests {
             Message::text(Role::User, "thanks"),
         ]);
         assert_eq!(result_len(&history, 4_000), short);
+    }
+
+    fn text_block(id: &str) -> ContentBlock {
+        ContentBlock::Attachment {
+            id: id.into(),
+            name: format!("{id}.txt"),
+            mime: "text/plain".into(),
+            char_count: 0,
+            page_count: None,
+            pages_rendered: None,
+        }
+    }
+
+    fn attached(blocks: Vec<ContentBlock>, prompt: &str) -> Message {
+        let mut blocks = blocks;
+        blocks.push(ContentBlock::Text {
+            text: prompt.into(),
+        });
+        Message {
+            role: Role::User,
+            blocks,
+        }
+    }
+
+    fn compile_files(
+        history: &[Message],
+        window: u32,
+        contents: &AttachmentContents,
+        paths: &InputPaths,
+    ) -> CompiledContext {
+        let tools = ToolContext {
+            input_paths: paths.clone().into(),
+            ..no_tools()
+        };
+        compile(
+            "m",
+            history,
+            Some(window),
+            None,
+            contents,
+            true,
+            &tools,
+            &PromptProfile::Default,
+            &EnvContext::default(),
+        )
+    }
+
+    /// The estimate against what is sent: exact, or a token over or under where a message
+    /// lost both its images and the rest of its files.
+    fn assert_estimate(c: &CompiledContext, slack: u32) {
+        let used: u32 = c.request.messages.iter().map(message_tokens).sum();
+        let system = estimate_tokens(c.request.system.as_deref().unwrap());
+        let off = c.estimated_input_tokens.abs_diff(used + system + 8);
+        assert!(off <= slack, "off by {off}");
+    }
+
+    /// Whether or not the native tools can reach it, an old file gives way before any turn
+    /// does; only the note on it differs.
+    #[test]
+    fn long_attachments_are_shortened_only_at_a_trim_point() {
+        let contents = AttachmentContents::from([
+            ("long".into(), AttachmentContent::Text("a".repeat(9_000))),
+            ("small".into(), AttachmentContent::Text("b".repeat(2_000))),
+        ]);
+        let paths = InputPaths::from([("long".into(), "inputs/long.txt".into())]);
+        let files = vec![text_block("long"), text_block("small")];
+        let mut history = vec![
+            attached(files, "read these"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "and now?"),
+        ];
+        for (paths, note) in [
+            (&paths, "is in the file at its path]"),
+            (&InputPaths::new(), "attach the file again to include it]"),
+        ] {
+            let sent = |history: &[Message], window: u32| {
+                let c = compile_files(history, window, &contents, paths);
+                assert_eq!(c.trimmed_messages, 0);
+                assert_estimate(&c, 0);
+                first_text(&c.request.messages[0]).to_owned()
+            };
+            let full = sent(&history, 32_000);
+            assert!(full.contains(&"a".repeat(9_000)) && !full.contains("truncated"));
+            let short = sent(&history, 4_000);
+            assert!(short.contains("chars=\"9000\""), "{short}");
+            assert!(short.contains(&"a".repeat(2_000)));
+            assert!(!short.contains(&"a".repeat(2_001)));
+            assert!(short.contains("showing 2000 of 9000 characters; ") && short.contains(note));
+            assert!(short.contains(&"b".repeat(2_000)), "a small file stays");
+            // Alone, the same message is the one just sent.
+            assert_eq!(sent(&history[..1], 4_000), full);
+            // Shortened once, it stays that way.
+            let mut later = history.clone();
+            later.extend([
+                Message::text(Role::Assistant, "ok"),
+                Message::text(Role::User, "thanks"),
+            ]);
+            assert_eq!(sent(&later, 4_000), short);
+        }
+        // Attached again, it is in full there and still short here.
+        history[2] = attached(vec![text_block("long")], "look again");
+        let c = compile_files(&history, 8_000, &contents, &paths);
+        assert_eq!(c.trimmed_messages, 0);
+        let last = c.request.messages.last().unwrap();
+        assert!(first_text(last).contains(&"a".repeat(9_000)));
+        assert!(!first_text(&c.request.messages[0]).contains(&"a".repeat(2_001)));
+    }
+
+    /// Shortening always helps, and by the same rule with and without a path.
+    #[test]
+    fn a_shortened_attachment_is_shorter() {
+        let render = |chars: usize, path: &str, form| {
+            let text = AttachmentContent::Text("x".repeat(chars));
+            let contents = AttachmentContents::from([("a".into(), text)]);
+            expand_attachment("a", "a", "text/plain", &contents, path, form)
+        };
+        let limit = SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK;
+        for path in ["", " path=\"inputs/a\""] {
+            for same in [0, SHORT_ATTACHMENT_CHARS, limit] {
+                let full = render(same, path, TextForm::Full);
+                assert_eq!(render(same, path, TextForm::Short), full);
+            }
+            for longer in [limit + 1, MAX_ATTACHMENT_CHARS + 1, 2_000_000] {
+                let full = render(longer, path, TextForm::Full);
+                assert!(render(longer, path, TextForm::Short).len() < full.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_with_images_and_files_is_costed_in_every_form() {
+        let mut contents =
+            AttachmentContents::from([("f".into(), AttachmentContent::Text("a".repeat(20_001)))]);
+        pdf_contents(&mut contents, "p", 2, 2);
+        let first = attached(vec![pdf_block("p", "p.pdf", 2, 2), text_block("f")], "both");
+        let mut forms = std::collections::BTreeSet::new();
+        for reply in (0..24_000).step_by(500) {
+            let history = [
+                first.clone(),
+                Message::text(Role::Assistant, "r".repeat(reply)),
+                Message::text(Role::User, "next"),
+            ];
+            let c = compile_files(&history, 16_000, &contents, &InputPaths::new());
+            let kept = c.trimmed_messages == 0;
+            let images = kept && image_count(&c.request.messages[0]) > 0;
+            let text = kept && first_text(&c.request.messages[0]).contains(&"a".repeat(2_001));
+            forms.insert((kept, text, images));
+            assert_estimate(&c, u32::from(kept && !text && !images));
+        }
+        let expected = [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ];
+        assert_eq!(forms.into_iter().collect::<Vec<_>>(), expected);
     }
 
     /// Definitions loaded by a later turn don't move an earlier trim point: each decision
