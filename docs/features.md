@@ -208,9 +208,10 @@ which attachments were omitted. They stay out; attach a file again to bring it b
 A text file is sent with every message, up to its first 60,000 characters, until the chat
 outgrows the model's context window and is [trimmed](#chat). Then long text files in older
 messages are cut to their first 2,000 characters, oldest first, before any message is left out.
-Files in the message you just sent, and files of about 2,000 characters or less, are never cut
-this way. The model is told that the rest was left out. With native tools on, it can read or
-search the copy in `inputs/`; otherwise attach the file again to send it in full.
+Files in the message you just sent, and files of 2,200 characters or less, are never cut this
+way. The model is told that the rest was left out. With native tools on, it can read or
+search the copy in `inputs/`; otherwise attach the file again to send it as before, up to its
+first 60,000 characters.
 
 **Limits.** 20 files per message. Text files and images: 2 MiB each. PDFs: 32 MiB each.
 A text file at the 60,000-character limit is about 20,000 tokens. Once an older one is cut, the

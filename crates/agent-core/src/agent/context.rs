@@ -180,8 +180,9 @@ const MIN_INSTRUCTIONS_ROOM: usize = 200;
 const INSTRUCTIONS_TAG: &str = "server_instructions";
 /// Character budget for a tool result shortened at a trim point (`compaction`).
 const SHORT_RESULT_CHARS: usize = 2_000;
-/// What is kept of a long text attachment then.
-const SHORT_ATTACHMENT_CHARS: usize = SHORT_RESULT_CHARS;
+/// What is kept of a long text attachment then. Its own limit: a file the user chose may
+/// deserve another one than a tool's output.
+const SHORT_ATTACHMENT_CHARS: usize = 2_000;
 /// More than the note on a shortened attachment takes: one that is over the limit by no more
 /// than this stays as it is. The same whichever note it gets, so whether the native tools
 /// are on doesn't decide what is shortened.
@@ -347,8 +348,9 @@ fn files_section(search: bool) -> String {
          attached to this chat are copied into `inputs/`: when an <attachment> tag has a `path`, \
          read or edit the file at that path. The inline attachment is the original; the workspace \
          copy may have later edits, so read it before changing it, and never recreate it from the \
-         inline attachment with write_file. An attachment shown truncated is complete at its \
-         path: read the rest there. Paths are always relative: `notes.txt` and \
+         inline attachment with write_file. If an attachment with a `path` is shown \
+         truncated, use the workspace copy to see the rest; if you need the original and the copy \
+         was edited, ask the user to attach it again. Paths are always relative: `notes.txt` and \
          `inputs/data.csv` are workspace paths. Use `@name/path` only for a folder listed as \
          granted, and never put `@` before a workspace path such as `inputs/…`. Absolute paths, \
          `..` and `~` are rejected. Files you write stay in the workspace for the rest of the \
@@ -674,20 +676,27 @@ pub enum TextForm {
 }
 
 const SHORT_WITH_PATH: &str =
-    "; the rest was left out of this older message to make room, and is in the file at its path";
+    "; the rest was left out of this older message to make room; see the workspace copy at its path";
 const SHORT_WITHOUT_PATH: &str = "; the rest was left out of this older message to make room; \
     attach the file again to include it";
 
-/// Whether `TextForm::Short` makes a text attachment of `chars` characters any shorter.
-fn is_long_attachment(chars: usize) -> bool {
-    chars > SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK
+/// Whether `TextForm::Short` makes a text attachment any shorter. Reads no further than it
+/// has to: the file can be megabytes long.
+fn is_long_attachment(text: &str) -> bool {
+    let limit = SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK;
+    text.chars().nth(limit).is_some()
+}
+
+/// The first `n` characters of `text`.
+fn first_chars(text: &str, n: usize) -> &str {
+    text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
 }
 
 fn has_long_attachment(m: &Message, contents: &AttachmentContents) -> bool {
     m.blocks.iter().any(|b| match b {
         ContentBlock::Attachment { id, .. } => matches!(
             contents.get(id),
-            Some(AttachmentContent::Text(text)) if is_long_attachment(text.chars().count())
+            Some(AttachmentContent::Text(text)) if is_long_attachment(text)
         ),
         _ => false,
     })
@@ -708,8 +717,8 @@ fn expand_attachment(
         );
     };
     let total = text.chars().count();
+    let short = form == TextForm::Short && is_long_attachment(text);
     let text = neutralize_state_tag(text);
-    let short = form == TextForm::Short && is_long_attachment(total);
     let shown = if short {
         SHORT_ATTACHMENT_CHARS
     } else {
@@ -717,9 +726,9 @@ fn expand_attachment(
     };
     let truncated = total > shown;
     let body = if truncated {
-        text.chars().take(shown).collect::<String>()
+        first_chars(&text, shown)
     } else {
-        text.into_owned()
+        &text
     };
     let mut out = format!(
         "<attachment name=\"{}\" type=\"{}\" chars=\"{total}\"{path}>\n{body}",
@@ -1987,7 +1996,7 @@ mod tests {
         assert!(!off.contains("use search_files"), "{off}");
         // Where the rest of a shortened attachment is, is said with any of the file tools.
         for p in [&on, &off] {
-            assert!(p.contains("An attachment shown truncated is complete at its path"));
+            assert!(p.contains("is shown truncated, use the workspace copy to see the rest"));
         }
         let both = prompt(true, true);
         assert!(
@@ -3032,7 +3041,7 @@ mod tests {
             Message::text(Role::User, "and now?"),
         ];
         for (paths, note) in [
-            (&paths, "is in the file at its path]"),
+            (&paths, "see the workspace copy at its path]"),
             (&InputPaths::new(), "attach the file again to include it]"),
         ] {
             let sent = |history: &[Message], window: u32| {
@@ -3085,6 +3094,29 @@ mod tests {
             for longer in [limit + 1, MAX_ATTACHMENT_CHARS + 1, 2_000_000] {
                 let full = render(longer, path, TextForm::Full);
                 assert!(render(longer, path, TextForm::Short).len() < full.len());
+            }
+        }
+    }
+
+    /// Limits are in characters, and a cut never lands inside one.
+    #[test]
+    fn attachments_are_cut_between_characters() {
+        let text = "aé漢😀".repeat(MAX_ATTACHMENT_CHARS / 4 + 1);
+        for (form, shown) in [
+            (TextForm::Full, MAX_ATTACHMENT_CHARS),
+            (TextForm::Short, SHORT_ATTACHMENT_CHARS),
+        ] {
+            // Each kind of character is the last one kept once.
+            for skip in 0..4 {
+                let file: String = text.chars().skip(skip).collect();
+                let kept: String = file.chars().take(shown).collect();
+                let total = file.chars().count();
+                let file = AttachmentContent::Text(file);
+                let contents = AttachmentContents::from([("a".into(), file)]);
+                let sent = expand_attachment("a", "a", "text/plain", &contents, "", form);
+                let cut = shown < total;
+                assert!(sent.contains(&format!(">\n{kept}\n")), "{form:?} {skip}");
+                assert_eq!(sent.contains(&format!("showing {shown} of {total}")), cut);
             }
         }
     }

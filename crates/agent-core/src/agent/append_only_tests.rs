@@ -401,3 +401,71 @@ fn a_long_chat_is_rewritten_only_at_trim_points() {
         assert!((4..=50).contains(&trims), "{}: {trims}", adapter.name);
     }
 }
+
+/// A file shortened in an old message is sent in full where it is attached again, and
+/// neither changes what was sent before.
+#[test]
+fn a_file_attached_again_only_appends() {
+    let file = |id: &str| ContentBlock::Attachment {
+        id: id.into(),
+        name: format!("{id}.txt"),
+        mime: "text/plain".into(),
+        char_count: 0,
+        page_count: None,
+        pages_rendered: None,
+    };
+    let contents = AttachmentContents::from([
+        ("a".into(), AttachmentContent::Text("a".repeat(9_000))),
+        // Makes the trim point free enough for the first file to fit again.
+        ("b".into(), AttachmentContent::Text("b".repeat(30_000))),
+    ]);
+    let paths = InputPaths::from(["a", "b"].map(|id| (id.into(), format!("inputs/{id}.txt"))));
+    let (full, short) = ("a".repeat(9_000), "a".repeat(2_000));
+    for adapter in &ADAPTERS {
+        let mut history = Vec::new();
+        let mut ask = |blocks: Vec<ContentBlock>| {
+            history.push(Message {
+                role: Role::User,
+                blocks,
+            });
+            let compiled = compile(
+                "model",
+                &history,
+                Some(20_000),
+                None,
+                &contents,
+                true,
+                &ToolContext {
+                    prompt: "\n\n## Tools".into(),
+                    input_paths: paths.clone().into(),
+                    ..ToolContext::default()
+                },
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            );
+            assert_eq!(compiled.trimmed_messages, 0, "{}", adapter.name);
+            let mut reply: Vec<_> = (adapter.before)(history.len() as u64).into_iter().collect();
+            reply.push(text("ok"));
+            history.push(Message {
+                role: Role::Assistant,
+                blocks: reply,
+            });
+            adapter.read(&compiled.request)
+        };
+        let count = |sent: &[String], what: &str| sent.concat().matches(what).count();
+
+        let first = ask(vec![file("a"), file("b"), text("read these")]);
+        assert_eq!(count(&first, &full), 1, "{}", adapter.name);
+        // Over the window: the trim point shortens both files.
+        let trimmed = ask(vec![text("x".repeat(9_000))]);
+        assert_eq!(count(&trimmed, &full), 0, "{}", adapter.name);
+        assert_eq!(count(&trimmed, &short), 1, "{}", adapter.name);
+        let next = ask(vec![text("and?")]);
+        assert!(next.starts_with(&trimmed), "{}", adapter.name);
+        let again = ask(vec![file("a"), text("look again")]);
+        assert!(again.starts_with(&next), "{}", adapter.name);
+        assert_eq!(count(&again[next.len()..], &full), 1, "{}", adapter.name);
+        let last = ask(vec![text("thanks")]);
+        assert!(last.starts_with(&again), "{}", adapter.name);
+    }
+}

@@ -486,6 +486,22 @@ pub(crate) mod tests {
         assert_eq!((positions(&p), p.tokens), ([0, 1, 1, 0], 760));
     }
 
+    /// Shortening text makes no room for images, so their own limits leave files alone.
+    #[test]
+    fn image_limits_do_not_shorten_files() {
+        let limits = Limits {
+            images: 10,
+            image_bytes: 1_000,
+            tokens: 1_000_000,
+        };
+        let mut both = with_images(5_000, 4);
+        both.image_savings = 100;
+        both.attachment_savings = 4_000;
+        let costs = [both, reply(1), both, reply(1), both];
+        let p = plan(&costs, &limits);
+        assert_eq!((positions(&p), p.tokens), ([0, 0, 0, 1], 15_002 - 100));
+    }
+
     /// The early limit is for what runs add, not for files the user attached.
     #[test]
     fn attachments_stay_in_full_while_everything_fits() {
