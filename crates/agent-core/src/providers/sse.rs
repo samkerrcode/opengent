@@ -7,7 +7,10 @@ pub struct SseEvent {
     pub data: String,
 }
 
-#[derive(Debug, Default)]
+/// Default for [`SseParser::max_event_bytes`].
+const DEFAULT_MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
 pub struct SseParser {
     buf: Vec<u8>,
     current: SseEvent,
@@ -17,12 +20,20 @@ pub struct SseParser {
     pub max_event_bytes: usize,
 }
 
+impl Default for SseParser {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            current: SseEvent::default(),
+            has_data: false,
+            max_event_bytes: DEFAULT_MAX_EVENT_BYTES,
+        }
+    }
+}
+
 impl SseParser {
     pub fn new() -> Self {
-        Self {
-            max_event_bytes: 4 * 1024 * 1024,
-            ..Default::default()
-        }
+        Self::default()
     }
 
     /// Appends `chunk` and returns every event completed by it.
@@ -186,6 +197,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_unfinished_line_counts_with_the_event_up_to_the_exact_limit() {
+        let mut p = SseParser::new();
+        p.max_event_bytes = 16;
+        // Holds 9 bytes: the value and its newline.
+        assert_eq!(p.feed(b"data: 12345678\n"), Ok(vec![]));
+        // 7 more reach the limit; the next fails without waiting for the line to end.
+        assert_eq!(p.feed(b"data: x"), Ok(vec![]));
+        assert_eq!(p.feed(b"y"), Err(SseError::TooLarge));
     }
 
     #[test]
