@@ -11,6 +11,7 @@ use agent_core::config::resolve_data_root;
 use agent_core::domain::{ContentBlock, Message, Role, RunEventPayload, StopReason};
 use agent_core::providers::anthropic::{self, AnthropicConfig, AnthropicProvider};
 use agent_core::providers::capabilities::ImageSupport;
+use agent_core::providers::gemini::{self, GeminiConfig, GeminiProvider};
 use agent_core::providers::registry::{ProviderInput, ProviderKind, ProviderStore, TlsMode};
 use agent_core::providers::{CompletionRequest, ProviderEvent, ToolSpec};
 use agent_core::secrets::MemorySecretStore;
@@ -165,6 +166,92 @@ async fn gemini_lists_models_and_completes_a_tool_round_trip() {
             .unwrap_or_else(|_| "gemini-flash-latest".into()),
     )
     .await;
+}
+
+/// #286: Gemini continues from tool calls another model made, both in the same turn (a run that
+/// fell back) and in an earlier one (a chat switched by hand). Same variables as the test above;
+/// `OPENGENT_TEST_GEMINI_MODEL` must be Gemini 3 or later, as older ones accept unsigned calls.
+#[tokio::test]
+#[ignore = "requires a Google AI Studio API key"]
+async fn gemini_continues_from_another_models_tool_calls() {
+    let Ok(key) = std::env::var("OPENGENT_TEST_GEMINI_API_KEY") else {
+        eprintln!("OPENGENT_TEST_GEMINI_API_KEY not set; skipping");
+        return;
+    };
+    let base_url = std::env::var("OPENGENT_TEST_GEMINI_BASE_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| gemini::DEFAULT_BASE_URL.into());
+    let model = std::env::var("OPENGENT_TEST_GEMINI_MODEL")
+        .unwrap_or_else(|_| "gemini-flash-latest".into());
+    let mut config = GeminiConfig::new("live", base_url);
+    config.api_key = Some(key);
+    let provider = GeminiProvider::new(config, agent_core::http::client().unwrap());
+
+    let call = |id: &str, city: &str| ContentBlock::ToolCall {
+        id: id.into(),
+        name: "weather__get".into(),
+        arguments: serde_json::json!({ "city": city }),
+        server: None,
+        tool: None,
+    };
+    let result = |id: &str, temp: u32| ContentBlock::ToolResult {
+        call_id: id.into(),
+        content: serde_json::json!([{ "type": "text", "text": format!("{{\"temp_c\":{temp}}}") }]),
+        is_error: false,
+        status: None,
+    };
+    // Two parallel calls, then a step of one, with ids as other servers write them.
+    let other = Message {
+        role: Role::Assistant,
+        blocks: vec![
+            call("call_0", "Paris"),
+            call("functions.weather__get:1", "Oslo"),
+            result("call_0", 17),
+            result("functions.weather__get:1", 4),
+            call("Zq3vT8xYb", "Rome"),
+            result("Zq3vT8xYb", 23),
+        ],
+    };
+    let mut same_turn = vec![Message::text(
+        Role::User,
+        "What are the temperatures in Paris, Oslo and Rome?",
+    )];
+    same_turn.extend(context::render_turn(&other, &Default::default(), false));
+    let mut later_turn = same_turn.clone();
+    later_turn.push(Message::text(Role::Assistant, "17, 4 and 23 °C."));
+    later_turn.push(Message::text(
+        Role::User,
+        "Which of the three is the warmest, and how warm is it?",
+    ));
+
+    for (case, messages) in [("same turn", same_turn), ("later turn", later_turn)] {
+        let request = CompletionRequest {
+            model: model.clone(),
+            system: Some("You are a helpful assistant.".into()),
+            messages,
+            max_output_tokens: None,
+            tools: vec![ToolSpec {
+                name: "weather__get".into(),
+                description: "Current weather for a city.".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }),
+            }],
+        };
+        let (reply, done) = stream_blocks(&provider, &request).await;
+        eprintln!("{case}: {reply:?}");
+        assert_eq!(done, Some(StopReason::EndTurn), "{case}");
+        // It read the results, not just accepted the request.
+        assert!(
+            reply
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("23"))),
+            "{case}: {reply:?}"
+        );
+    }
 }
 
 /// `OPENGENT_TEST_OPENAI_API_KEY=… cargo test -p agent-core -- --ignored openai_lists`

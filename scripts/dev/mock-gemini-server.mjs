@@ -9,6 +9,8 @@
 //   status requires_action; the follow-up must carry a function_result for every call.
 // - Replay validation: every thought / function_call signature this server issued must come
 //   back unchanged and in place, or the request fails with 400 (catches replay bugs).
+// - Calls another model made (a fallback, or a chat switched to Gemini) must carry Google's
+//   placeholder signature on the first call of each step since the last user message.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 
@@ -23,6 +25,10 @@ const SECRET = "mock-gemini";
 const sign = (kind, payload) => createHash("sha256").update(`${SECRET}:${kind}:${payload}`).digest("base64");
 /** Thought signatures this server issued (process lifetime). */
 const issuedThoughts = new Set();
+/** Ids of the calls this server made; they must come back with their signature. */
+const issuedCalls = new Set();
+/** Accepted in place of a signature on a call this server didn't make. */
+const PLACEHOLDERS = ["skip_thought_signature_validator", "context_engineering_is_the_way_to_go"];
 
 const json = (res, status, body) => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -34,7 +40,8 @@ const googleError = (res, status, code, message, reason) =>
 /** Validates replayed model steps; returns an error message or null. */
 function validateReplay(input) {
   const callIds = new Set();
-  for (const step of input) {
+  const turnStart = input.findLastIndex((s) => s.type === "user_input");
+  for (const [at, step] of input.entries()) {
     if (step.type === "thought") {
       if (!issuedThoughts.has(step.signature)) return "thought step has an unknown or altered signature";
       // Summary-less replays are accepted (the adapter drops summaries over its size cap).
@@ -45,7 +52,13 @@ function validateReplay(input) {
     }
     if (step.type === "function_call") {
       callIds.add(step.id);
-      if (step.signature !== sign("call", `${step.id}:${step.name}`)) return `function_call ${step.id} lost or changed its signature`;
+      if (issuedCalls.has(step.id)) {
+        if (step.signature !== sign("call", `${step.id}:${step.name}`)) return `function_call ${step.id} lost or changed its signature`;
+      } else if (step.signature) {
+        if (!PLACEHOLDERS.includes(step.signature)) return `function_call ${step.id} has an unknown signature`;
+      } else if (at > turnStart && input[at - 1]?.type !== "function_call") {
+        return `Function call is missing a thought_signature in functionCall parts. Function call \`${step.name}\`, position ${at + 1}.`;
+      }
     }
     if (step.type === "function_result" && !callIds.has(step.call_id)) return `function_result for unknown call ${step.call_id}`;
   }
@@ -127,6 +140,7 @@ createServer(async (req, res) => {
     const name = body.tools.some((t) => t.name === wanted) ? wanted : body.tools[0].name;
     await streamText(`Calling the \`${name}\` tool now.`);
     const id = `call_${Date.now().toString(36)}`;
+    issuedCalls.add(id);
     const i = index++;
     send("step.start", { index: i, step: { type: "function_call", id, name } });
     const args = JSON.stringify({ text: "hello from the mock Gemini model" });

@@ -497,7 +497,9 @@ stores and replays it for you.
 **How it works.** The data is saved locally with the message it belongs to and replayed only
 to the same provider family. It is never displayed, never searched, and never sent to a
 different vendor. Switching a chat to another provider simply leaves it out — the readable
-reasoning text stays in the chat either way.
+reasoning text stays in the chat either way. Gemini normally requires this data with every tool
+call; calls another model made are sent with the placeholder Google provides for that, so Gemini
+can continue from them.
 
 **Limits.** Continuity applies only while you stay with the same provider family. Unusually
 large reasoning blocks (over 64 KiB) aren't stored; the model then reasons afresh on the next
