@@ -38,6 +38,11 @@ class ProviderStore {
     return this.caps[`${providerId}\u0000${model}`]?.images ?? false;
   }
 
+  /** What is known of a specific provider+model; undefined until fetched. */
+  capsFor(providerId: string, model: string): Capabilities | undefined {
+    return this.caps[`${providerId}\u0000${model}`];
+  }
+
   /** Fetches and caches capabilities for a provider+model if not already known. */
   async ensureCapabilities(providerId: string, model: string) {
     const key = `${providerId}\u0000${model}`;

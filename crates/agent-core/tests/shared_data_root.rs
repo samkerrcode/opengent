@@ -212,6 +212,7 @@ fn params(chat_id: ChatId, prompt: &str) -> RunParams {
         }),
         prompt: prompt.into(),
         attachment_ids: Vec::new(),
+        send_in_full: Vec::new(),
         replace_from: None,
         unattended: false,
         can_ask: false,

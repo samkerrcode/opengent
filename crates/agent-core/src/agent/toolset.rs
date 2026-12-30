@@ -13,7 +13,7 @@ use super::tools::{
 };
 use crate::domain::{Message, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope};
-use crate::native::{is_reserved_server, BuiltinHost};
+use crate::native::{is_reserved_server, BuiltinHost, NATIVE_SERVER_ID, READ_FILE, SEARCH_FILES};
 
 /// A run's tools, ready to send.
 pub(crate) struct Prepared {
@@ -28,6 +28,21 @@ pub(crate) struct Prepared {
     pub definition_tokens: u32,
     /// At least one native file tool is offered.
     pub native: bool,
+}
+
+impl Prepared {
+    /// The model can read files back in this run, and find its way in long ones: `read_file`
+    /// and `search_files` are offered, and don't wait for an approval nobody can give.
+    pub fn can_read_files(&self, can_ask: bool) -> bool {
+        self.native
+            && [READ_FILE, SEARCH_FILES].iter().all(|tool| {
+                match self.tools.host.policy(NATIVE_SERVER_ID, tool) {
+                    ToolPolicy::AlwaysAllow => true,
+                    ToolPolicy::Ask => can_ask,
+                    ToolPolicy::Block => false,
+                }
+            })
+    }
 }
 
 /// The run's catalog, its prompt section and the estimated definition cost — or `None`

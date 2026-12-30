@@ -1,6 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { attachmentKind, blankPagesLabel, blockedReason, importLabel, mergePending, pdfLabel } from "./attachments";
+import {
+  attachmentKind,
+  blankPagesLabel,
+  blockedReason,
+  charsLabel,
+  goesAsPreview,
+  importLabel,
+  largeLimit,
+  mergePending,
+  pdfLabel,
+  sentLabel,
+} from "./attachments";
 
 // Shared with the Rust test `reasons_match_the_ui`, so the two gates can't drift apart.
 const reasons = JSON.parse(readFileSync(new URL("./attachment-reasons.json", import.meta.url), "utf8")) as Record<
@@ -34,6 +45,42 @@ describe("blockedReason", () => {
     expect(blockedReason(png, { images: false })).toBe(reasons.image);
     expect(blockedReason(pdf, { images: false })).toBe(reasons.pdf);
     expect(Object.keys(reasons).sort()).toEqual(["image", "pdf"]);
+  });
+});
+
+describe("large text files", () => {
+  // Shared with the Rust test `limits_match_the_ui`.
+  const cases = JSON.parse(readFileSync(new URL("./attachment-limits.json", import.meta.url), "utf8")) as {
+    name: string;
+    window: number;
+    limit: number;
+  }[];
+
+  it("uses the same limits as Rust", () => {
+    expect(cases.length).toBeGreaterThan(5);
+    for (const c of cases) expect(largeLimit(c.name, c.window), `${c.name} at ${c.window}`).toBe(c.limit);
+  });
+
+  it("previews only text over the limit, where the model has tools to read it", () => {
+    const file = { name: "a.txt", mime: "text/plain", char_count: 60_001 };
+    const reading = { window: 200_000, tools: true };
+    expect(goesAsPreview(file, reading)).toBe(true);
+    expect(goesAsPreview({ ...file, char_count: 60_000 }, reading)).toBe(false);
+    expect(goesAsPreview(file, { ...reading, tools: false })).toBe(false);
+    expect(goesAsPreview({ ...file, mime: "application/pdf" }, reading)).toBe(false);
+  });
+
+  it("says how a file was sent when that wasn't whole", () => {
+    expect(sentLabel({ char_count: 90_000, sent: null })).toBeNull();
+    const preview = { form: "preview", path: "inputs/a.txt", lines: 3, text: "a" } as const;
+    expect(sentLabel({ char_count: 90_000, sent: preview })?.label).toBe("preview");
+    const cut = sentLabel({ char_count: 90_000, sent: { form: "start", chars: 12_345 } });
+    expect(cut?.label).toBe("first 12k chars");
+    expect(cut?.hint).toContain("12,345 of 90,000");
+  });
+
+  it("shortens character counts", () => {
+    expect([850, 4_200, 120_000].map(charsLabel)).toEqual(["850 chars", "4.2k chars", "120k chars"]);
   });
 });
 

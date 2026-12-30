@@ -580,7 +580,72 @@ pub fn preview(text: &str, format: Format) -> Result<Preview, String> {
     }
 }
 
+/// Characters kept of a column name and of a cell where room is short (`render_within`).
+const SHORT_CELL_CHARS: usize = 60;
+
 impl Preview {
+    /// `render`, in at most `max` characters: columns and rows that don't fit are left out,
+    /// and cells are cut shorter. The rows show the columns listed.
+    pub fn render_within(&self, max: usize) -> String {
+        let full = self.render();
+        if full.chars().count() <= max {
+            return full;
+        }
+        let total = self.columns.len() + self.more_columns;
+        let mut s = format!(
+            "Format: {}\nRows: {} (not counting the header)\nColumns ({total}):",
+            self.format.label(),
+            self.row_count,
+        );
+        let notes: String = self.notes.iter().map(|n| format!("\nNote: {n}")).collect();
+        let mut left = max.saturating_sub(s.chars().count() + notes.chars().count());
+        let short = |s: &str| -> String {
+            match s.char_indices().nth(SHORT_CELL_CHARS) {
+                Some((at, _)) => format!("{}…", &s[..at]),
+                None => s.to_owned(),
+            }
+        };
+        // Half for the columns, so there is room for a row or two.
+        let mut shown = 0;
+        let mut for_columns = (left / 2).saturating_sub("\n- … 1000000 more columns".len());
+        for c in &self.columns {
+            let line = format!("\n- {} ({})", short(&c.name), c.kind.as_str());
+            let len = line.chars().count();
+            if len > for_columns {
+                break;
+            }
+            for_columns -= len;
+            left -= len;
+            s.push_str(&line);
+            shown += 1;
+        }
+        if shown < total {
+            let line = format!("\n- … {} more columns", total - shown);
+            left = left.saturating_sub(line.chars().count());
+            s.push_str(&line);
+        }
+        let mut rows = String::new();
+        let mut count = 0;
+        const ROWS: &str = "\nFirst 5 row(s), one JSON array per row, of the columns listed:";
+        left = left.saturating_sub(ROWS.len());
+        for r in self.rows.iter().filter(|_| shown > 0) {
+            let cells: Vec<String> = r.iter().take(shown).map(|c| short(c)).collect();
+            let line = format!("\n{}", serde_json::to_string(&cells).unwrap_or_default());
+            let len = line.chars().count();
+            if len > left {
+                break;
+            }
+            left -= len;
+            rows.push_str(&line);
+            count += 1;
+        }
+        if count > 0 {
+            s.push_str(&ROWS.replacen('5', &count.to_string(), 1));
+            s.push_str(&rows);
+        }
+        s + &notes
+    }
+
     /// Plain-text description for the model: format, columns with types, row count, and
     /// the first rows as JSON arrays (unambiguous for any cell content).
     pub fn render(&self) -> String {

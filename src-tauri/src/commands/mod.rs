@@ -108,6 +108,7 @@ pub async fn start_run(
     model: Option<String>,
     prompt: String,
     attachment_ids: Vec<String>,
+    send_in_full: Vec<String>,
     replace_from: Option<String>,
     on_event: Channel<RunEvent>,
 ) -> Result<RunStarted, Error> {
@@ -120,6 +121,7 @@ pub async fn start_run(
                 .map(|(provider_id, model)| ModelRef { provider_id, model }),
             prompt,
             attachment_ids,
+            send_in_full,
             replace_from,
             unattended: false,
             can_ask: true,

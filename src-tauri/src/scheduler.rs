@@ -140,6 +140,7 @@ pub async fn fire(
             model: None,
             prompt: schedule.prompt.clone(),
             attachment_ids: Vec::new(),
+            send_in_full: Vec::new(),
             replace_from: None,
             unattended: true,
             can_ask: false,

@@ -112,6 +112,15 @@ export function nativeView(views: ScopedServerView[] | undefined, serverId: stri
   return views?.find((v) => v.server_id === serverId);
 }
 
+/** A scope's runs can read files back and search them, so a large attachment can go as a
+ * preview. Mirrors `Prepared::can_read_files` in Rust for a chat with someone to ask. */
+export function canReadFiles(view: ScopedServerView | undefined): boolean {
+  if (!view?.in_scope) return false;
+  return ["read_file", SEARCH_FILES].every((name) =>
+    view.tools.some((t) => t.name === name && t.in_scope && !t.ceiling && t.policy !== "block"),
+  );
+}
+
 /** Settings → Native tools per-tool policies with one tool set, or reset to the default (`null`). */
 export function withToolPolicy(
   policies: Partial<Record<string, ToolPolicy>>,

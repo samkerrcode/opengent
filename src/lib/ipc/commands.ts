@@ -19,6 +19,7 @@ import type { ProviderTestResult } from "$lib/generated/bindings/ProviderTestRes
 import type { RunEvent } from "$lib/generated/bindings/RunEvent";
 import type { RunId } from "$lib/generated/bindings/RunId";
 import type { RunStarted } from "$lib/generated/bindings/RunStarted";
+import type { SentForm } from "$lib/generated/bindings/SentForm";
 import type { StoredMessage } from "$lib/generated/bindings/StoredMessage";
 import type { SecretProbe } from "$lib/generated/bindings/SecretProbe";
 import type { Settings } from "$lib/generated/bindings/Settings";
@@ -123,6 +124,7 @@ export type {
   McpTransport,
   PermissionScope,
   ScopedServerView,
+  SentForm,
   ScopedToolView,
   ProviderConfig,
   ProviderInput,
@@ -164,19 +166,21 @@ export const commands = {
   /** Returns the settings as stored; rejects (changing nothing) if the patch is invalid. */
   updateSettings: (patch: SettingsPatch) => invoke<Settings>("update_settings", { patch }),
 
-  /** `providerId`/`model` are ignored (pass null) for agent chats: Rust uses the agent's. */
+  /** `providerId`/`model` are ignored (pass null) for agent chats: Rust uses the agent's.
+   * `sendInFull`: those of `attachmentIds` never to send as a preview. */
   startRun(
     chatId: ChatId,
     providerId: string | null,
     model: string | null,
     prompt: string,
     attachmentIds: string[],
+    sendInFull: string[],
     replaceFrom: string | null,
     onEvent: (event: RunEvent) => void,
   ): Promise<RunStarted> {
     const channel = new Channel<RunEvent>();
     channel.onmessage = onEvent;
-    return invoke<RunStarted>("start_run", { chatId, providerId, model, prompt, attachmentIds, replaceFrom, onEvent: channel });
+    return invoke<RunStarted>("start_run", { chatId, providerId, model, prompt, attachmentIds, sendInFull, replaceFrom, onEvent: channel });
   },
 
   listChats: () => invoke<ChatSummary[]>("list_chats"),

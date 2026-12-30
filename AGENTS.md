@@ -41,6 +41,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   new that can be re-fetched should be one more such step. What is reduced goes by a message's place in the chat,
   never by attachment id (a file can be attached twice) or by whether the native tools are on. A run's steps and the stored reply go through the one renderer, `context::render_turn`, and the
   recorder stores a step's calls in the model's order before they run (`RunSink::record_step`).
+- `crates/agent-core/src/agent/attachment_forms.rs` – how a new message's text files are sent (#301): whole, as a
+  preview (native tools' `read_file` and `search_files` usable: `toolset::Prepared::can_read_files`), or cut to what
+  fits (`context::room_for_files`). Pure (`choose`); the launcher calls it once the run's tools are known and stores
+  the result, preview text and path included, in the message's blocks (`SentForm`, written with the run state by
+  `set_run_state`). History renders only from there: never decide a sent message's form again. A preview holds at most
+  `SHORT_ATTACHMENT_CHARS`, so trimming leaves it alone. `large_limit` is mirrored by the composer (`largeLimit` in
+  `src/lib/attachments.ts`), pinned by `src/lib/attachment-limits.json`.
 - `crates/agent-core/src/agent/run_state.rs` – what the model is told about a chat that can change during it (#156):
   folders, commands' network, disabled tools, connected servers, `unattended`. **New prompt text**: a rule, or guidance
   that depends only on which tools are offered (`context::OfferedTools`), goes in the system prompt; anything about

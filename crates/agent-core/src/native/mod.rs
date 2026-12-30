@@ -38,10 +38,12 @@ use crate::storage::agents as agents_repo;
 use crate::storage::chats as chats_repo;
 use crate::Result;
 
+pub(crate) use files::READ_FILE;
 pub use folders::MAX_FOLDERS;
 pub(crate) use host::BuiltinHost;
 pub use host::{scoped_views, ArtifactsBrief, BuiltinBrief, NativeBrief, NetworkBrief};
 pub use location::NativeFileLocation;
+pub(crate) use search::SEARCH_FILES;
 
 /// Reserved server id of the built-in file tools in permission scopes.
 pub const NATIVE_SERVER_ID: &str = "builtin:native";

@@ -566,13 +566,20 @@ pub fn start_turn(
     Ok((user, assistant))
 }
 
-/// Records what a user message was sent with. Called once the run is prepared and before
-/// its request goes out, so a message without a state was never sent with one.
-pub fn set_run_state(conn: &Connection, message_id: &str, state: &SentState) -> Result<()> {
+/// Records what a user message was sent with: the run state and, where some of its attachments
+/// didn't go whole, its `blocks` saying so (`SentForm`). Called once the run is prepared and
+/// before its request goes out, so a message without a state was never sent with one.
+pub fn set_run_state(
+    conn: &Connection,
+    message_id: &str,
+    state: &SentState,
+    blocks: Option<&[ContentBlock]>,
+) -> Result<()> {
+    let blocks = blocks.map(|b| json(&b)).transpose()?;
     let n = conn
         .execute(
-            "UPDATE messages SET run_state = ?2 WHERE id = ?1",
-            params![message_id, json(state)?],
+            "UPDATE messages SET run_state = ?2, blocks = COALESCE(?3, blocks) WHERE id = ?1",
+            params![message_id, json(state)?, blocks],
         )
         .map_err(sql_err)?;
     if n == 0 {
@@ -1046,15 +1053,28 @@ mod tests {
         let second = ask(&mut c, None);
         assert!(run_states(&c, chat.id).unwrap().is_empty());
         let sent = |tokens| SentState::new(Default::default(), tokens);
-        set_run_state(&c, &first, &sent(1)).unwrap();
-        set_run_state(&c, &second, &sent(2)).unwrap();
+        set_run_state(&c, &first, &sent(1), None).unwrap();
+        set_run_state(&c, &second, &sent(2), None).unwrap();
         assert_eq!(run_states(&c, chat.id).unwrap()[&second], sent(2));
+        // With the blocks that say how its files went out, if there are any to change.
+        let before = list_messages(&c, chat.id).unwrap();
+        let blocks = [ContentBlock::Text { text: "new".into() }];
+        set_run_state(&c, &second, &sent(2), Some(&blocks)).unwrap();
+        let after = list_messages(&c, chat.id).unwrap();
+        for (was, is) in before.iter().zip(&after) {
+            let expected = if is.id == second {
+                &blocks[..]
+            } else {
+                &was.blocks
+            };
+            assert_eq!(is.blocks, expected);
+        }
         // A retry replaces the message, and what it was sent with.
         let retried = ask(&mut c, Some(&second));
         let states = run_states(&c, chat.id).unwrap();
         assert_eq!(states.len(), 1);
         assert!(states.contains_key(&first) && !states.contains_key(&retried));
-        assert!(set_run_state(&c, &second, &sent(3)).is_err(), "gone");
+        assert!(set_run_state(&c, &second, &sent(3), None).is_err(), "gone");
         // One this build can't read is left out; the chat still opens.
         c.execute(
             "UPDATE messages SET run_state = 'x' WHERE id = ?1",

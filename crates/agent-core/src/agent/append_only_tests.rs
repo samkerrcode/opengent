@@ -12,7 +12,7 @@ use super::context::{
 };
 use super::environment::EnvContext;
 use super::run_state::{self, RunState, SentState};
-use crate::domain::{ContentBlock, Message, Role};
+use crate::domain::{ContentBlock, Message, Role, SentForm};
 use crate::providers::anthropic::{self, AnthropicProvider};
 use crate::providers::gemini::{self, GeminiProvider};
 use crate::providers::openai::{self, OpenAiProvider};
@@ -165,8 +165,23 @@ impl Chat<'_> {
         }
         let id = format!("a{}", self.id());
         let page = |n: u64| PageData::new("image/png".into(), format!("page {n}").as_bytes());
+        let mut sent = None;
         let (name, content) = match self.rng.below(3) {
-            0 => ("notes.txt", AttachmentContent::Text(self.words(8_000))),
+            0 => {
+                // As the launcher stored it: whole, cut to what fitted, or a preview.
+                sent = match self.rng.below(3) {
+                    0 => None,
+                    1 => Some(SentForm::Start {
+                        chars: self.rng.below(9_000) as u32,
+                    }),
+                    _ => Some(SentForm::Preview {
+                        path: format!("inputs/{id}-notes.txt"),
+                        lines: 9,
+                        text: self.words(400),
+                    }),
+                };
+                ("notes.txt", AttachmentContent::Text(self.words(8_000)))
+            }
             1 => (
                 "photo.png",
                 AttachmentContent::image("image/png".into(), id.as_bytes()),
@@ -186,6 +201,8 @@ impl Chat<'_> {
             char_count: 0,
             page_count: None,
             pages_rendered: None,
+            sent,
+            send_in_full: false,
         });
     }
 
@@ -413,6 +430,8 @@ fn a_file_attached_again_only_appends() {
         char_count: 0,
         page_count: None,
         pages_rendered: None,
+        sent: None,
+        send_in_full: false,
     };
     let contents = AttachmentContents::from([
         ("a".into(), AttachmentContent::Text("a".repeat(9_000))),

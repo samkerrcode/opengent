@@ -4,7 +4,7 @@
   import { chatStore, type Chat, type TurnItem } from "./chat-store.svelte";
   import Composer from "./Composer.svelte";
   import AssistantTurnView from "./AssistantTurn.svelte";
-  import { attachmentDataUrl, attachmentKind, importLabel, pdfLabel } from "$lib/attachments";
+  import { attachmentDataUrl, attachmentKind, importLabel, pdfLabel, sentLabel } from "$lib/attachments";
   import { product } from "$lib/generated/product";
   import BrandMark from "$lib/components/BrandMark.svelte";
   import { providerStore } from "$features/providers/provider-store.svelte";
@@ -194,7 +194,10 @@
                     <span class="user-pdf-meta">{pdfLabel(a.page_count, a.pages_rendered)}</span>
                   </li>
                 {:else}
-                  <li title="{a.char_count} characters">▤ {a.name}</li>
+                  {@const sent = sentLabel(a)}
+                  <li title={sent?.hint ?? `${a.char_count} characters`}>
+                    ▤ {a.name}{#if sent}<span class="user-file-sent"> · {sent.label}</span><span class="visually-hidden">. {sent.hint}</span>{/if}
+                  </li>
                 {/if}
               {/each}
             </ul>
@@ -231,6 +234,8 @@
   onstop={() => chatStore.stop(chat)}
   onattach={() => chatStore.pickAttachments(chat)}
   onremoveattachment={(id) => chatStore.removePending(chat, id)}
+  onsendinfull={(id, on) => chatStore.setSendInFull(chat, id, on)}
+  fileReading={chatStore.fileReading(chat)}
   {onopenproviders}
   {onopenconnections}
 />
@@ -403,6 +408,9 @@
     border-radius: 999px;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
+  }
+  .user-file-sent {
+    color: var(--fg-faint);
   }
   .user-files .user-image {
     padding: 0;
