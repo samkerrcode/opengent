@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod append_only_tests;
 pub mod asks;
+pub(crate) mod attachment_forms;
 pub(crate) mod compaction;
 pub mod context;
 mod coordinator;

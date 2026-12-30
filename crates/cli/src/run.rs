@@ -399,6 +399,7 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
             model: agent.is_none().then_some(model),
             prompt: opts.prompt.clone(),
             attachment_ids: Vec::new(),
+            send_in_full: Vec::new(),
             replace_from: None,
             // Nobody can answer the agent: it must finish on its own.
             unattended: agent.is_some() && !interactive,

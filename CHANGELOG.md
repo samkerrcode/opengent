@@ -26,6 +26,11 @@ under *Unreleased*.
 
 ### Changed
 
+- **Chat**: with native tools on, a large text attachment is sent as a short preview with its
+  workspace path, and the model reads, searches or charts the file from there, instead of getting
+  its first 60,000 characters. **Send in full** on the file's chip sends the text itself. A file
+  that can't go as a preview is now cut to fit the model's context window, and the sent message
+  shows which files were previewed or cut (#301).
 - **Commands**: the app and `opengent run` no longer check at startup whether the sandbox can
   hold commands to the allowed domains. The first command that may use the network does, or
   *Settings → Native tools* when you open it; until the check has passed, no command has

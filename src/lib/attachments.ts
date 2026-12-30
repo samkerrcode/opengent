@@ -1,7 +1,7 @@
 // Attachment helpers for the UI: what a file is, whether the current model can be sent it,
 // and memoized `data:` URLs for thumbnails. Blobs are immutable (content-addressed), so a
 // fetched URL never goes stale for a given id.
-import { commands } from "$lib/ipc/commands";
+import { commands, type SentForm } from "$lib/ipc/commands";
 
 export type AttachmentKind = "text" | "image" | "pdf";
 
@@ -24,6 +24,54 @@ export function blockedReason(a: { mime: string }, caps: { images: boolean }): s
     default:
       return null;
   }
+}
+
+/** What decides how a chat's next message sends its text files. */
+export interface FileReading {
+  /** The smallest context window among the models that may answer. */
+  window: number;
+  /** They can read files with tools in this chat. */
+  tools: boolean;
+}
+
+const DATA_EXTENSIONS = new Set(["csv", "tsv", "tab", "json", "jsonl", "ndjson"]);
+
+/** The longest text file sent whole to a model that could read it with tools instead. Mirrors
+ * `attachment_forms::large_limit` in Rust, which is what decides; both are pinned to
+ * `attachment-limits.json` by their tests. */
+export function largeLimit(name: string, window: number): number {
+  const dot = name.lastIndexOf(".");
+  const data = dot >= 0 && DATA_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+  return Math.max(2_200, Math.min(data ? 20_000 : 60_000, Math.floor(window / 4) * 3));
+}
+
+/** Whether a file about to be sent is large enough to go as a preview, unless the user wants
+ * it in full. Several files that are too much together can become previews too; the sent
+ * message shows what happened (`sentLabel`). */
+export function goesAsPreview(a: { name: string; mime: string; char_count: number }, reading: FileReading): boolean {
+  return reading.tools && attachmentKind(a) === "text" && a.char_count > largeLimit(a.name, reading.window);
+}
+
+/** A number of characters, short: `850 chars`, `4.2k chars`, `120k chars`. */
+export function charsLabel(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k chars` : `${n} chars`;
+}
+
+/** Chip text and tooltip for a text file that wasn't sent whole, or null if it was. */
+export function sentLabel(a: { char_count: number; sent: SentForm | null }): { label: string; hint: string } | null {
+  if (!a.sent) return null;
+  const total = a.char_count.toLocaleString("en-US");
+  if (a.sent.form === "preview") {
+    return {
+      label: "preview",
+      hint: `The model was sent a preview of this file (${total} characters) and can read the rest with its tools.`,
+    };
+  }
+  const chars = a.sent.chars.toLocaleString("en-US");
+  return {
+    label: `first ${charsLabel(a.sent.chars)}`,
+    hint: `Only the first ${chars} of ${total} characters were sent: the rest didn't fit.`,
+  };
 }
 
 /** Chip label for a PDF: `PDF · 12 pages`, or `PDF · pages 1–20 of 57` when only the

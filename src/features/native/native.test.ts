@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { CommandNetwork, NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
 import {
   activeBuiltins,
+  canReadFiles,
   commandsUnavailable,
   commandsUnavailableHint,
   displayPath,
@@ -61,6 +62,17 @@ describe("native tools", () => {
     expect(activeBuiltins(view({ in_scope: false }))).toBe(0);
     expect(activeBuiltins(view({ tools: [tool("read_file", { ceiling: true })] }))).toBe(0);
     expect(activeBuiltins(undefined)).toBe(0);
+  });
+
+  it("can read files only with both reading tools on", () => {
+    const both = [tool("read_file"), tool("search_files")];
+    expect(canReadFiles(view({ tools: both }))).toBe(true);
+    expect(canReadFiles(view({ tools: both, in_scope: false }))).toBe(false);
+    expect(canReadFiles(view({ tools: [tool("read_file")] }))).toBe(false);
+    for (const off of [{ ceiling: true }, { policy: "block" as const }, { in_scope: false }]) {
+      expect(canReadFiles(view({ tools: [tool("read_file"), tool("search_files", off)] }))).toBe(false);
+    }
+    expect(canReadFiles(undefined)).toBe(false);
   });
 
   it("finds the built-in view among MCP ones", () => {

@@ -1,0 +1,16 @@
+[
+  { "name": "report.txt", "window": 200000, "limit": 60000 },
+  { "name": "notes", "window": 80000, "limit": 60000 },
+  { "name": "report.txt", "window": 32000, "limit": 24000 },
+  { "name": "server.log", "window": 8192, "limit": 6144 },
+  { "name": "tiny.txt", "window": 2000, "limit": 2200 },
+  { "name": "sales.csv", "window": 200000, "limit": 20000 },
+  { "name": "SALES.CSV", "window": 200000, "limit": 20000 },
+  { "name": "events.tsv", "window": 200000, "limit": 20000 },
+  { "name": "events.tab", "window": 200000, "limit": 20000 },
+  { "name": "records.json", "window": 200000, "limit": 20000 },
+  { "name": "records.jsonl", "window": 200000, "limit": 20000 },
+  { "name": "records.ndjson", "window": 200000, "limit": 20000 },
+  { "name": "sales.csv", "window": 8192, "limit": 6144 },
+  { "name": "sales.csv.txt", "window": 200000, "limit": 60000 }
+]

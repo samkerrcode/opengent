@@ -13,7 +13,11 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::context::{self, AgentPrompt, PromptProfile, SystemParts, ToolContext};
+use super::attachment_forms::{self, File, Form};
+use super::context::{
+    self, AgentPrompt, AttachmentContent, AttachmentContents, InputPaths, PromptProfile,
+    SystemParts, ToolContext,
+};
 use super::environment::{EnvContext, Environment};
 use super::run_state::{RunState, SentState};
 use super::tools::result_cap_for;
@@ -21,7 +25,7 @@ use super::{
     toolset, FallbackModel, RunAsks, RunCoordinator, RunRecorder, RunRequest, RunSink, WithoutTools,
 };
 use crate::agents::ModelRef;
-use crate::domain::{ChatId, ContentBlock, RunId};
+use crate::domain::{ChatId, ContentBlock, RunId, SentForm};
 use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
 use crate::native::network::RunNetwork;
 use crate::native::{BuiltinHost, NativeTools};
@@ -61,6 +65,9 @@ pub struct RunParams {
     pub model: Option<ModelRef>,
     pub prompt: String,
     pub attachment_ids: Vec<String>,
+    /// Those of `attachment_ids` the user wants sent themselves, as far as they fit, where a
+    /// large text file would otherwise go as a preview (`attachment_forms`).
+    pub send_in_full: Vec<String>,
     pub replace_from: Option<String>,
     /// Started by a schedule (nobody is watching).
     pub unattended: bool,
@@ -118,6 +125,7 @@ pub async fn launch<S: RunSink>(
         model: selection,
         prompt,
         attachment_ids,
+        send_in_full,
         replace_from,
         unattended,
         can_ask,
@@ -277,12 +285,15 @@ pub async fn launch<S: RunSink>(
             let pages_rendered =
                 (meta.kind() == AttachmentKind::Pdf).then_some(meta.pages_rendered);
             blocks.push(ContentBlock::Attachment {
+                send_in_full: send_in_full.contains(&meta.id),
                 id: meta.id,
                 name: meta.name,
                 mime: meta.mime,
                 char_count: meta.char_count,
                 page_count: meta.page_count,
                 pages_rendered,
+                // Decided once the run's tools are known.
+                sent: None,
             });
         }
     }
@@ -320,6 +331,14 @@ pub async fn launch<S: RunSink>(
                 let mut earlier = Vec::new();
                 for m in &messages {
                     for b in &m.blocks {
+                        // A preview is stored with its message: the file isn't needed.
+                        if let ContentBlock::Attachment {
+                            sent: Some(SentForm::Preview { .. }),
+                            ..
+                        } = b
+                        {
+                            continue;
+                        }
                         if let ContentBlock::Attachment { id, .. } = b {
                             if seen.insert(id) {
                                 if let Some(meta) = store.get(conn, id)? {
@@ -371,7 +390,7 @@ pub async fn launch<S: RunSink>(
         contents.extend(loaded);
     }
 
-    let user_message = messages
+    let mut user_message = messages
         .iter()
         .find(|m| m.id == user_id)
         .cloned()
@@ -417,6 +436,8 @@ pub async fn launch<S: RunSink>(
     // policies; it stays installed so dispatch re-checks it on every call.
     let mut tool_ctx = ToolContext::default();
     let mut run_tools = None;
+    // The model can get at the rest of a file it isn't sent whole.
+    let mut can_read_files = false;
     let mut run_state = RunState {
         // Only agents are told: their prompt says what to do about it.
         unattended: unattended && agent.is_some(),
@@ -490,6 +511,8 @@ pub async fn launch<S: RunSink>(
             if let Some(host) = placer.filter(|_| prepared.native) {
                 tool_ctx.input_paths = host.place_inputs().await;
             }
+            can_read_files =
+                fallback_takes_tools && prepared.can_read_files(can_ask && !unattended);
             tool_ctx.definition_tokens = prepared.definition_tokens;
             tool_ctx.prompt = prepared.prompt;
             tool_ctx.server_instructions = prepared.server_instructions;
@@ -502,12 +525,6 @@ pub async fn launch<S: RunSink>(
     let sent = SentState::new(run_state, tool_ctx.definition_tokens);
     states.insert(user_id.clone(), sent.clone());
     tool_ctx.sent = stored.iter().map(|m| states.remove(&m.id)).collect();
-    services
-        .db
-        .call(move |c| repo::set_run_state(c, &user_id, &sent))
-        .await
-        .map_err(fail)?;
-
     let profile = match &agent {
         Some(a) => PromptProfile::Agent(AgentPrompt {
             name: a.name.clone(),
@@ -516,6 +533,46 @@ pub async fn launch<S: RunSink>(
         }),
         None => PromptProfile::Default,
     };
+    // How this message's text files go out, stored with it for the same reason. It is the
+    // last one: the placeholder isn't part of the history.
+    let mut formed = None;
+    if let Some(message) = history
+        .last_mut()
+        .filter(|_| stored.last().is_some_and(|m| m.id == user_id))
+    {
+        let room = context::room_for_files(
+            message,
+            context_window,
+            &contents,
+            caps.images,
+            &tool_ctx,
+            &profile,
+            &env,
+        );
+        let window = context_window.unwrap_or(context::DEFAULT_CONTEXT_TOKENS);
+        let paths = can_read_files.then(|| tool_ctx.input_paths.clone());
+        let mut blocks = std::mem::take(&mut message.blocks);
+        // Off the runtime: describing a table reads all of it.
+        let (blocks, all) = blocking(move || {
+            let changed = set_forms(&mut blocks, &contents, paths.as_deref(), window, room);
+            Ok(((blocks, changed), contents))
+        })
+        .await
+        .map_err(fail)?;
+        contents = all;
+        let (blocks, changed) = blocks;
+        message.blocks = blocks;
+        if changed {
+            user_message.blocks.clone_from(&message.blocks);
+            formed = Some(message.blocks.clone());
+        }
+    }
+    services
+        .db
+        .call(move |c| repo::set_run_state(c, &user_id, &sent, formed.as_deref()))
+        .await
+        .map_err(fail)?;
+
     let compiled = context::compile(
         &model,
         &history,
@@ -583,6 +640,60 @@ pub async fn launch<S: RunSink>(
         return Err(e);
     }
     Ok(started)
+}
+
+/// Decides how each text attachment in a new message's `blocks` is sent, and records it there.
+/// `paths` are where the model can read the files with its tools; `None` when it can't. False
+/// when they all go whole.
+fn set_forms(
+    blocks: &mut [ContentBlock],
+    contents: &AttachmentContents,
+    paths: Option<&InputPaths>,
+    window: u32,
+    room: u64,
+) -> bool {
+    let mut files = Vec::new();
+    let mut texts = Vec::new();
+    for block in blocks.iter_mut() {
+        let ContentBlock::Attachment {
+            id,
+            name,
+            sent,
+            send_in_full,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let Some(AttachmentContent::Text(text)) = contents.get(id) else {
+            continue;
+        };
+        let path = paths.and_then(|p| p.get(id));
+        files.push(File {
+            chars: text.chars().count(),
+            data: attachment_forms::is_data(name),
+            readable: path.is_some(),
+            in_full: *send_in_full,
+        });
+        texts.push((name, sent, text, path));
+    }
+    let mut changed = false;
+    let forms = attachment_forms::choose(&files, window, room);
+    for ((name, sent, text, path), form) in texts.into_iter().zip(forms) {
+        *sent = match (form, path) {
+            (Form::Preview(chars), Some(path)) => Some(SentForm::Preview {
+                path: path.clone(),
+                lines: u32::try_from(text.lines().count()).unwrap_or(u32::MAX),
+                text: attachment_forms::preview_text(name, text, chars),
+            }),
+            (Form::Start(chars) | Form::Preview(chars), _) => Some(SentForm::Start {
+                chars: u32::try_from(chars).unwrap_or(u32::MAX),
+            }),
+            (Form::Whole, _) => None,
+        };
+        changed |= sent.is_some();
+    }
+    changed
 }
 
 /// Stores a placeholder whose run never started as failed.

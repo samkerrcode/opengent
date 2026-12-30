@@ -11,6 +11,7 @@ import {
   type PickedAttachments,
   type RunEvent,
   type RunStarted,
+  type SentForm,
   type StoredMessage,
 } from "$lib/ipc/commands";
 import { applyRunEvent, emptyTurn, isTerminal, type AssistantTurn, type TurnSegment } from "$lib/state/run-reducer";
@@ -20,7 +21,9 @@ import { providerStore } from "$features/providers/provider-store.svelte";
 import { agentStore } from "$features/agents/agent-store.svelte";
 import { artifactStore } from "$features/artifacts/artifact-store.svelte";
 import { nav } from "$lib/state/nav.svelte";
-import { blockedReason, mergePending } from "$lib/attachments";
+import { mcpStore } from "$features/mcp/mcp-store.svelte";
+import { canReadFiles, nativeView } from "$features/native/native";
+import { blockedReason, mergePending, type FileReading } from "$lib/attachments";
 import { isContinuable } from "./cut-off";
 
 export interface UserTurn {
@@ -34,6 +37,9 @@ export interface UserTurn {
     char_count: number;
     page_count: number | null;
     pages_rendered: number | null;
+    /** How a text file was sent, if not whole; known once the run has started. */
+    sent: SentForm | null;
+    send_in_full: boolean;
   }[];
 }
 export interface AssistantTurnItem {
@@ -44,13 +50,17 @@ export interface AssistantTurnItem {
 }
 export type TurnItem = UserTurn | AssistantTurnItem;
 
+/** A file picked for the next message, and whether the user wants it sent itself where it
+ * would go as a preview. */
+export type PendingAttachment = AttachmentMeta & { send_in_full: boolean };
+
 export interface Chat {
   summary: ChatSummary;
   items: TurnItem[];
   loaded: boolean;
   activeRunId: string | null;
   /** Attachments picked for the next message. */
-  pending: AttachmentMeta[];
+  pending: PendingAttachment[];
 }
 
 const SEND_DEBOUNCE_MS = 120;
@@ -73,6 +83,8 @@ function fromStored(m: StoredMessage): TurnItem {
         char_count: b.char_count,
         page_count: b.page_count ?? null,
         pages_rendered: b.pages_rendered ?? null,
+        sent: b.sent ?? null,
+        send_in_full: b.send_in_full ?? false,
       }));
     return { kind: "user", id: m.id, text, attachments };
   }
@@ -152,6 +164,19 @@ class ChatStore {
     return agent
       ? providerStore.supportsImagesFor(agent.default_model.provider_id, agent.default_model.model)
       : providerStore.supportsImages;
+  }
+
+  /** What decides whether the chat's large text files go as previews. Every model that may
+   * answer has to take tools; while one isn't known yet, none are predicted. */
+  fileReading(chat: Chat): FileReading {
+    const agent = this.agentFor(chat);
+    const models = agent ? [agent.default_model, agent.fallback_model] : [providerStore.active];
+    const caps = models.filter((m) => !!m).map((m) => providerStore.capsFor(m.provider_id, m.model));
+    const scope = agent ? { kind: "agent" as const, id: agent.id } : { kind: "chat" as const, id: chat.summary.id };
+    return {
+      window: Math.min(...caps.map((c) => c?.context_window ?? 8192)),
+      tools: caps.length > 0 && caps.every((c) => c?.tools) && canReadFiles(nativeView(mcpStore.scopedFor(scope))),
+    };
   }
 
   /** Scheduled runs stream through app events rather than a per-call channel. */
@@ -259,7 +284,9 @@ class ChatStore {
     const chat = this.active;
     if (chat) await this.ensureLoaded(chat);
     const agent = chat ? this.agentFor(chat) : null;
-    if (agent) void providerStore.ensureCapabilities(agent.default_model.provider_id, agent.default_model.model);
+    for (const m of agent ? [agent.default_model, agent.fallback_model] : []) {
+      if (m) void providerStore.ensureCapabilities(m.provider_id, m.model);
+    }
   }
 
   async rename(chat: Chat, title: string) {
@@ -308,7 +335,8 @@ class ChatStore {
       if (reason) {
         rejected.push(`${a.name}: ${reason}`);
       } else {
-        chat.pending = mergePending(chat.pending, a);
+        const before = chat.pending.find((p) => p.id === a.id);
+        chat.pending = mergePending(chat.pending, { ...a, send_in_full: before?.send_in_full ?? false });
       }
     }
     if (rejected.length) this.error = rejected.join("\n");
@@ -316,6 +344,10 @@ class ChatStore {
 
   removePending(chat: Chat, id: string) {
     chat.pending = chat.pending.filter((a) => a.id !== id);
+  }
+
+  setSendInFull(chat: Chat, id: string, on: boolean) {
+    chat.pending = chat.pending.map((a) => (a.id === id ? { ...a, send_in_full: on } : a));
   }
 
   /** Native file drop, imported by Rust. Merges into the visible chat's pending list like a
@@ -336,6 +368,7 @@ class ChatStore {
     const agent = this.agentFor(chat);
     const selection = agent ? agent.default_model : providerStore.active;
     const attachmentIds = chat.pending.map((a) => a.id);
+    const sendInFull = chat.pending.filter((a) => a.send_in_full).map((a) => a.id);
 
     // Optimistic local turns; replaced by the stored copies once Rust confirms.
     // IMPORTANT: after push(), mutations must go through chat.items[i] — the $state proxy —
@@ -353,6 +386,8 @@ class ChatStore {
           char_count: a.char_count,
           page_count: a.page_count,
           pages_rendered: a.page_count === null ? null : a.pages_rendered,
+          sent: null,
+          send_in_full: a.send_in_full,
         })),
       },
       { kind: "assistant", id: `local-${crypto.randomUUID()}`, model: selection?.model ?? "", turn: emptyTurn() },
@@ -384,6 +419,7 @@ class ChatStore {
         agent ? null : selection.model,
         text,
         attachmentIds,
+        sendInFull,
         replaceFrom,
         (event) => {
           try {
@@ -413,7 +449,12 @@ class ChatStore {
       );
       const user = chat.items[idx];
       const asst = assistantItem();
-      if (user?.kind === "user") user.id = started.user_message.id;
+      if (user?.kind === "user") {
+        user.id = started.user_message.id;
+        // How each file went out was decided on the way.
+        const stored = fromStored(started.user_message);
+        if (stored.kind === "user") user.attachments = stored.attachments;
+      }
       if (asst) asst.id = started.assistant_message.id;
       chat.summary = started.chat;
       chat.summary.message_count = chat.items.length;
@@ -456,6 +497,7 @@ class ChatStore {
       pages_rendered: a.pages_rendered ?? 0,
       // Already sent once; the chip's warning was shown then.
       blank_pages: [],
+      send_in_full: a.send_in_full,
     }));
     await this.send(chat, prev.text, replaceFrom);
   }

@@ -9,9 +9,13 @@
     attachmentKind,
     blankPagesLabel,
     blockedReason,
+    charsLabel,
+    goesAsPreview,
     pdfLabel,
+    type FileReading,
   } from "$lib/attachments";
   import type { Agent, AttachmentMeta, PermissionScope } from "$lib/ipc/commands";
+  import type { PendingAttachment } from "./chat-store.svelte";
 
   let {
     busy,
@@ -20,6 +24,8 @@
     onstop,
     onattach,
     onremoveattachment,
+    onsendinfull,
+    fileReading,
     onopenproviders,
     onopenconnections,
     chatId,
@@ -30,7 +36,7 @@
   }: {
     busy: boolean;
     chatId: string;
-    pending: AttachmentMeta[];
+    pending: PendingAttachment[];
     agent?: Agent | null;
     supportsImages: boolean;
     /** What is being imported right now (a PDF being rendered), or null. */
@@ -40,6 +46,10 @@
     onstop: () => void;
     onattach: () => void;
     onremoveattachment: (id: string) => void;
+    /** Sends a large text file itself (`on`), or as a preview. */
+    onsendinfull: (id: string, on: boolean) => void;
+    /** What decides whether a large text file goes as a preview. */
+    fileReading: FileReading;
     onopenproviders: () => void;
     onopenconnections: () => void;
   } = $props();
@@ -92,10 +102,6 @@
     }
   }
 
-  function fmtChars(n: number) {
-    return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k chars` : `${n} chars`;
-  }
-
   function fmtMeta(a: AttachmentMeta) {
     switch (attachmentKind(a)) {
       case "image":
@@ -103,7 +109,7 @@
       case "pdf":
         return pdfLabel(a.page_count, a.pages_rendered);
       default:
-        return fmtChars(a.char_count);
+        return charsLabel(a.char_count);
     }
   }
 
@@ -122,7 +128,8 @@
       <ul class="pending" aria-label="Attachments for this message">
         {#each pending as a (a.id)}
           {@const blank = attachmentKind(a) === "pdf" ? blankPagesLabel(a.blank_pages) : null}
-          <li class="file" class:unsupported={unsupported.has(a.id)} class:warn={blank !== null && !unsupported.has(a.id)}>
+          {@const large = goesAsPreview(a, fileReading)}
+          <li class="file" class:unsupported={unsupported.has(a.id)} class:warn={blank !== null && !unsupported.has(a.id)} class:large>
             {#if attachmentKind(a) !== "text"}
               <!-- Images show themselves; PDFs a small image of page 1. -->
               {#await attachmentDataUrl(a.id) then url}
@@ -143,6 +150,17 @@
               <span class="file-warning" title={BLANK_PAGES_HINT}>
                 <span aria-hidden="true">⚠</span>
                 {blank}<span class="visually-hidden">. {BLANK_PAGES_HINT}</span>
+              </span>
+            {/if}
+            {#if large}
+              <span class="file-form">
+                {a.send_in_full ? "Sent in full, as far as it fits" : "Large: sent as a preview the model can read on from"}
+                <button
+                  type="button"
+                  class="file-form-switch"
+                  aria-label="{a.send_in_full ? 'Send a preview of' : 'Send in full:'} {a.name}"
+                  onclick={() => onsendinfull(a.id, !a.send_in_full)}
+                >{a.send_in_full ? "Send a preview" : "Send in full"}</button>
               </span>
             {/if}
           </li>
@@ -298,6 +316,25 @@
     color: var(--warning);
     font-size: 11.5px;
     overflow-wrap: anywhere;
+  }
+  .file.large {
+    flex-wrap: wrap;
+    max-width: min(100%, 360px);
+  }
+  .file-form {
+    flex-basis: 100%;
+    min-width: 0;
+    color: var(--fg-faint);
+    font-size: 11.5px;
+  }
+  .file-form-switch {
+    padding: 0 4px;
+    font-size: inherit;
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+  }
+  .file-form-switch:hover {
+    background: var(--accent-soft);
   }
   .file.unsupported .file-name {
     color: var(--danger);

@@ -13,19 +13,20 @@ use super::compaction::{self, Limits, MessageCost};
 use super::environment::EnvContext;
 use super::run_state::{neutralize_state_tag, RunState, SentState, STATE_TAG};
 use crate::config::product;
-use crate::domain::{ContentBlock, Message, Role};
+use crate::domain::{ContentBlock, Message, Role, SentForm};
 use crate::native::BuiltinBrief;
 use crate::providers::CompletionRequest;
 
 /// Bump whenever the system prompt text changes: every chat's cached prefix is lost with it.
 /// A record for now; nothing reads it (#161 will).
-pub const SYSTEM_PROMPT_VERSION: u16 = 10;
+pub const SYSTEM_PROMPT_VERSION: u16 = 11;
 
 /// Used when the provider does not report a context window.
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
 /// One part in this many of the window is reserved for the model's reply.
 const OUTPUT_RESERVE: u32 = 4;
-/// Per-attachment cap on expanded characters; the remainder is elided with a note.
+/// The most sent of one text attachment; the remainder is elided with a note. A new message's
+/// can get less, or a preview (`attachment_forms`).
 pub const MAX_ATTACHMENT_CHARS: usize = 60_000;
 /// Images (attached images and PDF pages) one request may carry. Providers cap this
 /// (Anthropic: 100), and history replays every image on every turn.
@@ -45,7 +46,7 @@ pub fn system_prompt() -> String {
 }
 
 /// Bump whenever the agent system prompt text changes (like `SYSTEM_PROMPT_VERSION`).
-pub const AGENT_PROMPT_VERSION: u16 = 6;
+pub const AGENT_PROMPT_VERSION: u16 = 7;
 
 /// A user-configured agent as seen by the prompt compiler.
 #[derive(Debug, Clone)]
@@ -180,13 +181,14 @@ const MIN_INSTRUCTIONS_ROOM: usize = 200;
 const INSTRUCTIONS_TAG: &str = "server_instructions";
 /// Character budget for a tool result shortened at a trim point (`compaction`).
 const SHORT_RESULT_CHARS: usize = 2_000;
-/// What is kept of a long text attachment then. Its own limit: a file the user chose may
-/// deserve another one than a tool's output.
-const SHORT_ATTACHMENT_CHARS: usize = 2_000;
+/// What is kept of a long text attachment then, and the most a preview of one holds, so there is
+/// nothing to shorten in a preview. Its own limit: a file the user chose may deserve another one
+/// than a tool's output.
+pub(super) const SHORT_ATTACHMENT_CHARS: usize = 2_000;
 /// More than the note on a shortened attachment takes: one that is over the limit by no more
 /// than this stays as it is. The same whichever note it gets, so whether the native tools
 /// are on doesn't decide what is shortened.
-const SHORT_ATTACHMENT_SLACK: usize = 200;
+pub(super) const SHORT_ATTACHMENT_SLACK: usize = 200;
 
 /// Which tools a run offers: all that the tool guidance may depend on. Definitions change
 /// with these anyway, so the guidance costs no cached prefix of its own; anything else a run
@@ -259,7 +261,7 @@ pub fn tools_prompt(offered: &OfferedTools) -> String {
     }
     s.push_str(DISABLED_TOOLS);
     if offered.files {
-        s.push_str(&files_section(offered.search_files));
+        s.push_str(&files_section(offered.search_files, offered.run_command));
     }
     if offered.run_command {
         s.push_str(&commands_section(offered.search_files));
@@ -340,7 +342,7 @@ const LOCAL_PORTS: &str = "Programs that ignore the proxy (database clients, ssh
     but those localhost ports, which any program may connect to directly.";
 
 /// How the built-in file tools address files.
-fn files_section(search: bool) -> String {
+fn files_section(search: bool, commands: bool) -> String {
     let mut s = String::from(
         "\n\nNative tools: the file tools (read_file, list_files, preview_data, search_files, \
          write_file, edit_file) work in this chat's private workspace folder and in the folders \
@@ -350,7 +352,9 @@ fn files_section(search: bool) -> String {
          copy may have later edits, so read it before changing it, and never recreate it from the \
          inline attachment with write_file. If an attachment with a `path` is shown \
          truncated, use the workspace copy to see the rest; if you need the original and the copy \
-         was edited, ask the user to attach it again. Paths are always relative: `notes.txt` and \
+         was edited, ask the user to attach it again. One marked `shown=\"preview\"` is a large \
+         file of which you were given only an outline or the first lines: work from the file at \
+         its `path`, and don't answer from the preview as if it were all of it. Paths are always relative: `notes.txt` and \
          `inputs/data.csv` are workspace paths. Use `@name/path` only for a folder listed as \
          granted, and never put `@` before a workspace path such as `inputs/…`. Absolute paths, \
          `..` and `~` are rejected. Files you write stay in the workspace for the rest of the \
@@ -364,6 +368,16 @@ fn files_section(search: bool) -> String {
              attachment at its path instead of reading all of it.",
         );
     }
+    s.push_str(if commands {
+        "\nTo compute over the data in a file (totals, counts, averages, groups), run a command \
+         that reads the file, and don't work it out from a preview, a truncated attachment or \
+         rows you read."
+    } else {
+        "\nNo native tool computes over the data in a file. If you have no other tool that does, \
+         and a total, count or average needs more rows than you have read, say that you can't \
+         work it out over the whole file, and don't estimate it from a preview or a part of the \
+         file."
+    });
     // Without this, a model asked about "my Desktop" probes for it call after call.
     s.push_str(
         "\nThe file tools reach nothing else on the user's computer: not their home folder, \
@@ -669,7 +683,7 @@ const OLD_IMAGE: &str =
 /// How much of a message's text attachments is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextForm {
-    /// Up to `MAX_ATTACHMENT_CHARS` of each.
+    /// Each as it was sent at first (`SentForm`): up to `MAX_ATTACHMENT_CHARS` of it.
     Full,
     /// The start of each long one: the message is old, and the chat needed the room.
     Short,
@@ -680,26 +694,58 @@ const SHORT_WITH_PATH: &str =
 const SHORT_WITHOUT_PATH: &str = "; the rest was left out of this older message to make room; \
     attach the file again to include it";
 
+/// The most characters of a text attachment that were sent with its message.
+fn sent_limit(sent: Option<&SentForm>) -> usize {
+    match sent {
+        Some(SentForm::Start { chars }) => MAX_ATTACHMENT_CHARS.min(*chars as usize),
+        Some(SentForm::Preview { .. }) => 0,
+        None => MAX_ATTACHMENT_CHARS,
+    }
+}
+
 /// Whether `TextForm::Short` makes a text attachment any shorter. Reads no further than it
 /// has to: the file can be megabytes long.
-fn is_long_attachment(text: &str) -> bool {
+fn is_long_attachment(text: &str, sent: Option<&SentForm>) -> bool {
     let limit = SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK;
-    text.chars().nth(limit).is_some()
+    sent_limit(sent) > limit && text.chars().nth(limit).is_some()
 }
 
 /// The first `n` characters of `text`.
-fn first_chars(text: &str, n: usize) -> &str {
+pub(super) fn first_chars(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
 }
 
 fn has_long_attachment(m: &Message, contents: &AttachmentContents) -> bool {
     m.blocks.iter().any(|b| match b {
-        ContentBlock::Attachment { id, .. } => matches!(
+        ContentBlock::Attachment { id, sent, .. } => matches!(
             contents.get(id),
-            Some(AttachmentContent::Text(text)) if is_long_attachment(text)
+            Some(AttachmentContent::Text(text)) if is_long_attachment(text, sent.as_ref())
         ),
         _ => false,
     })
+}
+
+const PREVIEW_NOTE: &str = "[… preview only: this file is too large to send whole; see the \
+    workspace copy at its path for its contents]";
+
+/// A large file the model reads with its tools. Rendered from what was stored when it was sent,
+/// path included, so it stays the same whatever becomes of the tools, the copy or the file.
+fn preview_attachment(
+    name: &str,
+    mime: &str,
+    chars: i64,
+    path: &str,
+    lines: u32,
+    text: &str,
+) -> String {
+    format!(
+        "<attachment name=\"{}\" type=\"{}\" chars=\"{chars}\" lines=\"{lines}\" path=\"{}\" \
+         shown=\"preview\">\n{}\n{PREVIEW_NOTE}\n</attachment>",
+        escape(name),
+        escape(mime),
+        escape(path),
+        neutralize_state_tag(text)
+    )
 }
 
 fn expand_attachment(
@@ -708,6 +754,7 @@ fn expand_attachment(
     mime: &str,
     contents: &AttachmentContents,
     path: &str,
+    sent: Option<&SentForm>,
     form: TextForm,
 ) -> String {
     let Some(AttachmentContent::Text(text)) = contents.get(id) else {
@@ -717,12 +764,12 @@ fn expand_attachment(
         );
     };
     let total = text.chars().count();
-    let short = form == TextForm::Short && is_long_attachment(text);
+    let short = form == TextForm::Short && is_long_attachment(text, sent);
     let text = neutralize_state_tag(text);
     let shown = if short {
         SHORT_ATTACHMENT_CHARS
     } else {
-        MAX_ATTACHMENT_CHARS
+        sent_limit(sent)
     };
     let truncated = total > shown;
     let body = if truncated {
@@ -854,7 +901,27 @@ pub fn render_message_within(
     for b in &m.blocks {
         match b {
             ContentBlock::Text { text: t } => text_parts.push(neutralize_state_tag(t).into_owned()),
-            ContentBlock::Attachment { id, name, mime, .. } => {
+            ContentBlock::Attachment {
+                name,
+                mime,
+                char_count,
+                sent: Some(SentForm::Preview { path, lines, text }),
+                ..
+            } => attachments.push(preview_attachment(
+                name,
+                mime,
+                *char_count,
+                path,
+                *lines,
+                text,
+            )),
+            ContentBlock::Attachment {
+                id,
+                name,
+                mime,
+                sent,
+                ..
+            } => {
                 let path = path_attr(paths, id);
                 match contents.get(id) {
                     Some(AttachmentContent::Image { mime, data_base64 }) if images_supported => {
@@ -915,7 +982,15 @@ pub fn render_message_within(
                         | AttachmentContent::Pages { .. }
                         | AttachmentContent::Omitted,
                     ) => attachments.push(omitted(name, mime, NO_VISION, &path)),
-                    _ => attachments.push(expand_attachment(id, name, mime, contents, &path, text)),
+                    _ => attachments.push(expand_attachment(
+                        id,
+                        name,
+                        mime,
+                        contents,
+                        &path,
+                        sent.as_ref(),
+                        text,
+                    )),
                 }
             }
             // Reasoning is displayed in the UI but must never be replayed to the model:
@@ -1219,6 +1294,67 @@ fn message_tokens(m: &Message) -> u32 {
     MESSAGE_TOKENS + m.blocks.iter().map(block_tokens).sum::<u32>()
 }
 
+/// What a request holds besides its messages.
+fn overhead_tokens(system: u64, definitions: u32) -> u64 {
+    system + u64::from(definitions) + 8
+}
+
+/// The estimated tokens a history may take in this window, beside `overhead`. A share of the
+/// window is kept free for the reply.
+fn token_limit(window: u32) -> u64 {
+    u64::from(window - window / OUTPUT_RESERVE)
+}
+
+/// The estimated tokens left for the text attachments of `message`, about to be sent as the
+/// chat's last one, beside all that has to go with them: the system prompt, tool definitions,
+/// the run state in full, and the message's own text and images. Earlier messages don't count:
+/// they make room for a new one.
+pub fn room_for_files(
+    message: &Message,
+    context_window: Option<u32>,
+    contents: &AttachmentContents,
+    images_supported: bool,
+    tools: &ToolContext,
+    profile: &PromptProfile,
+    env: &EnvContext,
+) -> u64 {
+    let window = context_window.unwrap_or(DEFAULT_CONTEXT_TOKENS);
+    let system = system_for(
+        profile,
+        &SystemParts {
+            tools: &tools.prompt,
+            environment: &env.prompt,
+            servers: &tools.server_instructions,
+            run_state: true,
+        },
+    );
+    let mut rest = message.clone();
+    rest.blocks.retain(|b| {
+        !matches!(b, ContentBlock::Attachment { id, .. }
+            if matches!(contents.get(id), Some(AttachmentContent::Text(_))))
+    });
+    let mut images = ImageBudget::default();
+    let mut rest = render_message_within(
+        &rest,
+        contents,
+        images_supported,
+        &tools.input_paths,
+        TextForm::Full,
+        &mut images,
+    );
+    if let Some(Some(stamp)) = env.stamps.last() {
+        stamp_message(&mut rest, stamp);
+    }
+    let state = tools.sent.last().and_then(|s| s.as_ref()?.state.full());
+    if let Some(state) = state {
+        put_state(&mut rest, &state);
+    }
+    let system = u64::from(estimate_tokens(&system));
+    token_limit(window)
+        .saturating_sub(overhead_tokens(system, tools.definition_tokens))
+        .saturating_sub(u64::from(message_tokens(&rest)))
+}
+
 /// Cuts a tool result to its gist, for a turn old enough to give up room.
 fn shorten_result(b: &mut ContentBlock) {
     if let ContentBlock::ToolResult { content, .. } = b {
@@ -1332,7 +1468,7 @@ pub fn compile(
         },
     );
     let system_tokens = u64::from(estimate_tokens(&system));
-    let overhead = |definitions: u32| system_tokens + u64::from(definitions) + 8;
+    let overhead = |definitions: u32| overhead_tokens(system_tokens, definitions);
 
     let mut costs: Vec<MessageCost> = Vec::with_capacity(history.len());
     // Which of each message's tool results shortening helps, in order. Kept from costing
@@ -1388,11 +1524,10 @@ pub fn compile(
         costs.push(cost);
         long_results.push(long);
     }
-    // A share of the window is kept free for the reply.
     let plan = compaction::plan(
         &costs,
         &Limits {
-            tokens: u64::from(window - window / OUTPUT_RESERVE),
+            tokens: token_limit(window),
             images: u64::from(MAX_REQUEST_IMAGES),
             image_bytes: MAX_REQUEST_IMAGE_BYTES as u64,
         },
@@ -1767,6 +1902,8 @@ mod tests {
                     char_count: 12,
                     page_count: None,
                     pages_rendered: None,
+                    sent: None,
+                    send_in_full: false,
                 },
                 ContentBlock::Attachment {
                     id: "missing".into(),
@@ -1775,6 +1912,8 @@ mod tests {
                     char_count: 0,
                     page_count: None,
                     pages_rendered: None,
+                    sent: None,
+                    send_in_full: false,
                 },
             ],
         };
@@ -1785,6 +1924,20 @@ mod tests {
         assert!(text.contains("<attachment name=\"ma&lt;in&gt;.rs\" type=\"text/x-source\" chars=\"12\">\nfn main() {}\n</attachment>"));
         assert!(text.contains("status=\"unavailable\""));
         assert!(text.ends_with("Review this"));
+    }
+
+    /// What to do about a sum over a file depends on whether a command can work it out.
+    #[test]
+    fn totals_over_a_file_are_computed_or_declined_never_estimated() {
+        let with = tools_prompt(&OfferedTools {
+            run_command: true,
+            ..FILES
+        });
+        assert!(with.contains("run a command that reads the file"));
+        assert!(!with.contains("No native tool computes"));
+        let without = tools_prompt(&FILES);
+        assert!(without.contains("say that you can't work it out over the whole file"));
+        assert!(!without.contains("run a command that reads"));
     }
 
     #[test]
@@ -1803,6 +1956,8 @@ mod tests {
                 char_count: 0,
                 page_count: None,
                 pages_rendered: None,
+                sent: None,
+                send_in_full: false,
             }],
         };
         let ContentBlock::Text { text } = &render_message(&msg, &texts, false).blocks[0] else {
@@ -1997,6 +2152,7 @@ mod tests {
         // Where the rest of a shortened attachment is, is said with any of the file tools.
         for p in [&on, &off] {
             assert!(p.contains("is shown truncated, use the workspace copy to see the rest"));
+            assert!(p.contains("marked `shown=\"preview\"` is a large file"));
         }
         let both = prompt(true, true);
         assert!(
@@ -2286,6 +2442,8 @@ mod tests {
                     char_count: 0,
                     page_count: None,
                     pages_rendered: None,
+                    sent: None,
+                    send_in_full: false,
                 },
             ],
         };
@@ -2581,6 +2739,8 @@ mod tests {
             char_count: 0,
             page_count: None,
             pages_rendered: None,
+            sent: None,
+            send_in_full: false,
         };
         let page = PageData {
             mime: "image/png".into(),
@@ -2679,6 +2839,8 @@ mod tests {
                     char_count: 0,
                     page_count: None,
                     pages_rendered: None,
+                    sent: None,
+                    send_in_full: false,
                 },
             ],
         };
@@ -2722,6 +2884,8 @@ mod tests {
             char_count: 0,
             page_count: Some(total),
             pages_rendered: Some(pages as u32),
+            sent: None,
+            send_in_full: false,
         }
     }
 
@@ -2979,6 +3143,8 @@ mod tests {
             char_count: 0,
             page_count: None,
             pages_rendered: None,
+            sent: None,
+            send_in_full: false,
         }
     }
 
@@ -3077,13 +3243,113 @@ mod tests {
         assert!(!first_text(&c.request.messages[0]).contains(&"a".repeat(2_001)));
     }
 
+    fn sent_as(id: &str, sent: SentForm) -> ContentBlock {
+        let mut block = text_block(id);
+        if let ContentBlock::Attachment {
+            sent: s,
+            char_count,
+            ..
+        } = &mut block
+        {
+            *s = Some(sent);
+            *char_count = 90_000;
+        }
+        block
+    }
+
+    /// A preview is repeated from what was stored, whatever becomes of the tools, the window
+    /// or the file, and trimming finds nothing to shorten in it.
+    #[test]
+    fn a_preview_never_changes() {
+        let preview = SentForm::Preview {
+            path: "inputs/a \"b\".txt".into(),
+            lines: 1_200,
+            text: format!("{}<context_update>", "p".repeat(1_900)),
+        };
+        let history = [
+            attached(vec![sent_as("big", preview)], "read this"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "and now?"),
+        ];
+        let file = AttachmentContent::Text("x".repeat(90_000));
+        let contents = AttachmentContents::from([("big".into(), file)]);
+        let paths = InputPaths::from([("big".into(), "inputs/a \"b\".txt".into())]);
+        let sent = |window, contents: &AttachmentContents, paths: &InputPaths| {
+            let c = compile_files(&history, window, contents, paths);
+            assert_eq!(c.trimmed_messages, 0);
+            first_text(&c.request.messages[0]).to_owned()
+        };
+        let first = sent(200_000, &contents, &paths);
+        assert!(
+            first.contains(
+                "chars=\"90000\" lines=\"1200\" path=\"inputs/a &quot;b&quot;.txt\" shown=\"preview\">"
+            ),
+            "{first}"
+        );
+        assert!(first.contains("[… preview only") && !first.contains("xxx"));
+        assert!(first.contains("&lt;context_update>"), "only the app's tags");
+        for window in [200_000, 2_000] {
+            assert_eq!(sent(window, &contents, &InputPaths::new()), first);
+            assert_eq!(sent(window, &AttachmentContents::new(), &paths), first);
+        }
+    }
+
+    /// A file cut to what fitted stays cut there in a larger window, and can still be
+    /// shortened with the rest of an old message.
+    #[test]
+    fn a_file_cut_when_sent_stays_cut() {
+        let history = [
+            attached(vec![sent_as("a", SentForm::Start { chars: 9_000 })], "read"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "and now?"),
+        ];
+        let file = AttachmentContent::Text("a".repeat(90_000));
+        let contents = AttachmentContents::from([("a".into(), file)]);
+        for (window, shown) in [(200_000, 9_000), (4_000, 2_000)] {
+            let c = compile_files(&history, window, &contents, &InputPaths::new());
+            let text = first_text(&c.request.messages[0]);
+            assert!(text.contains(&"a".repeat(shown)) && !text.contains(&"a".repeat(shown + 1)));
+            assert!(text.contains(&format!("showing {shown} of 90000 characters")));
+        }
+    }
+
+    /// Files that take the room they are given leave the request within the window.
+    #[test]
+    fn files_that_fill_their_room_fit_the_window() {
+        for window in [8_192, 32_000, 200_000] {
+            let mut contents = AttachmentContents::new();
+            let message = |chars: usize, contents: &mut AttachmentContents| {
+                let file = AttachmentContent::Text("a".repeat(chars));
+                contents.insert("a".into(), file);
+                attached(vec![text_block("a")], "read this")
+            };
+            let m = message(90_000, &mut contents);
+            let room = room_for_files(
+                &m,
+                Some(window),
+                &contents,
+                false,
+                &no_tools(),
+                &PromptProfile::Default,
+                &EnvContext::default(),
+            );
+            let limit = u64::from(window) / 4 * 3;
+            assert!(room < limit && room > limit - 1_000, "{window}: {room}");
+            // Less the tag around it.
+            let chars = (room as usize * 3 - 200).min(MAX_ATTACHMENT_CHARS);
+            let m = message(chars, &mut contents);
+            let c = compile_files(&[m], window, &contents, &InputPaths::new());
+            assert!(u64::from(c.estimated_input_tokens) <= limit, "{window}");
+        }
+    }
+
     /// Shortening always helps, and by the same rule with and without a path.
     #[test]
     fn a_shortened_attachment_is_shorter() {
         let render = |chars: usize, path: &str, form| {
             let text = AttachmentContent::Text("x".repeat(chars));
             let contents = AttachmentContents::from([("a".into(), text)]);
-            expand_attachment("a", "a", "text/plain", &contents, path, form)
+            expand_attachment("a", "a", "text/plain", &contents, path, None, form)
         };
         let limit = SHORT_ATTACHMENT_CHARS + SHORT_ATTACHMENT_SLACK;
         for path in ["", " path=\"inputs/a\""] {
@@ -3113,7 +3379,7 @@ mod tests {
                 let total = file.chars().count();
                 let file = AttachmentContent::Text(file);
                 let contents = AttachmentContents::from([("a".into(), file)]);
-                let sent = expand_attachment("a", "a", "text/plain", &contents, "", form);
+                let sent = expand_attachment("a", "a", "text/plain", &contents, "", None, form);
                 let cut = shown < total;
                 assert!(sent.contains(&format!(">\n{kept}\n")), "{form:?} {skip}");
                 assert_eq!(sent.contains(&format!("showing {shown} of {total}")), cut);

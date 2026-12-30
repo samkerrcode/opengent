@@ -14,7 +14,8 @@ use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
 use agent_core::domain::{
-    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, StopReason, ToolCallStatus, ToolPolicy,
+    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, SentForm, StopReason, ToolCallStatus,
+    ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerInput, McpStore, McpTransport, PermissionScope,
@@ -150,6 +151,7 @@ fn params(chat_id: ChatId, model: Option<ModelRef>, prompt: &str) -> RunParams {
         model,
         prompt: prompt.into(),
         attachment_ids: Vec::new(),
+        send_in_full: Vec::new(),
         replace_from: None,
         unattended: false,
         can_ask: true,
@@ -680,7 +682,7 @@ async fn search_finds_text_past_an_attachments_excerpt() {
     let requests = requests.await.unwrap();
     let sent = user_text(&requests[0]);
     assert!(
-        sent.contains("truncated") && !sent.contains("hidden passage is"),
+        sent.contains("shown=\"preview\"") && !sent.contains("hidden passage is"),
         "past it"
     );
     let offered = offered_tools(&requests[0]);
@@ -2402,6 +2404,124 @@ async fn the_next_turn_repeats_the_last_request_before_adding_to_it() {
         );
     }
     assert!(history(3)[3]["content"].as_str().unwrap().len() > 6_000);
+}
+
+/// How the chat's attachments were sent, in order.
+async fn sent_forms(db: &Db, chat: ChatId) -> Vec<Option<SentForm>> {
+    let stored = messages(db, chat).await;
+    let blocks = stored.into_iter().flat_map(|m| m.blocks);
+    blocks
+        .filter_map(|b| match b {
+            ContentBlock::Attachment { sent, .. } => Some(sent),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A large file goes as a preview, stored with its message: later requests repeat it, also
+/// once the native tools are off. One the user wants in full, and a small one, don't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_attachment_is_sent_as_a_preview_and_repeated_as_it_was() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let large = attach_notes(&h, "a", &"a line of notes\n".repeat(3_000)).await;
+    let small = attach_notes(&h, "b", "short notes").await;
+    let whole = attach_notes(&h, "c", &"another line\n".repeat(2_500)).await;
+    let (model, requests) = scripted(&h, vec![DONE_TEXT; 3]).await;
+    let ask = |ids: Vec<String>, in_full: Vec<String>| RunParams {
+        attachment_ids: ids,
+        send_in_full: in_full,
+        ..params(chat.id, Some(model.clone()), "use it")
+    };
+    turn(&h, ask(vec![large, small], Vec::new())).await;
+    turn(&h, ask(vec![whole.clone()], vec![whole])).await;
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": { "enabled": false } }))
+        .unwrap();
+    turn(&h, ask(Vec::new(), Vec::new())).await;
+
+    let forms = sent_forms(&db, chat.id).await;
+    let Some(SentForm::Preview { path, lines, text }) = &forms[0] else {
+        panic!("{forms:?}")
+    };
+    assert_eq!((path.as_str(), *lines), ("inputs/notes.txt", 3_000));
+    assert!(text.starts_with("a line of notes\n") && text.chars().count() <= 2_000);
+    assert_eq!(forms[1..], [None, None]);
+
+    let sent: Vec<String> = requests
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| user_text(r))
+        .collect();
+    assert!(sent[0].contains("lines=\"3000\" path=\"inputs/notes.txt\" shown=\"preview\">"));
+    assert!(sent[0].contains("short notes"));
+    assert!(sent[0].matches("a line of notes").count() < 130);
+    assert_eq!(sent[1].matches("another line").count(), 2_500);
+    // The preview's own text, tag and path included, is the same in every request.
+    let tag = |s: &str| {
+        let end = s.find("</attachment>").unwrap();
+        s[s.find("<attachment").unwrap()..end].to_owned()
+    };
+    assert_eq!(tag(&sent[1]), tag(&sent[0]));
+    assert_eq!(tag(&sent[2]), tag(&sent[0]));
+}
+
+/// Where the model couldn't read the rest with tools, it gets as much of the file as fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_attachment_the_model_cannot_read_back_is_cut_to_fit() {
+    let allow = serde_json::json!({ "read_file": "always_allow", "search_files": "always_allow" });
+    let ask = serde_json::json!({ "read_file": "ask", "search_files": "ask" });
+    let no_search = serde_json::json!({ "read_file": "always_allow", "search_files": "block" });
+    for (enabled, policies, unattended, preview) in [
+        (true, &allow, false, true),
+        (true, &allow, true, true),
+        (true, &ask, false, true),
+        // Nobody is there to approve the read.
+        (true, &ask, true, false),
+        (true, &no_search, false, false),
+        (false, &allow, false, false),
+    ] {
+        let case = format!("{enabled} {policies} {unattended}");
+        let h = harness();
+        h.services
+            .settings
+            .update(&serde_json::json!({
+                "native_tools": { "enabled": enabled, "tool_policies": policies }
+            }))
+            .unwrap();
+        let db = h.services.db.clone();
+        let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+        let id = attach_notes(&h, "a", &"a line of notes\n".repeat(20_000)).await;
+        let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+        let started = RunParams {
+            attachment_ids: vec![id],
+            unattended,
+            can_ask: !unattended,
+            ..params(chat.id, Some(model), "use it")
+        };
+        turn(&h, started).await;
+        let forms = sent_forms(&db, chat.id).await;
+        let raw = requests.await.unwrap().remove(0);
+        if preview {
+            assert!(matches!(forms[0], Some(SentForm::Preview { .. })), "{case}");
+            continue;
+        }
+        let Some(SentForm::Start { chars }) = forms[0] else {
+            panic!("{case}: {forms:?}")
+        };
+        assert!((20_000..60_000).contains(&chars), "{case}: {chars}");
+        let request = common::request_json(&raw);
+        let system = request["messages"][0]["content"].as_str().unwrap().len();
+        let tools = request["tools"].to_string().len();
+        let all = system + tools + user_text(&raw).chars().count();
+        assert!(all / 3 < 24_000, "{case}: {all} characters");
+        let cut = format!("truncated: showing {chars} of 320000 characters");
+        assert!(user_text(&raw).contains(&cut), "{case}");
+    }
 }
 
 /// Runs one turn to its end, and waits until the chat is free again.

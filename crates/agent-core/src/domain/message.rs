@@ -11,6 +11,22 @@ pub enum Role {
     Tool,
 }
 
+/// How a text attachment was sent when not whole. Later requests repeat it, whatever the
+/// model, its window or its tools are by then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "form", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SentForm {
+    /// A description or the first lines, with the workspace path the model reads the file at.
+    Preview {
+        path: String,
+        lines: u32,
+        text: String,
+    },
+    /// At most this many characters from its start.
+    Start { chars: u32 },
+}
+
 /// Typed content blocks. Provider-specific continuation data (reasoning items, thought
 /// signatures, etc.) is preserved verbatim in `ProviderOpaque` so it can be replayed to the
 /// same provider and never leaked to a different one.
@@ -39,6 +55,13 @@ pub enum ContentBlock {
         /// PDFs only: leading pages sent as images when the message was sent.
         #[serde(default)]
         pages_rendered: Option<u32>,
+        /// Text only: how it was sent, where that isn't all of it (`agent::attachment_forms`).
+        /// Decided once, when the message is sent. Absent from blocks stored before that.
+        #[serde(default)]
+        sent: Option<SentForm>,
+        /// Text only: the user asked for the file itself rather than a preview.
+        #[serde(default)]
+        send_in_full: bool,
     },
     /// An image ready to send to a vision-capable provider (`data` is base64). Produced by
     /// context compilation for the request path only — never persisted in message blocks.

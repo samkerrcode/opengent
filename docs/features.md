@@ -20,7 +20,7 @@ Each feature is described the same way:
 |---|---|---|
 | [Chat](#chat) | [Conversations](#conversations) | Streaming replies with Stop, Regenerate, copy and live token usage; a reply cut off by a token limit says so and what was lost |
 | | [Rich rendering](#rich-rendering) | Sanitized Markdown, code highlighting, KaTeX math, reasoning blocks |
-| | [Attachments](#attachments) | Text files, images (PNG, JPEG, GIF, WebP) and PDFs in a prompt — picker or drag-and-drop |
+| | [Attachments](#attachments) | Text files, images (PNG, JPEG, GIF, WebP) and PDFs in a prompt — picker or drag-and-drop; large text files go as a preview the model reads on from with its tools |
 | | [History & search](#history--search) | Chats saved locally, searchable, recovered after a crash |
 | [Models & providers](#models--providers) | [Provider types](#provider-types) | OpenAI, Google Gemini, Anthropic, xAI, any OpenAI-compatible server, Simulated |
 | | [Provider settings](#provider-settings) | Add, test and manage connections; keys go to the OS keychain |
@@ -205,19 +205,46 @@ A new message always gets the room it needs: when the allowance is spent, the im
 oldest messages are left out, with some to spare for the next ones, and the model is told
 which attachments were omitted. They stay out; attach a file again to bring it back into view.
 
-A text file is sent with every message, up to its first 60,000 characters, until the chat
-outgrows the model's context window and is [trimmed](#chat). Then long text files in older
-messages are cut to their first 2,000 characters, oldest first, before any message is left out.
-Files in the message you just sent, and files of 2,200 characters or less, are never cut this
-way. The model is told that the rest was left out. With native tools on, it can read or
-search the copy in `inputs/`; otherwise attach the file again to send it as before, up to its
-first 60,000 characters.
+How a text file is sent is decided once, when you send the message, and stays that way for the
+rest of the chat, also if you switch the model or change a setting:
 
-**Limits.** 20 files per message. Text files and images: 2 MiB each. PDFs: 32 MiB each.
-A text file at the 60,000-character limit is about 20,000 tokens. Once an older one is cut, the
-model sees the workspace copy as it is now, with any edits made since, not the original. Reading
-it back needs your approval if *Read file* is set to *Ask*, and `read_file` shows only the start
-of a very long line, such as minified JSON; `search_files` can still find text in it.
+| The file | What the model gets |
+|---|---|
+| Small or medium | All of it |
+| Large, and the model can use *Read file* and *Search files* | A **preview** of up to 2,000 characters and the file's path in the workspace. It reads, searches or charts the file from there |
+| Large otherwise, or you chose **Send in full** | As much as fits: up to the first 60,000 characters, less if the model's context window is small |
+
+A file is large above 60,000 characters or a quarter of the context window, whichever is less;
+for CSV, TSV and JSON files the first number is 20,000. If the files of one message are too much
+together, the largest go as previews too. A preview of a table lists its columns with their
+types, the number of rows and the first few; of any other file, the number of lines and the first
+ones.
+
+Before you send, the chip of a large file says that it goes as a preview, with **Send in full**
+beside it for when the model should see the text itself. After sending, a file that didn't go
+whole is marked *preview* or, for example, *first 24k chars*; hover it for details. **Regenerate**
+keeps your choice.
+
+Asked for a total or an average over a large file, the model is told to work it out with a
+command, or, when it can't run commands, to say that it can't rather than guess from a part.
+
+What was sent of a file is repeated with every message until the chat outgrows the model's
+context window and is [trimmed](#chat). Then long text files in older messages are cut to their
+first 2,000 characters, oldest first, before any message is left out. Files in the message you
+just sent, previews, and files of 2,200 characters or less, are never cut this way. The model is
+told that the rest was left out. With native tools on, it can read or search the copy in
+`inputs/`; otherwise attach the file again to send it as before.
+
+**Limits.** 20 files per message. Text files and images: 2 MiB each. PDFs: 32 MiB each. A text
+file at the 60,000-character limit is about 20,000 tokens, a preview about 700. With native
+tools off, the model can't read past what it was sent of a file. It also gets no preview if it
+(or an agent's fallback model) can't use tools, if *Read file* or *Search files* is off, or if
+one of them asks for approval in a run that nobody is watching. Working from a preview takes
+extra tool steps when the whole file matters, as for a summary: use **Send in full** then. For a
+file that went as a preview or was cut later, the model sees the workspace copy as it is now,
+with any edits made since, not the original. Reading it back needs your approval if *Read file*
+is set to *Ask*, and `read_file` shows only the start of a very long line, such as minified
+JSON; `search_files` can still find text in it.
 Each image counts as roughly 1,500 tokens of context, and so does each PDF page — a 20-page
 PDF is about 30,000 tokens, re-sent with every message until the chat is trimmed, so long
 PDFs need a model with a large context window. Only the first 20 pages of a PDF are
@@ -652,12 +679,11 @@ workspace or a granted folder. It is a read-only native tool: it doesn't run com
 works the same on macOS and Windows, with or without a sandbox, and while *Run command* is
 off.
 
-**How to use.** Ask in your own words: "where is `RunCoordinator` defined in @project?",
-"which of the attached logs mention a timeout?", "list every `Cargo.toml` in @project", "find
-the riverfront videos in @GoPro". The
-model chooses what to search. A long attachment is only partly sent to the model (60,000
-characters), but its copy in `inputs/` is complete, so "find the section on pricing in the
-report I attached" works past that point too.
+**How to use.** Ask in your own words: "where is `RunCoordinator` defined in @project?", "which
+of the attached logs mention a timeout?", "list every `Cargo.toml` in @project", "find the
+riverfront videos in @GoPro". The model chooses what to search. A large attachment is sent to
+the model as a preview, but its copy in `inputs/` is complete, so "find the section on pricing
+in the report I attached" works past that point too.
 
 **How it works.**
 
