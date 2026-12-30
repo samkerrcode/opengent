@@ -1926,6 +1926,48 @@ mod tests {
         )));
     }
 
+    /// Waiting for an approval counts towards the limit, which can end the run before the
+    /// approval times out. The call never runs, not even if it is allowed afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_ends_a_run_waiting_for_approval() {
+        let (mut req, _) = scripted_tool_run(vec![tool_step("c1")], 5);
+        let mut namer = crate::agent::tools::ToolNamer::new();
+        let entry = crate::agent::tools::tests::entry("fs", "read", "Read", &mut namer);
+        let host = Arc::new(RefusingHost::default());
+        req.tools = Some(RunTools::new(
+            host.clone(),
+            vec![entry],
+            false,
+            5,
+            &[],
+            8192,
+        ));
+        let limit = APPROVAL_TIMEOUT / 3;
+        req.time_limit = Some(limit);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let coord = RunCoordinator::new(1, Handle::current());
+        let started = tokio::time::Instant::now();
+        let run = coord.start(req, tx).unwrap();
+        let events = collect(rx).await;
+
+        assert_eq!(*end_of(&events), TIMED_OUT);
+        assert!(started.elapsed() >= limit && started.elapsed() < APPROVAL_TIMEOUT);
+        let asked = RunEventPayload::Phase {
+            phase: RunPhase::AwaitingApproval,
+        };
+        assert!(events.iter().any(|e| e.payload == asked));
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                RunEventPayload::ToolResult { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [ToolCallStatus::Cancelled]);
+        assert!(!coord.resolve_approval(run, "c1", ApprovalDecision::AllowOnce));
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn a_reply_that_finishes_within_the_budget_ends_normally() {
         let done = vec![

@@ -54,9 +54,10 @@ impl AppEventSink {
                 .call(move |c| repo::set_schedule_timed_out(c, chat))
                 .await
             {
-                Ok(()) => {
+                Ok(true) => {
                     let _ = app.emit(AGENTS_CHANGED_EVENT, ());
                 }
+                Ok(false) => {}
                 Err(e) => tracing::warn!(error = %e, "couldn't record a run's time limit"),
             }
         });

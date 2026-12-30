@@ -242,9 +242,13 @@ async fn a_run_stopped_at_its_time_limit_says_so_and_can_be_continued() {
     assert_eq!(reply.end_reason, Some(StopReason::TimeLimit));
 
     // The coordinator lets go of the chat just after the terminal event.
-    while h.services.coordinator.active_run(chat.id).is_some() {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while h.services.coordinator.active_run(chat.id).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the coordinator kept the stopped run");
     let sink = Collector::default();
     launch(
         &h.services,

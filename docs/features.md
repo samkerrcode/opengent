@@ -263,8 +263,9 @@ reply with *could not connect*. Otherwise the app allows up to 3 minutes (xAI: 3
 seconds, OpenAI-compatible: 90 seconds) for the reply to start, and as long again for each
 next part of it, before it reports that nothing came. The time for the reply to start includes
 connecting and sending the request, so large attachments on a slow connection count towards
-it. A reply has no total time limit: a slow model can keep writing for as long as something
-keeps arriving. You can stop the reply at any time.
+it. There is no limit on a reply's total time, except in [scheduled runs](#schedules): a slow
+model can keep writing for as long as something keeps arriving. You can stop the reply at any
+time.
 
 #### OpenAI
 
