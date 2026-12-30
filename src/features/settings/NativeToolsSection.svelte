@@ -149,7 +149,7 @@
     <SettingRow
       label="Sandbox"
       description={sandbox.enforced
-        ? "Commands run in a sandbox: they can read system programs, the workspace and the folders you grant, write only to the workspace and read-write folders, and reach the network only as set below."
+        ? `Commands run in a sandbox: they can read system programs, ${isMac ? "" : "a Python from python.org installed only for you, "}the workspace and the folders you grant, write only to the workspace and read-write folders, and reach the network only as set below.`
         : sandbox.failed
           ? `This computer has a sandbox, but it couldn't be checked: ${sandbox.reason ?? "unknown error"}. Commands are off until a check passes, and never run without the sandbox here. It's checked again when commands are next used, at most once a minute.`
           : `Not available: ${sandbox.reason ?? "no sandbox backend"}. Without a sandbox, commands can't be kept to the workspace and the folders you grant.`}

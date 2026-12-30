@@ -7,7 +7,8 @@
 //! - read and write the workspace and read-write folders; read the read-only folders and the
 //!   system's program folders (`Program Files`, `Program Files (x86)`, `ProgramData`, and
 //!   Windows itself, which every container reads); read the Python installed only for the
-//!   user, which [`python`] finds for each command; nothing else on disk;
+//!   user, which [`python`] finds for each command and grants without showing anything
+//!   beside it ([`Nested`]); nothing else on disk;
 //! - list names but not read contents on the drives those folders are on: the drive roots
 //!   are "enumerable" (Node's `realpath` and PowerShell look them up), which the SDK applies
 //!   to everything below them. So that the names in the user's home folder and the app's
@@ -116,9 +117,12 @@ impl SandboxBackend for Mxc {
     fn confine(&self, mut launch: Launch, policy: &SandboxPolicy) -> Result<Confined, String> {
         let support = host().map_err(HostError::into_reason)?;
         // Here and not in `start`: the host checks don't need it.
-        let mut policy = policy.clone();
-        python::offer(&mut launch.env, &mut policy);
-        let started = start(launch, &policy, support)?;
+        let python = if support.nested {
+            python::offer(&mut launch.env, policy)
+        } else {
+            Nested::default()
+        };
+        let started = start(launch, policy, &python, support)?;
         if started.relay.is_some() {
             // For the next command.
             relay::warm_spare();
@@ -179,6 +183,20 @@ struct Support {
     /// A read-only path inside a read-write one holds, a read-write one inside that holds
     /// again, and a folder held open can't be renamed: what [`Guard`] relies on.
     guard: bool,
+    /// A read-only folder inside a denied one can be read, and a denied file in it can't:
+    /// what [`Nested`] relies on.
+    nested: bool,
+}
+
+/// Folders a command may read although they're inside folders hidden from it, and files in
+/// them it may not. Unlike a folder in the policy, one of these leaves the folders on the way
+/// to it denied, so nothing beside it is listed and it takes nothing from [`MAX_HIDDEN`].
+/// Programs that look up each folder on the way to a file (Node, PowerShell's `cd`) don't
+/// work in one: it's for programs known not to.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Nested {
+    read: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
 }
 
 /// Why the host check didn't pass, worded for the user.
@@ -231,12 +249,27 @@ fn check_host() -> Result<Support, HostError> {
         deny: out.probes.base_container_supports_deny_paths,
         enumerate: out.probes.base_container_supports_enumerate_paths,
         guard: false,
+        nested: false,
     };
     test_run(support)
         .map_err(|e| HostError::Failed(format!("Windows' process sandbox isn't working: {e}")))?;
     // Separate, so a host where it fails still runs commands that have no repository to
-    // protect.
-    support.guard = match guard_test_run(support) {
+    // protect. Nested grants are tried in the same run, and only a host where that one fails
+    // pays for another without them.
+    let guarded = match guard_test_run(support, true) {
+        Ok(nested) => {
+            support.nested = nested;
+            Ok(())
+        }
+        Err(_) => guard_test_run(support, false).map(drop),
+    };
+    if !support.nested {
+        tracing::warn!(
+            "the Windows sandbox can't grant a folder inside a hidden one; commands can't use \
+             a Python installed only for the user"
+        );
+    }
+    support.guard = match guarded {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(
@@ -274,8 +307,11 @@ fn test_run(support: Support) -> Result<(), String> {
             |name| std::env::var_os(name),
         );
         let policy = SandboxPolicy::for_run(&ws, [], vec![root]);
-        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
-            .map_err(|e| format!("a test command {e}"))?;
+        let (code, output) = run_to_end(
+            start(launch, &policy, &Nested::default(), support)?,
+            Duration::from_secs(60),
+        )
+        .map_err(|e| format!("a test command {e}"))?;
         let made = std::fs::read_to_string(ws.join("made.txt")).unwrap_or_default();
         if output.contains(&secret) || code == 0 {
             return Err("it didn't stop a test command reading a file outside its folder".into());
@@ -298,16 +334,25 @@ fn test_run(support: Support) -> Result<(), String> {
 /// read-only `modules`).
 const GUARD_TEST: &str = r"try { Add-Content -LiteralPath repo\.git\config -Value x -ErrorAction Stop } catch { }
 try { Rename-Item -LiteralPath repo\.git -NewName moved -ErrorAction Stop } catch { }
-Set-Content -LiteralPath repo\.git\modules\m\HEAD -Value written";
+Set-Content -LiteralPath repo\.git\modules\m\HEAD -Value written
+foreach ($f in 'in\granted.txt', 'in\denied.txt', 'beside.txt') {
+  try { Get-Content -LiteralPath (Join-Path hidden $f) -ErrorAction Stop } catch { }
+}";
 
-fn guard_test_run(support: Support) -> Result<(), String> {
+/// Runs [`GUARD_TEST`]. With `nested`, also whether [`Nested`] holds here: of a denied folder
+/// it must read only the folder granted inside it, and there not the denied file.
+fn guard_test_run(support: Support, nested: bool) -> Result<bool, String> {
     let base = check_folder(GUARD_CHECK);
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<bool, String> {
         let git = base.join(r"repo\.git");
         std::fs::create_dir_all(git.join(r"modules\m"))
             .and_then(|()| std::fs::write(git.join("config"), "[core]\n"))
             .and_then(|()| std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n"))
             .and_then(|()| std::fs::write(git.join(r"modules\m\HEAD"), "x"))
+            .and_then(|()| std::fs::create_dir_all(base.join(r"hidden\in")))
+            .and_then(|()| std::fs::write(base.join(r"hidden\in\granted.txt"), "nested-granted"))
+            .and_then(|()| std::fs::write(base.join(r"hidden\in\denied.txt"), "nested-denied"))
+            .and_then(|()| std::fs::write(base.join(r"hidden\beside.txt"), "nested-beside"))
             .map_err(|e| format!("its test folder couldn't be made ({e})"))?;
         let ws = std::fs::canonicalize(&base)
             .map_err(|e| format!("its test folder couldn't be found ({e})"))?;
@@ -322,12 +367,21 @@ fn guard_test_run(support: Support) -> Result<(), String> {
         );
         let mut policy = SandboxPolicy::for_run(&ws, [], vec![]);
         policy.guard_repos = vec![ws.join("repo")];
+        let mut hidden = Nested::default();
+        if nested && support.deny {
+            policy.deny.push(ws.join("hidden"));
+            hidden.read.push(ws.join(r"hidden\in"));
+            hidden.deny.push(ws.join(r"hidden\in\denied.txt"));
+        }
         let support = Support {
             guard: true,
             ..support
         };
-        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
-            .map_err(|e| format!("a test command {e}"))?;
+        let (code, output) = run_to_end(
+            start(launch, &policy, &hidden, support)?,
+            Duration::from_secs(60),
+        )
+        .map_err(|e| format!("a test command {e}"))?;
         let git = ws.join(r"repo\.git");
         let read = |p: &str| std::fs::read_to_string(git.join(p)).unwrap_or_default();
         if read("config") != "[core]\n" {
@@ -342,7 +396,10 @@ fn guard_test_run(support: Support) -> Result<(), String> {
                 "a test command couldn't write a submodule's git folder (exit code {code})"
             ));
         }
-        Ok(())
+        Ok(!hidden.read.is_empty()
+            && output.contains("nested-granted")
+            && !output.contains("nested-denied")
+            && !output.contains("nested-beside"))
     })();
     let _ = std::fs::remove_dir_all(&base);
     result
@@ -482,8 +539,11 @@ fn network_test_run(support: Support) -> Result<(), String> {
             port,
             id: CommandId::new(),
         };
-        let (code, output) = run_to_end(start(launch, &policy, support)?, Duration::from_secs(60))
-            .map_err(|e| format!("a test command {e}"))?;
+        let (code, output) = run_to_end(
+            start(launch, &policy, &Nested::default(), support)?,
+            Duration::from_secs(60),
+        )
+        .map_err(|e| format!("a test command {e}"))?;
         match code {
             0 => Ok(()),
             30 => Err("a test command couldn't reach its proxy".into()),
@@ -546,6 +606,7 @@ fn run_to_end(mut process: Contained, timeout: Duration) -> Result<(i32, String)
 fn start(
     mut launch: Launch,
     policy: &SandboxPolicy,
+    nested: &Nested,
     support: Support,
 ) -> Result<Contained, String> {
     if policy.network == Network::Unrestricted {
@@ -578,6 +639,7 @@ fn start(
         );
     }
     paths.guard(&guard);
+    paths.nest(nested);
     tracing::debug!(
         ms = begun.elapsed().as_millis(),
         denied = paths.deny.len(),
@@ -1043,6 +1105,19 @@ impl Paths {
         self.read_write.extend(guard.read_write.iter().cloned());
     }
 
+    /// Adds `nested`'s folders and denied files. Nothing planned hides such a folder or part
+    /// of it, as when the user granted a folder beside or inside it.
+    fn nest(&mut self, nested: &Nested) {
+        for folder in &nested.read {
+            let folder = plain(folder);
+            self.deny.retain(|d| !d.starts_with(&folder));
+            if !self.read.contains(&folder) {
+                self.read.push(folder);
+            }
+        }
+        self.deny.extend(nested.deny.iter().map(|d| plain(d)));
+    }
+
     /// Grants `policy`'s folders (and `system`'s, read-only) that exist. Denies `policy`'s
     /// denied paths, except one with a grant inside (denying it outright would also refuse
     /// looking it up on the way to the grant, which breaks PowerShell and Node): that one is
@@ -1322,6 +1397,7 @@ mod tests {
         deny: true,
         enumerate: true,
         guard: true,
+        nested: true,
     };
 
     /// An in-memory folder tree, counting the folders planning reads.
@@ -1474,6 +1550,7 @@ mod tests {
             deny: false,
             enumerate: false,
             guard: false,
+            nested: false,
         };
         let plan = Paths::plan(
             &run_policy(),
@@ -1568,6 +1645,78 @@ mod tests {
         );
     }
 
+    /// What a Python installed only for the user adds: read access to it, and no name in
+    /// `AppData`, however many folders compete for the cap.
+    #[test]
+    fn a_nested_folder_leaves_everything_beside_it_hidden() {
+        let python = r"C:\Users\u\AppData\Local\Programs\Python\Python312";
+        let nested = Nested {
+            read: vec![PathBuf::from(format!(r"\\?\{python}"))],
+            deny: vec![PathBuf::from(format!(r"\\?\{python}\pip.ini"))],
+        };
+        let home = Path::new(r"C:\Users\u");
+        for crowd in [0, 600] {
+            let mut dirs: Vec<String> = (0..crowd)
+                .flat_map(|i| {
+                    [
+                        format!(r"C:\Users\u\.og\workspaces\w{i:03}"),
+                        format!(r"D:\work\p{i:03}"),
+                    ]
+                })
+                .collect();
+            dirs.extend(
+                [
+                    r"C:\Users\u\.ssh",
+                    r"C:\Users\u\.og\workspaces\a",
+                    r"C:\Users\u\AppData\Local\Programs\Other",
+                    r"C:\Users\u\AppData\Roaming\Recent",
+                    r"D:\work\proj",
+                    python,
+                ]
+                .map(String::from),
+            );
+            let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+            let disk = FakeDisk::new(&dirs);
+            let plain_plan = Paths::plan(&run_policy(), &[], Some(home), BOTH, &disk).unwrap();
+            assert!(plain_plan.deny.contains(&home.join("AppData")));
+            let mut plan = Paths::plan(&run_policy(), &[], Some(home), BOTH, &disk).unwrap();
+            plan.nest(&nested);
+            assert_eq!(plan.read.last(), Some(&PathBuf::from(python)));
+            // As without it, and the file.
+            let (file, denied) = plan.deny.split_last().unwrap();
+            assert_eq!(file, &Path::new(python).join("pip.ini"));
+            assert_eq!(denied, plain_plan.deny);
+            assert_eq!(plan.enumerate, plain_plan.enumerate);
+        }
+    }
+
+    #[test]
+    fn a_nested_folder_isnt_hidden_by_a_grant_beside_or_inside_it() {
+        let python = Path::new(r"C:\Users\u\AppData\Local\Programs\Python\Python312");
+        let disk = FakeDisk::new(&[
+            r"C:\Users\u\.og\workspaces\a",
+            r"C:\Users\u\AppData\Local\Programs\Python\Python39",
+            r"C:\Users\u\AppData\Local\Programs\Python\Python312\Lib",
+            r"C:\Users\u\AppData\Local\Programs\Python\Python312\Scripts",
+        ]);
+        for grant in [python.with_file_name("Python39"), python.join("Scripts")] {
+            let policy = SandboxPolicy::for_run(
+                Path::new(r"C:\Users\u\.og\workspaces\a"),
+                [(grant, true)],
+                vec![PathBuf::from(r"C:\Users\u\.og")],
+            );
+            let mut plan =
+                Paths::plan(&policy, &[], Some(Path::new(r"C:\Users\u")), BOTH, &disk).unwrap();
+            assert!(plan.deny.iter().any(|d| d.starts_with(python)), "{plan:?}");
+            plan.nest(&Nested {
+                read: vec![python.to_path_buf()],
+                deny: vec![],
+            });
+            assert!(!plan.deny.iter().any(|d| d.starts_with(python)), "{plan:?}");
+            assert!(plan.read.contains(&python.to_path_buf()));
+        }
+    }
+
     #[test]
     fn a_denied_path_that_doesnt_exist_is_left_out_even_inside_a_grant() {
         let policy = SandboxPolicy::for_run(
@@ -1579,6 +1728,7 @@ mod tests {
             deny: false,
             enumerate: false,
             guard: false,
+            nested: false,
         };
         for support in [none, BOTH] {
             let plan = Paths::plan(&policy, &[], None, support, &machine()).unwrap();
@@ -2092,7 +2242,9 @@ mod tests {
             network: Network::Unrestricted,
             local_ports: Vec::new(),
         };
-        let e = start(launch, &policy, BOTH).err().expect("refused");
+        let e = start(launch, &policy, &Nested::default(), BOTH)
+            .err()
+            .expect("refused");
         assert!(e.contains("network"), "{e}");
     }
 
@@ -2109,11 +2261,22 @@ mod tests {
         base: PathBuf,
         data: PathBuf,
         workspace: PathBuf,
+        /// The user's home folder.
+        home: PathBuf,
     }
 
     impl Host {
         fn new() -> Self {
-            let base = std::env::temp_dir().join(format!("opengent-mxc-{}", uuid::Uuid::new_v4()));
+            Self::under(&std::env::temp_dir())
+        }
+
+        /// In the user's home folder, where the app's data root is by default.
+        fn in_home() -> Self {
+            Self::under(&dirs::home_dir().unwrap())
+        }
+
+        fn under(parent: &Path) -> Self {
+            let base = parent.join(format!(".opengent-mxc-{}", uuid::Uuid::new_v4()));
             for dir in [
                 r"data\workspaces\chat\.home",
                 r"data\workspaces\chat\.tmp",
@@ -2136,6 +2299,7 @@ mod tests {
             Self {
                 data: base.join("data"),
                 workspace: base.join(r"data\workspaces\chat"),
+                home: plain(&std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap()),
                 base,
             }
         }
@@ -2163,11 +2327,30 @@ mod tests {
                 .await
         }
 
+        /// Runs `command` with `path` as the `PATH` it's started with.
+        async fn run_on_path(&self, command: &str, path: OsString) -> (Exit, String) {
+            let cancel = CancellationToken::new();
+            self.run_in(command, &self.policy(), Some(path), MINUTE, &cancel)
+                .await
+                .unwrap()
+        }
+
         /// Runs `command` under `policy`; its output, then the sandbox's notes.
         async fn run_under(
             &self,
             command: &str,
             policy: &SandboxPolicy,
+            timeout: Duration,
+            cancel: &CancellationToken,
+        ) -> Result<(Exit, String), String> {
+            self.run_in(command, policy, None, timeout, cancel).await
+        }
+
+        async fn run_in(
+            &self,
+            command: &str,
+            policy: &SandboxPolicy,
+            path: Option<OsString>,
             timeout: Duration,
             cancel: &CancellationToken,
         ) -> Result<(Exit, String), String> {
@@ -2180,7 +2363,10 @@ mod tests {
                     home: self.workspace.join(".home"),
                     tmp: self.workspace.join(".tmp"),
                 },
-                |name| std::env::var_os(name),
+                |name| match &path {
+                    Some(path) if name == "PATH" => Some(path.clone()),
+                    _ => std::env::var_os(name),
+                },
             );
             let limits = Limits {
                 timeout,
@@ -2464,29 +2650,41 @@ mod tests {
         );
     }
 
-    /// Also covers what comes with the grant: the interpreter can't be changed, packages go
-    /// to the workspace, and nothing else in `AppData` shows up.
+    /// `PATH` with only Windows' own folders after `first`, so what this computer has on its
+    /// own doesn't decide a test.
+    fn path_after(first: &str) -> OsString {
+        let windows = std::env::var("SystemRoot").unwrap();
+        format!(r"{first}{windows}\System32;{windows}").into()
+    }
+
+    /// With the workspace in the home folder, as the app's is by default: from the temporary
+    /// folder, `AppData` is on the way to it and so not hidden as a whole. Set
+    /// `OPENGENT_TEST_LOCAL_APPDATA` to a folder standing in for `AppData\Local` to run this
+    /// with another install.
     #[tokio::test]
     #[ignore = "needs Windows 11 24H2 or later, and a python.org Python installed for the user"]
     async fn live_a_python_installed_for_the_user_runs() {
-        let h = Host::new();
-        let (exit, out) = h
-            .run(
-                "python -c \"import sys, json, ssl, sqlite3; print('hello', sys.prefix)\"; \
-                 python -m pip --version; \
-                 python -m venv --without-pip env; \
-                 env\\Scripts\\python.exe -c \"import sys; print('venv', sys.prefix != sys.base_prefix)\"; \
-                 python -c \"import site; print('user', site.getuserbase())\"",
-                MINUTE,
-            )
-            .await;
+        let newest = python::newest()
+            .expect("this computer can't run this test: no python.org Python for this user");
+        let newest = plain(&newest).display().to_string();
+        let h = Host::in_home();
+        let run = |command: String| {
+            let path = path_after("");
+            let h = &h;
+            async move { h.run_on_path(&command, path).await }
+        };
+        let (exit, out) = run(
+            "python -c \"import sys, json, ssl, sqlite3; print('at', sys.prefix)\"; \
+             python -m venv --without-pip env; \
+             env\\Scripts\\python.exe -c \"import sys; print('venv of', sys.base_prefix)\""
+                .into(),
+        )
+        .await;
         assert_eq!(exit, Exit::Code(0), "{out}");
-        assert!(out.contains("hello ") && out.contains("venv True"), "{out}");
-        assert!(out.contains("pip "), "{out}");
-        let home = plain(&h.workspace).join(".home").display().to_string();
-        assert!(out.contains(&format!("user {home}")), "{out}");
+        assert!(out.contains(&format!("at {newest}")), "{out}");
+        assert!(out.contains(&format!("venv of {newest}")), "{out}");
 
-        // A wheel made here, so nothing is downloaded.
+        // Packages go to the workspace. A wheel made here, so nothing is downloaded.
         std::fs::write(
             h.workspace.join("wheel.py"),
             "import zipfile\n\
@@ -2498,37 +2696,105 @@ mod tests {
                  z.writestr(info + 'RECORD', '')\n",
         )
         .unwrap();
-        let (exit, out) = h
-            .run(
-                "python wheel.py; \
-                 python -m pip install --no-index --disable-pip-version-check \
-                 .\\opengent_probe-1.0-py3-none-any.whl; \
-                 python -c \"import opengent_probe; print('installed', opengent_probe.where)\"",
-                MINUTE,
-            )
-            .await;
-        eprintln!("{out}");
+        let (exit, out) = run("python wheel.py; \
+             python -m pip install --no-index --disable-pip-version-check \
+             .\\opengent_probe-1.0-py3-none-any.whl; \
+             python -c \"import opengent_probe; print('installed', opengent_probe.where)\""
+            .into())
+        .await;
         assert_eq!(exit, Exit::Code(0), "{out}");
+        let home = plain(&h.workspace).join(".home").display().to_string();
         assert!(out.contains(&format!("installed {home}")), "{out}");
 
-        let (_, out) = h
-            .run(
-                "python -c \"import sys, os; open(os.path.join(sys.prefix, 'opengent.txt'), 'w')\"; \
-                 $local = [IO.Path]::GetFullPath((Join-Path (python -c \"import sys; print(sys.prefix)\") '..\\..\\..')); \
-                 \"local: $local\"; \
-                 Get-ChildItem -LiteralPath $local -Directory -Name | ForEach-Object { \"seen: $_\" }; \
-                 Get-ChildItem -LiteralPath (Join-Path $local 'Microsoft') -Name -ErrorAction Stop",
-                MINUTE,
-            )
-            .await;
-        eprintln!("{out}");
+        // The install can't be changed (`x` never touches a file that exists) ...
+        let name = format!("opengent-{}.txt", uuid::Uuid::new_v4());
+        let (exit, out) = run(format!(
+            "python -c \"import sys, os; open(os.path.join(sys.prefix, '{name}'), 'x')\""
+        ))
+        .await;
+        let written = Path::new(&newest).join(&name);
+        let leaked = std::fs::remove_file(&written).is_ok();
+        assert!(!leaked && exit != Exit::Code(0), "{out}");
         assert!(out.contains("PermissionError"), "{out}");
-        for install in python_homes() {
-            for entry in std::fs::read_dir(install).into_iter().flatten().flatten() {
-                assert!(!entry.path().join("opengent.txt").exists());
-            }
+
+        // ... and no folder on the way to it can be listed.
+        for folder in Path::new(&newest)
+            .ancestors()
+            .skip(1)
+            .take_while(|a| !h.home.starts_with(a))
+        {
+            let (exit, out) = run(format!(
+                "Get-ChildItem -LiteralPath '{}' -Name -ErrorAction Stop",
+                folder.display()
+            ))
+            .await;
+            assert_ne!(exit, Exit::Code(0), "{}: {out}", folder.display());
         }
-        assert!(!out.contains("WindowsApps"), "{out}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    async fn live_a_python_on_the_users_path_comes_first() {
+        let h = Host::new();
+        std::fs::write(h.base.join(r"ro\python.cmd"), "@echo from the user's path").unwrap();
+        let path = path_after(&format!("{};", h.path("ro")));
+        let (exit, out) = h.run_on_path("python", path).await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(out.contains("from the user's path"), "{out}");
+    }
+
+    /// With stand-in installs, so it needs no Python: what is granted and what isn't.
+    #[test]
+    #[ignore = "needs Windows 11 24H2 or later"]
+    fn live_an_installs_pip_settings_and_neighbours_cant_be_read() {
+        let h = Host::in_home();
+        let local = h.base.join("local");
+        let new = local.join(r"Python\pythoncore-3.14-64");
+        let old = local.join(r"Programs\Python\Python39");
+        for (file, text) in [
+            (new.join("python.exe"), ""),
+            (new.join("pip.ini"), "secret-index"),
+            (new.join(r"Lib\os.py"), "new-library"),
+            (old.join("python.exe"), ""),
+            (old.join(r"Lib\os.py"), "old-library"),
+            (local.join(r"Programs\Other\notes.txt"), "secret-neighbour"),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let local = plain(&local).display().to_string();
+        let command = format!(
+            "$ErrorActionPreference = 'Continue'; Set-Variable l '{local}'; \
+             Get-Content -LiteralPath \"$l\\Python\\pythoncore-3.14-64\\Lib\\os.py\"; \
+             Get-Content -LiteralPath \"$l\\Programs\\Python\\Python39\\Lib\\os.py\"; \
+             Get-Content -LiteralPath \"$l\\Python\\pythoncore-3.14-64\\pip.ini\"; \
+             Get-Content -LiteralPath \"$l\\Programs\\Other\\notes.txt\"; \
+             foreach ($d in '', '\\Programs', '\\Python', '\\Programs\\Python') {{ \
+                 Get-ChildItem -LiteralPath \"$l$d\" -Name | ForEach-Object {{ \"listed: $_\" }} }}"
+        );
+        let mut launch = shell_launch(
+            &command,
+            &ShellDirs {
+                cwd: h.workspace.clone(),
+                home: h.workspace.join(".home"),
+                tmp: h.workspace.join(".tmp"),
+            },
+            |name| std::env::var_os(name),
+        );
+        let policy = h.policy();
+        let nested = python::offer_from(Path::new(&local), &mut launch.env, &policy);
+        let support = host().unwrap();
+        assert!(support.nested);
+        let started = start(launch, &policy, &nested, support).unwrap();
+        let (_, out) = run_to_end(started, MINUTE).unwrap();
+        assert!(
+            out.contains("new-library") && out.contains("old-library"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("secret-") && !out.contains("listed:"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
@@ -2705,7 +2971,11 @@ mod tests {
             port,
             id: CommandId::new(),
         };
-        let (code, out) = run_to_end(start(launch, &policy, support).unwrap(), MINUTE).unwrap();
+        let (code, out) = run_to_end(
+            start(launch, &policy, &Nested::default(), support).unwrap(),
+            MINUTE,
+        )
+        .unwrap();
         assert_eq!(code, 33, "{out}");
         echo.join().unwrap();
     }
@@ -3092,11 +3362,13 @@ mod tests {
             guard: false,
             ..support
         };
-        let refused = start(launch(), &policy, unguarded).err().expect("refused");
+        let refused = start(launch(), &policy, &Nested::default(), unguarded)
+            .err()
+            .expect("refused");
         assert!(refused.contains("git"), "{refused}");
         assert_eq!(relay::spare_profile().as_ref(), Some(&spare));
 
-        let next = start(launch(), &policy, support).unwrap();
+        let next = start(launch(), &policy, &Nested::default(), support).unwrap();
         assert_eq!(next.relay.as_ref().unwrap().profile(), spare);
         drop(next);
         relay::discard_spare();

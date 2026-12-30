@@ -227,7 +227,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
   24H2: there, commands run only after you opt in, with your account's full permissions. In the
   Windows sandbox:
   - programs installed only for you (under `AppData` or your home folder) can't run unless you
-    grant their folder, except Python from python.org; Python from the Microsoft Store never can;
+    grant their folder, except Python from python.org or its install manager; the older Python
+    packages in the Microsoft Store never can;
   - commands get network only after you turn on *Allow network for commands*, because Windows
     then also lets them look up any domain name (DNS), and devices on a private network can
     reach a server a command starts if Windows Firewall allows it;

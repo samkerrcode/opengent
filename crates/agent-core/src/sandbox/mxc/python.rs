@@ -1,25 +1,40 @@
 //! Python installed only for this user (#147). It lives under the user's `AppData`, which a
-//! command can't read, so each command is granted the installs found there, read-only, and
-//! gets the newest one at the end of its `PATH`: a Python the user's own `PATH` leads to
-//! first still wins, and entries the sandbox hides (the Microsoft Store's `python` alias)
-//! are passed over.
+//! command can't read, so each command may read the installs found there and gets the newest
+//! one at the end of its `PATH`: a Python the user's own `PATH` leads to first still wins,
+//! and entries the sandbox hides (the Microsoft Store's `python` alias) are passed over.
+//! All of them, not only the newest: a virtual environment runs the one it was made with.
+//!
+//! They're [`Nested`] grants: everything beside them in `AppData` stays hidden, names
+//! included. pip's settings for an install (`pip.ini`) can hold a package index's password
+//! and stay unreadable; pip ignores a settings file it can't open.
 //!
 //! Only python.org's own folders are looked at, by the names its two installers give them.
-//! A Store Python can't be offered: Windows doesn't start packaged apps in a BaseContainer.
+//! A Python that is itself a Store package can't be offered: Windows doesn't start packaged
+//! apps in a BaseContainer. The install manager is one too, but what it installs isn't.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{plain, SandboxPolicy};
+use super::{plain, Nested, SandboxPolicy};
 
 /// Under the user's local `AppData`: where the full installer (up to Python 3.15) and the
 /// Python install manager put each version's folder.
 const HOMES: &[&[&str]] = &[&["Programs", "Python"], &["Python"]];
 
+/// The user's local `AppData`; in tests, a folder standing in for it if one is set.
+fn local() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("OPENGENT_TEST_LOCAL_APPDATA") {
+        return Some(dir.into());
+    }
+    dirs::data_local_dir()
+}
+
 /// The folders that hold this user's Python installs, whether or not they exist.
 pub(crate) fn homes() -> Vec<PathBuf> {
-    let Some(local) = dirs::data_local_dir() else {
+    let Some(local) = local() else {
         return Vec::new();
     };
     HOMES
@@ -28,11 +43,24 @@ pub(crate) fn homes() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Lets a command run this user's Python: see the module doc.
-pub(super) fn offer(env: &mut BTreeMap<OsString, OsString>, policy: &mut SandboxPolicy) {
-    if let Some(local) = dirs::data_local_dir() {
-        grant(&installs(&local), env, policy);
-    }
+/// Puts this user's Python on a command's `PATH`; what the command must be granted for it.
+pub(super) fn offer(env: &mut BTreeMap<OsString, OsString>, policy: &SandboxPolicy) -> Nested {
+    local().map_or_else(Nested::default, |local| offer_from(&local, env, policy))
+}
+
+/// [`offer`] with `local` as the local `AppData`.
+pub(super) fn offer_from(
+    local: &Path,
+    env: &mut BTreeMap<OsString, OsString>,
+    policy: &SandboxPolicy,
+) -> Nested {
+    grant(&installs(local), env, policy)
+}
+
+/// The Python [`offer`] puts on `PATH`.
+#[cfg(test)]
+pub(super) fn newest() -> Option<PathBuf> {
+    installs(&local()?).into_iter().next()
 }
 
 /// The installs under `local`, newest first, as canonical paths. Only real folders: one
@@ -92,29 +120,49 @@ fn version(name: &str) -> Option<(u32, u8)> {
     Some((minor.parse().ok()?, build))
 }
 
-/// Adds `installs` (newest first) to what `policy` lets the command read, and the first one,
-/// with its scripts (`pip`), to the end of `PATH`.
-fn grant(installs: &[PathBuf], env: &mut BTreeMap<OsString, OsString>, policy: &mut SandboxPolicy) {
-    let Some(newest) = installs.first() else {
-        return;
-    };
+/// The grants for `installs` (newest first), with the first usable one added to the end of
+/// `PATH`. Not its `Scripts`: where the user's `PATH` has another Python, `pip` would then
+/// install packages for this one. `python -m pip` always matches.
+fn grant(
+    installs: &[PathBuf],
+    env: &mut BTreeMap<OsString, OsString>,
+    policy: &SandboxPolicy,
+) -> Nested {
+    let mut nested = Nested::default();
+    let mut newest = None;
     for install in installs {
-        // Inside a read-write grant, a read-only one would take the user's grant back.
-        let writable = |w: &PathBuf| plain(install).starts_with(plain(w));
-        if !policy.read_write.iter().any(writable) {
-            policy.read.push(install.clone());
+        let folder = plain(install);
+        let within = |p: &PathBuf| folder.starts_with(plain(p));
+        // In a folder the user granted, theirs is the grant that counts: a read-only one
+        // here would take write access back.
+        if !policy.read.iter().chain(&policy.read_write).any(within) {
+            // The app's own data: never opened up from here.
+            let overlaps = |p: &PathBuf| within(p) || plain(p).starts_with(&folder);
+            if policy.deny.iter().any(overlaps) {
+                continue;
+            }
+            let settings = install.join("pip.ini");
+            match std::fs::symlink_metadata(&settings) {
+                Ok(m) if m.is_file() => nested.deny.push(settings),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // A link, or it can't be told: not certain to stay unreadable.
+                _ => continue,
+            }
+            nested.read.push(install.clone());
+        }
+        newest.get_or_insert(folder);
+    }
+    if let Some(newest) = newest {
+        // Fails only for a path with a quote in it, which Windows doesn't allow.
+        if let Ok(added) = std::env::join_paths([newest]) {
+            let path = env.entry("PATH".into()).or_default();
+            if !path.is_empty() {
+                path.push(OsStr::new(";"));
+            }
+            path.push(added);
         }
     }
-    let newest = plain(newest);
-    // Fails only for a path with a quote in it, which Windows doesn't allow.
-    let Ok(added) = std::env::join_paths([newest.join("Scripts"), newest]) else {
-        return;
-    };
-    let path = env.entry("PATH".into()).or_default();
-    if !path.is_empty() {
-        path.push(OsStr::new(";"));
-    }
-    path.push(added);
+    nested
 }
 
 #[cfg(test)]
@@ -155,12 +203,17 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
     }
 
-    fn policy(read_write: &[PathBuf]) -> SandboxPolicy {
+    /// A run in the data root `C:\og` with one granted folder.
+    fn policy(folder: &Path, writable: bool) -> SandboxPolicy {
         SandboxPolicy::for_run(
-            Path::new(r"C:\ws"),
-            read_write.iter().map(|p| (p.clone(), true)),
-            vec![],
+            Path::new(r"C:\og\ws"),
+            [(folder.to_path_buf(), writable)],
+            vec![r"C:\og".into()],
         )
+    }
+
+    fn path_of(env: &BTreeMap<OsString, OsString>) -> Option<&str> {
+        env.get(OsStr::new("PATH"))?.to_str()
     }
 
     #[test]
@@ -214,42 +267,68 @@ mod tests {
     }
 
     #[test]
-    fn installs_are_read_only_and_the_newest_ends_the_path() {
+    fn installs_are_granted_and_the_newest_ends_the_path() {
+        let policy = policy(Path::new(r"D:\proj"), true);
         let (new, old) = (
             PathBuf::from(r"\\?\C:\u\Python312"),
             PathBuf::from(r"C:\u\Python39"),
         );
-        let mut env = BTreeMap::from([("PATH".into(), r"C:\Windows;C:\Tools".into())]);
-        let mut p = policy(&[]);
-        let before = p.clone();
-        grant(&[], &mut env, &mut p);
-        assert_eq!((&p, env.len()), (&before, 1));
-        assert_eq!(env[OsStr::new("PATH")], r"C:\Windows;C:\Tools");
+        let start = r"C:\Windows;C:\Tools";
+        let mut env = BTreeMap::from([("PATH".into(), start.into())]);
+        assert_eq!(grant(&[], &mut env, &policy), Nested::default());
+        assert_eq!(path_of(&env), Some(start));
 
-        grant(&[new.clone(), old.clone()], &mut env, &mut p);
-        assert_eq!(p.read, [new.clone(), old]);
-        assert_eq!(p.read_write, before.read_write);
-        assert_eq!(
-            env[OsStr::new("PATH")],
-            r"C:\Windows;C:\Tools;C:\u\Python312\Scripts;C:\u\Python312"
-        );
+        let nested = grant(&[new.clone(), old.clone()], &mut env, &policy);
+        assert_eq!(nested.read, [new.clone(), old]);
+        assert!(nested.deny.is_empty());
+        assert_eq!(path_of(&env), Some(r"C:\Windows;C:\Tools;C:\u\Python312"));
 
         // No `PATH` to add to.
         let mut env = BTreeMap::new();
-        grant(&[new], &mut env, &mut policy(&[]));
-        assert_eq!(
-            env[OsStr::new("PATH")],
-            r"C:\u\Python312\Scripts;C:\u\Python312"
-        );
+        grant(&[new], &mut env, &policy);
+        assert_eq!(path_of(&env), Some(r"C:\u\Python312"));
     }
 
     #[test]
-    fn an_install_in_a_read_write_folder_stays_writable() {
-        let install = PathBuf::from(r"C:\u\Python312");
+    fn an_install_in_a_folder_the_user_granted_keeps_that_grant() {
+        for writable in [true, false] {
+            let mut env = BTreeMap::new();
+            let policy = policy(Path::new(r"\\?\C:\u"), writable);
+            let nested = grant(&[r"C:\u\Python312".into()], &mut env, &policy);
+            assert_eq!(nested, Nested::default());
+            assert_eq!(path_of(&env), Some(r"C:\u\Python312"));
+        }
+    }
+
+    #[test]
+    fn an_install_that_overlaps_the_apps_data_isnt_offered() {
+        let policy = policy(Path::new(r"D:\proj"), false);
+        for install in [r"C:\og\Python312", r"C:\"] {
+            let mut env = BTreeMap::new();
+            let nested = grant(&[install.into()], &mut env, &policy);
+            assert_eq!((nested, path_of(&env)), (Nested::default(), None));
+        }
+    }
+
+    #[test]
+    fn pips_settings_stay_unreadable() {
+        let local = Local::new();
+        let policy = policy(Path::new(r"D:\proj"), false);
+        let old = local.install(r"Programs\Python\Python39");
+        let new = local.install(r"Programs\Python\Python312");
+        std::fs::write(new.join("pip.ini"), "[global]").unwrap();
         let mut env = BTreeMap::new();
-        let mut p = policy(&[r"\\?\C:\u".into()]);
-        grant(&[install], &mut env, &mut p);
-        assert!(p.read.is_empty(), "{:?}", p.read);
-        assert!(!env.is_empty(), "still on PATH");
+        let nested = offer_from(&local.0, &mut env, &policy);
+        assert_eq!(nested.read, [new.clone(), old.clone()]);
+        assert_eq!(nested.deny, [new.join("pip.ini")]);
+        assert_eq!(path_of(&env), plain(&new).to_str());
+
+        // Not a file that can be denied for sure: another version is used.
+        std::fs::remove_file(new.join("pip.ini")).unwrap();
+        junction(&new.join("pip.ini"), &old);
+        let mut env = BTreeMap::new();
+        let nested = offer_from(&local.0, &mut env, &policy);
+        assert_eq!((nested.read, nested.deny), (vec![old.clone()], vec![]));
+        assert_eq!(path_of(&env), plain(&old).to_str());
     }
 }

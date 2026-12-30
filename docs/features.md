@@ -952,9 +952,9 @@ everything" and allow only:
 
 | | Allowed |
 |---|---|
-| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted; the app's [git settings for commands](#commands) |
+| Read | Windows itself; `Program Files`, `Program Files (x86)` and `ProgramData`; the workspace; the folders you granted; a Python from python.org installed only for you, with its packages (see *Python on Windows* below); the app's [git settings for commands](#commands) |
 | Write | The workspace (including its private `.home` and `.tmp`) and the folders you granted read-write — in those, except the configuration and hooks of the git repositories found there (see below) |
-| Never | Your home folder, other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
+| Never | Your home folder (except that Python), other folders and drives, the app's data folder (other chats' workspaces, the database, settings), except this chat's own workspace and the commands' git settings inside it |
 | Network | Nothing until you turn on **Allow network for commands** (see below). Then only the command's own proxy, which reaches the domains you allow (see [Network for commands](#network-for-commands)); no other internet, no local servers (`localhost` included, except through the proxy), no devices on your network. Name lookups (DNS) work, and devices on a private network can connect to a server the command starts if Windows Firewall allows its program (see below) |
 | Other | No clipboard, no typing or clicking into other windows |
 
@@ -1020,18 +1020,22 @@ allowed. A command takes about half a second longer to start than unsandboxed.
 |---|---|
 | python.org installer, for all users (`Program Files`) | Works |
 | python.org installer, only for you (`AppData\Local\Programs\Python\Python3…`) | Works, as `python` |
-| Python install manager (`AppData\Local\Python\pythoncore-3…`) | Works, as `python` |
-| Microsoft Store | Doesn't run: Windows won't start Store apps in this sandbox |
+| Installed by the Python install manager, from python.org or the Microsoft Store (`AppData\Local\Python\pythoncore-3…`) | Works, as `python`; the manager's own commands (`py`, `pymanager`) don't |
+| The older Python packages in the Microsoft Store (*Python 3.13* and the like) | Doesn't run: Windows won't start packaged apps in this sandbox |
 | Others in your own folders (uv, pyenv, Conda) | Not found; grant the folder read-only and run its `python.exe` by its full path |
 
 Before each command the app looks for the ones installed only for you, so one you just
 installed works without a restart. A Python your `PATH` leads to first is still the one used;
-otherwise `python` is the newest found. The `py` launcher and the install manager's own
-commands aren't available, and free-threaded builds aren't offered. Commands can read those
-Python folders (the packages installed there, and a `pip.ini` if you keep one in it) but not
-change them: `pip install` puts packages in the workspace's `.home` instead, or use a virtual
-environment (`python -m venv`). Output shows these folders as `[Python]`. If a command finds no
-Python, the model is told why and how you can install one.
+otherwise `python` is the newest found (free-threaded builds aren't offered). Commands can
+read all of those installs, because a virtual environment needs the one it was made with, but
+not change them, and nothing else in `AppData` becomes visible, not even names. The packages
+in an install are readable; its `pip.ini` isn't, as it can hold a package index's password, so
+commands' pip doesn't use the settings in it. `python -m pip install` puts packages in the
+workspace's `.home`, or use a virtual environment (`python -m venv`); plain `pip` may be
+missing or belong to another Python. Output shows these folders as `[Python]`. If a command
+finds no Python, the model is told what works here and how you can install one. When the
+sandbox is first checked, the app also tests that a folder can be opened up inside a hidden
+one this way; if not, a Python installed only for you isn't offered, and that is logged.
 
 What the Windows sandbox can't hide: a command can read (not change) the whole registry,
 your own part of it (`HKEY_CURRENT_USER`) included, and everything in `ProgramData`. Both can
@@ -1043,9 +1047,7 @@ list folder and file names — not contents — on the drives of the workspace a
 folders. In your home folder and the app's data folder it sees only the names of the
 folders along the way to the workspace and granted folders (your home folder's top-level
 folders, OneDrive included, for instance, but nothing inside them; a link such as a junction
-is hidden only as well as the folder it points to). With a Python installed only for you, that
-includes the names in `AppData\Local` and its `Programs` folder, which show some of the
-programs you use. About 500 folders are hidden at most,
+is hidden only as well as the folder it points to). About 500 folders are hidden at most,
 those in your home folder and the app's data folder first: past that (with very many chats,
 or a granted folder that sits beside hundreds of others) the names in the rest become
 listable.

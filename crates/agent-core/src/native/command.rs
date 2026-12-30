@@ -495,13 +495,14 @@ pub(crate) enum NetworkUse<'a> {
 }
 
 /// What to do about a Python command Windows didn't find (#147), as a note; else empty. The
-/// sandbox offers a python.org Python by the name `python` only, and can't start one from
-/// the Microsoft Store, whose alias it hides: the error alone reads as if none were
+/// sandbox offers a python.org Python by the name `python` only, and can't start one that is
+/// a Microsoft Store package, whose alias it hides: the error alone reads as if none were
 /// installed, or as if the model should look for it.
 #[cfg(any(windows, test))]
 fn python_note(output: &str) -> &'static str {
     let output = output.to_ascii_lowercase();
-    // PowerShell's error record, whose category line isn't translated, and cmd's message.
+    // PowerShell's error record, whose category line isn't translated, and cmd's message,
+    // which is: under `cmd /c` on a Windows in another language there's no note.
     let missing = |name: &str| {
         [name.to_owned(), format!("{name}.exe")].iter().any(|n| {
             output.contains(&format!("objectnotfound: ({n}:string)"))
@@ -509,11 +510,11 @@ fn python_note(output: &str) -> &'static str {
         })
     };
     if missing("python") {
-        "\n[Commands here have no Python: none from python.org was found, and one from the \
-         Microsoft Store can't run in the sandbox. Don't look for it elsewhere. If the task \
-         needs Python, ask the user to install it themselves, for example with `winget install \
-         --id Python.Python.3.14 --scope user`; the next command can then use it, without a \
-         restart.]"
+        "\n[This command found no Python. Commands here can use one from python.org, installed \
+         for this user or for everyone, but not the one packaged in the Microsoft Store, and \
+         looking for it elsewhere won't help. If the task needs Python, ask the user to install \
+         it themselves, for example with `winget install --id Python.Python.3.14 --scope \
+         user`; the next command can then use it, without a restart.]"
     } else if ["py", "python3", "pip", "pip3"].into_iter().any(missing) {
         "\n[Only `python` is sure to work here: use it instead of `py` or `python3`, and \
          `python -m pip` instead of `pip`.]"
