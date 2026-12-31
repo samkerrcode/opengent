@@ -647,7 +647,12 @@ fn run_command(
     let report = proxy.map(|p| runtime.block_on(p.stop()));
     // The model is never told where the workspace and granted folders are on disk.
     let scrub = inner.scrub(roots);
-    let ran = ran.map_err(|e| scrub.apply(&e))?;
+    let mut ran = ran.map_err(|e| scrub.apply(&e))?;
+    if ran.enforced {
+        let python = || sandbox.python(Some(&policy));
+        let note = command::python_version_note(&ran.outcome.output, python);
+        ran.outcome.notes.extend(note);
+    }
     let network = match &report {
         Some(report) => NetworkUse::Proxied(report),
         None if wanted && !network => NetworkUse::Unavailable,

@@ -23,7 +23,7 @@ const status = (network: boolean, network_pending: boolean): NativeToolsStatus =
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "test", enforced: true, failed: false, reason: null, network, network_pending, network_resolves_names: false },
+  sandbox: { backend: "test", enforced: true, failed: false, reason: null, network, network_pending, network_resolves_names: false, python: null },
   commands_allowed: true,
   tools: [],
 });
@@ -115,5 +115,16 @@ describe("the network check in Settings", () => {
     expect(alert()).toBeUndefined();
     expect(retry()).toBeUndefined();
     expect(select().disabled).toBe(true);
+  });
+
+  it("shows the Python commands get only where the sandbox decides it", async () => {
+    checkNetwork.mockResolvedValue(status(true, false));
+    await open();
+    expect(document.body.textContent).not.toContain("get as python");
+    const shown = status(true, false);
+    shown.sandbox.python = { found: true, minor: 9, on_path: false, store_minor: 12 };
+    nativeStore.status = shown;
+    await settle();
+    expect(document.body.textContent).toContain("Your Python 3.12 is from the Microsoft Store");
   });
 });

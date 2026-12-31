@@ -209,6 +209,12 @@ pub trait SandboxBackend: Send + Sync {
     fn network_resolves_names(&self) -> bool {
         false
     }
+    /// The Python a command under `policy` gets as `python` (`None`: under one that grants no
+    /// folders). `None` where the backend doesn't choose one. Only called after `probe`
+    /// returned `Enforced`. Reads folders, starts nothing.
+    fn python(&self, _policy: Option<&SandboxPolicy>) -> Option<CommandPython> {
+        None
+    }
     /// Whether a killed app can leave folders behind that `sweep_homes` and `sweep_checks`
     /// remove. Without it, callers skip both, and the work of finding the homes.
     fn leaves_folders(&self) -> bool {
@@ -274,6 +280,23 @@ impl SandboxBackend for NullBackend {
     }
 }
 
+/// The Python sandboxed commands get as `python` on Windows (#308), where it can be another
+/// than the user's own: one packaged in the Microsoft Store can't run in the sandbox. Versions
+/// are the `N` of Python 3.N.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct CommandPython {
+    /// Commands get one.
+    pub found: bool,
+    /// Its version, if its folder's name tells.
+    pub minor: Option<u32>,
+    /// The user's `PATH` leads to it, so installing a newer one doesn't replace it.
+    pub on_path: bool,
+    /// The newest Microsoft Store Python, if it's newer than the one commands get, or they
+    /// get none.
+    pub store_minor: Option<u32>,
+}
+
 /// What Settings and the Tools menu show about command sandboxing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
@@ -300,6 +323,8 @@ pub struct SandboxStatus {
     /// (Windows), so network is used only once the user allows that
     /// (`NativeToolsSettings::allow_name_lookups`).
     pub network_resolves_names: bool,
+    /// The Python commands get, where the sandbox decides that (Windows, when enforced).
+    pub python: Option<CommandPython>,
 }
 
 /// A finished command and whether it ran confined.
@@ -498,7 +523,15 @@ impl Sandbox {
             network,
             network_pending,
             network_resolves_names: (network || network_pending) && self.network_resolves_names(),
+            python: self.python(None),
         }
+    }
+
+    /// See [`SandboxBackend::python`]. `None` when commands aren't confined.
+    pub fn python(&self, policy: Option<&SandboxPolicy>) -> Option<CommandPython> {
+        self.enforced()
+            .then(|| self.backend.python(policy))
+            .flatten()
     }
 
     /// The launch path every command takes. An enforcing backend confines `launch`; on a

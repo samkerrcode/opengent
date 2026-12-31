@@ -111,7 +111,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `Nested` grants, not policy ones: `AppData` stays denied whole, so no name in it shows and none of `MAX_HIDDEN` is
   used, and `pip.ini` is denied. The guard check also proves nested grants hold (`Support::nested`), else none is made.
   A missing Python is explained in the command's result (`command::python_note`), not the prompt, which can't change
-  during a chat. Its live test takes another install through `OPENGENT_TEST_LOCAL_APPDATA`. The relay is created in its
+  during a chat, and so is a package that needs a newer one (`command::python_version_note`, #308). Which Python
+  commands get (`Sandbox::python` → `python::used`, also in `SandboxStatus` for Settings) goes through the same
+  `offer` and `PATH` as a command; Store Pythons are known only by their `python3.N.exe` alias names. Its live test takes another install through `OPENGENT_TEST_LOCAL_APPDATA`. The relay is created in its
   kill-on-close job, never assigned to it afterwards).
   Otherwise `NullBackend` from `Sandbox::platform`. No `crate::` deps, so it builds without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
   (the app's `set_unsandboxed_commands` after a native dialog), never `update`.

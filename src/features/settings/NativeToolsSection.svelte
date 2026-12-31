@@ -19,6 +19,7 @@
     NATIVE_SERVER_ID,
     policyFallback,
     networkState,
+    pythonRow,
     RUN_COMMAND,
     withToolPolicy,
   } from "$features/native/native";
@@ -156,6 +157,12 @@
     >
       <span class="state" class:on={sandbox.enforced}>{sandbox.enforced ? "On" : sandbox.failed ? "Check failed" : "Unavailable"}</span>
     </SettingRow>
+    {#if sandbox.python}
+      {@const python = pythonRow(sandbox.python)}
+      <SettingRow label="Python" description={python.description}>
+        <span class="state" class:on={python.ok}>{python.state}</span>
+      </SettingRow>
+    {/if}
     {#if !sandbox.enforced && !sandbox.failed}
       <SettingRow
         label="Run commands without a sandbox"

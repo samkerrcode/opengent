@@ -15,6 +15,7 @@ import {
   nativeView,
   NATIVE_SERVER_ID,
   networkState,
+  pythonRow,
   policyFallback,
   stricter,
   unsandboxedCall,
@@ -29,7 +30,7 @@ const status: NativeToolsStatus = {
   name: "Native tools",
   workspaces_dir: "/tmp/w",
   max_folders: 16,
-  sandbox: { backend: "none", enforced: false, failed: false, reason: "this build has no macOS sandbox backend yet", network: false, network_pending: false, network_resolves_names: false },
+  sandbox: { backend: "none", enforced: false, failed: false, reason: "this build has no macOS sandbox backend yet", network: false, network_pending: false, network_resolves_names: false, python: null },
   commands_allowed: false,
   tools: [
     { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
@@ -149,7 +150,7 @@ describe("search_files", () => {
   it("badges command calls only while no sandbox enforces them", () => {
     const call = { name: "run_command", tool: "run_command", server: "Native tools" };
     expect(unsandboxedCall(call, status)).toBe(true);
-    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, failed: false, reason: null, network: true, network_pending: false, network_resolves_names: false } })).toBe(false);
+    expect(unsandboxedCall(call, { ...status, sandbox: { backend: "seatbelt", enforced: true, failed: false, reason: null, network: true, network_pending: false, network_resolves_names: false, python: null } })).toBe(false);
     // A sandbox that failed its check runs no commands at all: nothing runs unsandboxed.
     const failed = { ...status, sandbox: { ...status.sandbox, backend: "mxc", failed: true, reason: "a test command timed out" } };
     expect(unsandboxedCall(call, failed)).toBe(false);
@@ -189,7 +190,7 @@ describe("writtenPath", () => {
 
 describe("network", () => {
   const sandbox = (enforced: boolean, network: boolean, network_resolves_names = false, failed = false, network_pending = false) => ({
-    sandbox: { backend: "test", enforced, failed, reason: null, network, network_pending, network_resolves_names },
+    sandbox: { backend: "test", enforced, failed, reason: null, network, network_pending, network_resolves_names, python: null },
   });
   const settings = (network: CommandNetwork, allow_name_lookups = false) => ({ network, allow_name_lookups });
 
@@ -228,5 +229,34 @@ describe("network", () => {
     expect(localEntry("127.0.0.1:5432")).toBe("127.0.0.1:5432");
     expect(isLocalEntry("localhost:5432")).toBe(true);
     expect(isLocalEntry("example.com:5432")).toBe(false);
+  });
+});
+
+describe("the Python commands get", () => {
+  const python = (minor: number | null, store_minor: number | null, on_path = false) => ({ found: true, minor, on_path, store_minor });
+
+  it("is only named when it isn't older than the Store's", () => {
+    const row = pythonRow(python(12, null));
+    expect(row).toMatchObject({ state: "3.12", ok: true });
+    expect(row.description).not.toContain("winget");
+    expect(pythonRow(python(null, null, true))).toMatchObject({ state: "Found", ok: true });
+  });
+
+  it("comes with a warning when the user's Store Python is newer", () => {
+    const row = pythonRow(python(9, 12));
+    expect(row).toMatchObject({ state: "3.9", ok: false });
+    expect(row.description).toContain("Your Python 3.12 is from the Microsoft Store");
+    expect(row.description).toContain("Python.Python.3.12 --scope user");
+    expect(row.description).not.toContain("PATH");
+    expect(pythonRow(python(9, 12, true)).description).toContain("first on your PATH");
+  });
+
+  it("can be missing, with or without a Store one", () => {
+    const none = { found: false, minor: null, on_path: false };
+    const row = pythonRow({ ...none, store_minor: null });
+    expect(row).toMatchObject({ state: "None found", ok: false });
+    expect(row.description).not.toContain("Store");
+    expect(row.description).toContain("Python.Python.3.14");
+    expect(pythonRow({ ...none, store_minor: 12 }).description).toContain("commands have none");
   });
 });

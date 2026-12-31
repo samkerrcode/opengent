@@ -17,7 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{plain, Nested, SandboxPolicy};
+use super::{plain, CommandPython, Nested, Network, SandboxPolicy, SYSTEM_READ};
 
 /// Under the user's local `AppData`: where the full installer (up to Python 3.15) and the
 /// Python install manager put each version's folder.
@@ -55,6 +55,107 @@ pub(super) fn offer_from(
     policy: &SandboxPolicy,
 ) -> Nested {
     grant(&installs(local), env, policy)
+}
+
+/// The Python a command under `policy` gets as `python`; `nested` as for [`offer`], which
+/// isn't used without it.
+pub(super) fn used(policy: Option<&SandboxPolicy>, nested: bool) -> CommandPython {
+    let var = |name: &str| std::env::var_os(name);
+    let system = SYSTEM_READ.iter().chain(&["SystemRoot"]);
+    let system: Vec<PathBuf> = system.filter_map(|n| var(n)).map(PathBuf::from).collect();
+    let none = SandboxPolicy {
+        read: Vec::new(),
+        read_write: Vec::new(),
+        deny: Vec::new(),
+        guard_repos: Vec::new(),
+        network: Network::Blocked,
+        local_ports: Vec::new(),
+    };
+    let local = local();
+    used_from(
+        local.as_deref(),
+        nested,
+        var("PATH").unwrap_or_default(),
+        &system,
+        policy.unwrap_or(&none),
+    )
+}
+
+/// [`used`] with `local` as the local `AppData`, the user's `PATH` and the program folders
+/// every command can read.
+fn used_from(
+    local: Option<&Path>,
+    nested: bool,
+    path: OsString,
+    system: &[PathBuf],
+    policy: &SandboxPolicy,
+) -> CommandPython {
+    // An empty `PATH` splits into one empty entry, but `offer` adds no separator to it.
+    let own = if path.is_empty() {
+        0
+    } else {
+        std::env::split_paths(&path).count()
+    };
+    // What a command gets: the same grants, and the same `PATH`.
+    let mut env = BTreeMap::from([(OsString::from("PATH"), path)]);
+    let granted = match local {
+        Some(local) if nested => offer_from(local, &mut env, policy),
+        _ => Nested::default(),
+    };
+    let readable: Vec<PathBuf> = system
+        .iter()
+        .chain(&policy.read)
+        .chain(&policy.read_write)
+        .chain(&granted.read)
+        .map(|p| lower(p))
+        .collect();
+    let path = env.remove(OsStr::new("PATH")).unwrap_or_default();
+    // Entries a command can't read are passed over, as Windows does, and not even looked at.
+    let first = std::env::split_paths(&path).enumerate().find(|(_, dir)| {
+        let entry = lower(dir);
+        readable.iter().any(|r| entry.starts_with(r))
+            && ["python.exe", "python.bat", "python.cmd"]
+                .iter()
+                .any(|name| dir.join(name).is_file())
+    });
+    let minor = first
+        .as_ref()
+        .and_then(|(_, dir)| version(dir.file_name()?.to_str()?))
+        .map(|(minor, _)| minor);
+    let store = local.and_then(store);
+    CommandPython {
+        found: first.is_some(),
+        minor,
+        on_path: first.as_ref().is_some_and(|(at, _)| *at < own),
+        store_minor: match (&first, minor) {
+            (None, _) => store,
+            (Some(_), Some(minor)) => store.filter(|s| *s > minor),
+            // Not known to be older.
+            (Some(_), None) => None,
+        },
+    }
+}
+
+/// A path for comparing, whatever its ASCII case and form.
+fn lower(path: &Path) -> PathBuf {
+    let mut path = plain(path).into_os_string();
+    path.make_ascii_lowercase();
+    path.into()
+}
+
+/// The minor version of the newest Python 3 packaged in the Microsoft Store that this user
+/// has, by the `python3.N.exe` alias Windows makes for each. (`python.exe` alone is there
+/// without any: it opens the Store.) Only names are read: the aliases can't be opened.
+fn store(local: &Path) -> Option<u32> {
+    let aliases = std::fs::read_dir(local.join(r"Microsoft\WindowsApps")).ok()?;
+    aliases
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_ascii_lowercase();
+            let minor = name.strip_prefix("python3.")?.strip_suffix(".exe")?;
+            minor.parse().ok()
+        })
+        .max()
 }
 
 /// The Python [`offer`] puts on `PATH`.
@@ -308,6 +409,76 @@ mod tests {
             let nested = grant(&[install.into()], &mut env, &policy);
             assert_eq!((nested, path_of(&env)), (Nested::default(), None));
         }
+    }
+
+    #[test]
+    fn the_python_commands_get_is_told_from_the_users_own() {
+        let local = Local::new();
+        let none = policy(Path::new(r"D:\proj"), false);
+        let files = local.0.join("Program Files");
+        let system = [files.clone()];
+        let used = |path: &str, nested: bool| {
+            used_from(Some(&local.0), nested, path.into(), &system, &none)
+        };
+        let python = |minor, on_path, store_minor| CommandPython {
+            found: true,
+            minor: Some(minor),
+            on_path,
+            store_minor,
+        };
+        assert_eq!(used("", true), CommandPython::default());
+
+        // Without a package, the alias that opens the Store is there alone.
+        let aliases = local.0.join(r"Microsoft\WindowsApps");
+        std::fs::create_dir_all(&aliases).unwrap();
+        let alias = |name: &str| std::fs::write(aliases.join(name), "").unwrap();
+        alias("python.exe");
+        alias("python3.exe");
+        let hidden = plain(&aliases).display().to_string();
+        assert_eq!(used(&hidden, true), CommandPython::default());
+        alias("python3.9.exe");
+        alias("python3.12.exe");
+        alias("pythonw3.13.exe");
+        let only_store = CommandPython {
+            store_minor: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(used(&hidden, true), only_store);
+
+        // An older one from python.org is what commands get; the Store's is hidden, though
+        // the user's `PATH` leads to it.
+        let old = local.install(r"Programs\Python\Python39");
+        assert_eq!(used(&hidden, true), python(9, false, Some(12)));
+        assert_eq!(used("", true), python(9, false, Some(12)));
+        assert_eq!(used(&hidden, false), only_store);
+
+        // On the user's `PATH`, it stays the one when a newer one is installed.
+        let new = local.install(r"Programs\Python\Python312");
+        assert_eq!(used(&hidden, true), python(12, false, None));
+        let on_path = plain(&old).display().to_string().to_uppercase();
+        let on_path = format!("{hidden};{on_path}");
+        assert_eq!(used(&on_path, true), python(9, true, Some(12)));
+
+        // One for all users, and one whose folder doesn't tell its version.
+        let all = local.install(r"Program Files\Python311");
+        let all = plain(&all).display().to_string();
+        assert_eq!(used(&all, true), python(11, true, Some(12)));
+        let other = files.join("Tools");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("python.bat"), "").unwrap();
+        let other = plain(&other).display().to_string();
+        let unknown = used(&format!("{other};{all}"), true);
+        assert!(unknown.found && unknown.on_path, "{unknown:?}");
+        assert_eq!((unknown.minor, unknown.store_minor), (None, None));
+
+        // In a folder granted to the run.
+        let mine = local.install(r"mine\Python310");
+        let granted = policy(mine.parent().unwrap(), false);
+        let path: OsString = plain(&mine).into();
+        let run = |policy| used_from(Some(&local.0), true, path.clone(), &system, policy);
+        assert_eq!(run(&granted), python(10, true, Some(12)));
+        assert_eq!(run(&none), python(12, false, None));
+        drop(new);
     }
 
     #[test]

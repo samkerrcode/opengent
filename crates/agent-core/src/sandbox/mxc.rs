@@ -71,8 +71,8 @@ mod spare;
 
 use super::exec::plain;
 use super::{
-    proxy_env, shell_launch, CommandId, Confined, Launch, Network, Output, Probe, SandboxBackend,
-    SandboxPolicy, ShellDirs, Started,
+    proxy_env, shell_launch, CommandId, CommandPython, Confined, Launch, Network, Output, Probe,
+    SandboxBackend, SandboxPolicy, ShellDirs, Started,
 };
 pub(crate) use python::homes as python_homes;
 use relay::Relay;
@@ -154,6 +154,10 @@ impl SandboxBackend for Mxc {
     /// The identity-scoped proxy mode comes with Windows' DNS client (see the module doc).
     fn network_resolves_names(&self) -> bool {
         true
+    }
+
+    fn python(&self, policy: Option<&SandboxPolicy>) -> Option<CommandPython> {
+        Some(python::used(policy, host().ok()?.nested))
     }
 
     fn leaves_folders(&self) -> bool {
@@ -2730,6 +2734,24 @@ mod tests {
             .await;
             assert_ne!(exit, Exit::Code(0), "{}: {out}", folder.display());
         }
+    }
+
+    /// What Settings and the model are told (#308), on this computer's own `PATH`.
+    #[tokio::test]
+    #[ignore = "needs Windows 11 24H2 or later, and a python.org Python installed for the user"]
+    async fn live_the_python_commands_get_is_the_one_reported() {
+        let told = python::used(None, true);
+        let minor = told.minor.expect("this computer can't run this test");
+        let h = Host::in_home();
+        let (exit, out) = h
+            .run_on_path("python --version", std::env::var_os("PATH").unwrap())
+            .await;
+        assert_eq!(exit, Exit::Code(0), "{out}");
+        assert!(
+            out.contains(&format!("Python 3.{minor}.")),
+            "{told:?}: {out}"
+        );
+        println!("{told:?}: {out}");
     }
 
     #[tokio::test]

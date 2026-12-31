@@ -2,6 +2,7 @@
 // enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
 import type {
   CommandNetwork,
+  CommandPython,
   NativeToolsSettings,
   NativeToolsStatus,
   ScopedServerView,
@@ -9,6 +10,7 @@ import type {
   ToolInfo,
   ToolPolicy,
 } from "$lib/ipc/commands";
+import { product } from "$lib/generated/product";
 
 /** Reserved server id of the built-in tools in chat overrides and agent access. */
 export const NATIVE_SERVER_ID = "builtin:native";
@@ -92,6 +94,25 @@ export function networkState(
   if (status.sandbox.network_resolves_names && !native.allow_name_lookups) return "lookups";
   if (native.network !== "off" && status.sandbox.network_pending) return "pending";
   return native.network;
+}
+
+/** The Python 3.N suggested to someone who needs one. Mirrors `command::SUGGESTED_PYTHON`. */
+const SUGGESTED_PYTHON = 14;
+
+/** Settings' Python row: the Python sandboxed commands get, and what to do when it's older
+ * than the user's Microsoft Store one (which can't run in the sandbox) or there's none. */
+export function pythonRow(python: CommandPython): { state: string; ok: boolean; description: string } {
+  const { found, minor, on_path, store_minor: store } = python;
+  const state = !found ? "None found" : minor === null ? "Found" : `3.${minor}`;
+  const ok = found && store === null;
+  if (ok) return { state, ok, description: "The Python commands get as python." };
+  const why =
+    store === null
+      ? "Commands can use a Python from python.org, installed for you or for everyone."
+      : `Your Python 3.${store} is from the Microsoft Store, which can't run in the sandbox, so commands ${found ? "use this older one" : "have none"}.`;
+  const install = `To give them ${found ? "a newer one" : "one"}, install it from python.org, for example with: winget install --id Python.Python.3.${store ?? SUGGESTED_PYTHON} --scope user.`;
+  const then = on_path ? ` The older one comes first on your PATH: also uninstall it or put the new one ahead of it, then restart ${product.displayName}.` : "";
+  return { state, ok, description: `${why} ${install}${then}` };
 }
 
 /** A host as a question names it: the port only when it isn't HTTP's or HTTPS's (an IPv6

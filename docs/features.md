@@ -1033,9 +1033,19 @@ in an install are readable; its `pip.ini` isn't, as it can hold a package index'
 commands' pip doesn't use the settings in it. `python -m pip install` puts packages in the
 workspace's `.home`, or use a virtual environment (`python -m venv`); plain `pip` may be
 missing or belong to another Python. Output shows these folders as `[Python]`. If a command
-finds no Python, the model is told what works here and how you can install one. When the
-sandbox is first checked, the app also tests that a folder can be opened up inside a hidden
-one this way; if not, a Python installed only for you isn't offered, and that is logged.
+finds no Python, the model is told what works here and how you can install one.
+
+If your own Python is from the Microsoft Store and you also have an older one from python.org,
+commands use the older one. *Settings → Native tools → Commands → Python* shows the version
+commands get, and warns when your Store Python is newer. If pip leaves out a package because
+it needs a newer Python than commands have, the model is told so and how you can install one,
+for example with `winget install --id Python.Python.3.12 --scope user`. If the older one is on
+your `PATH`, also uninstall it or put the new one ahead of it, then restart the app. The
+version is read from the folder's name, so it isn't known for a Python in a folder of another
+name; then there's no warning.
+
+When the sandbox is first checked, the app also tests that a folder can be opened up inside a
+hidden one this way; if not, a Python installed only for you isn't offered, and that is logged.
 
 What the Windows sandbox can't hide: a command can read (not change) the whole registry,
 your own part of it (`HKEY_CURRENT_USER`) included, and everything in `ProgramData`. Both can

@@ -13,7 +13,9 @@ use super::paths::{Access, PathResult, Root, Roots};
 use super::{git, workspace};
 use crate::domain::ToolAccess;
 use crate::sandbox::proxy::{Refusal, Report};
-use crate::sandbox::{shell_launch, Exit, Launch, Limits, Ran, SandboxPolicy, ShellDirs};
+use crate::sandbox::{
+    shell_launch, CommandPython, Exit, Launch, Limits, Ran, SandboxPolicy, ShellDirs,
+};
 pub(crate) use crate::settings::RUN_COMMAND;
 
 pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -494,6 +496,10 @@ pub(crate) enum NetworkUse<'a> {
     Unavailable,
 }
 
+/// The Python 3.N suggested to a user who needs one, unless a newer one is needed. Also in
+/// [`python_note`] and the UI's `SUGGESTED_PYTHON`.
+const SUGGESTED_PYTHON: u32 = 14;
+
 /// What to do about a Python command Windows didn't find (#147), as a note; else empty. The
 /// sandbox offers a python.org Python by the name `python` only, and can't start one that is
 /// a Microsoft Store package, whose alias it hides: the error alone reads as if none were
@@ -521,6 +527,89 @@ fn python_note(output: &str) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The lowest Python 3.N above `used` that pip said a version of a package needs, when that is
+/// why it left the version out. `None` when only an older Python would do.
+fn python_needed(output: &str, used: u32) -> Option<u32> {
+    let output = output.to_ascii_lowercase();
+    // `ERROR: Ignored the following versions that require a different python version: 0.2.0
+    // Requires-Python >=3.11; 0.3.0 Requires-Python >=3.12`, on one line unless PowerShell
+    // wrapped it.
+    let ignored = output
+        .split("require a different python version:")
+        .skip(1)
+        .flat_map(|rest| {
+            let list = rest.split("error:").next().unwrap_or_default();
+            list.split("requires-python").skip(1)
+        });
+    // `ERROR: Package 'x' requires a different Python: 3.9.0 not in '>=3.11'`.
+    let refused = output
+        .split("requires a different python:")
+        .skip(1)
+        .filter_map(|rest| rest.lines().next()?.split_once("not in"))
+        .map(|(_, spec)| spec);
+    ignored
+        .chain(refused)
+        .filter_map(|spec| {
+            let spec = spec.split(';').next().unwrap_or_default();
+            spec.split(',').filter_map(lower_bound).max()
+        })
+        .filter(|minor| *minor > used)
+        .min()
+}
+
+/// The first Python 3.N that `clause` of a version specifier (`>=3.11`) lets through, if it
+/// sets one.
+fn lower_bound(clause: &str) -> Option<u32> {
+    let clause = clause.trim_start_matches(|c: char| c.is_whitespace() || "'\"(".contains(c));
+    let (above, version) = [(">=", 0), ("~=", 0), ("==", 0), (">", 1)]
+        .iter()
+        .find_map(|(op, above)| Some((above, clause.strip_prefix(op)?)))?;
+    let minor = version.trim_start().strip_prefix("3.")?;
+    let end = minor
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(minor.len());
+    minor[..end].parse::<u32>().ok()?.checked_add(*above)
+}
+
+/// What to do about a package that needs a newer Python than `python` gives sandboxed
+/// commands (#308), as a note. That can be older than the user's own, and pip's error reads
+/// as if this were the only one to be had. `python` is asked only when pip said so.
+pub(crate) fn python_version_note(
+    output: &str,
+    python: impl FnOnce() -> Option<CommandPython>,
+) -> Option<String> {
+    python_needed(output, 0)?;
+    let python = python()?;
+    let used = python.minor?;
+    let needed = python_needed(output, used)?;
+    let store = python.store_minor;
+    // The user's own version if it will do, so both behave alike.
+    let install = store
+        .filter(|s| *s >= needed)
+        .unwrap_or_else(|| needed.max(SUGGESTED_PYTHON));
+    let store = store.map_or_else(String::new, |s| {
+        format!(
+            " The user also has Python 3.{s} from the Microsoft Store, which can't run in this \
+             sandbox."
+        )
+    });
+    let then = if python.on_path {
+        format!(
+            "Python 3.{used} comes first on the user's PATH, so they must also uninstall it or put the \
+             new one ahead of it, and restart {}.",
+            crate::config::product().display_name
+        )
+    } else {
+        "The next command then uses it, without a restart.".to_owned()
+    };
+    Some(format!(
+        "pip left out versions that need Python 3.{needed} or later; `python` here is Python \
+         3.{used}.{store} Looking for another one won't help. If the task needs it, ask the \
+         user to install a newer one themselves, for example with `winget install --id \
+         Python.Python.3.{install} --scope user`. {then}"
+    ))
 }
 
 /// The model's view of a finished command and its `network`. A timeout is a tool error that
@@ -1059,6 +1148,90 @@ mod tests {
             ran.enforced = false;
             assert!(!format(&ran, t, None).unwrap().contains("winget"));
         }
+    }
+
+    #[test]
+    fn a_package_that_needs_a_newer_python_is_explained() {
+        let ignored = |list: &str| {
+            format!(
+                "ERROR: Ignored the following versions that require a different python version: \
+                 {list}\r\nERROR: Could not find a version that satisfies the requirement x \
+                 (from versions: none)\r\n"
+            )
+        };
+        for (output, used, want) in [
+            (ignored("0.2.0 Requires-Python >=3.11"), 9, Some(11)),
+            (ignored("0.2.0 Requires-Python >=3.11"), 11, None),
+            (
+                ignored("2 Requires-Python >=3.12; 1 Requires-Python <4,>=3.10"),
+                9,
+                Some(10),
+            ),
+            (
+                ignored("2 Requires-Python >=3.12; 1 Requires-Python <4,>=3.10"),
+                10,
+                Some(12),
+            ),
+            // Wrapped by PowerShell.
+            (ignored("0.2.0\r\nRequires-Python \r\n>=3.11"), 9, Some(11)),
+            (ignored("1 Requires-Python >3.10, !=3.12.1"), 9, Some(11)),
+            (ignored("1 Requires-Python ~=3.11"), 9, Some(11)),
+            (ignored("1 Requires-Python ==3.11.*"), 9, Some(11)),
+            // An older one is needed, or a later patch release.
+            (ignored("1.21.2 Requires-Python >=3.7,<3.11"), 12, None),
+            (ignored("1 Requires-Python <3"), 9, None),
+            (ignored("1 Requires-Python >=3.9.2"), 9, None),
+            (
+                "ERROR: Package 'x' requires a different Python: 3.9.0 not in '>=3.11'".into(),
+                9,
+                Some(11),
+            ),
+            (
+                "ERROR: No matching distribution found for x".into(),
+                9,
+                None,
+            ),
+            ("Requires-Python: >=3.11".into(), 9, None),
+        ] {
+            assert_eq!(python_needed(&output, used), want, "3.{used}: {output}");
+        }
+
+        let output = ignored("0.2.0 Requires-Python >=3.11");
+        let python = |minor, on_path, store_minor| {
+            Some(CommandPython {
+                found: true,
+                minor,
+                on_path,
+                store_minor,
+            })
+        };
+        let note = |python| python_version_note(&output, || python);
+        let store = note(python(Some(9), false, Some(12))).unwrap();
+        for part in [
+            "need Python 3.11 or later",
+            "`python` here is Python 3.9.",
+            "3.12 from the Microsoft Store",
+            "Python.Python.3.12 --scope user",
+            "without a restart",
+        ] {
+            assert!(store.contains(part), "{part}: {store}");
+        }
+        // No Store Python is named where there's none, or suggested where it's too old.
+        let plain = note(python(Some(9), false, None)).unwrap();
+        assert!(!plain.contains("Store"), "{plain}");
+        assert!(plain.contains("Python.Python.3.14 "), "{plain}");
+        let older = note(python(Some(9), false, Some(10))).unwrap();
+        assert!(older.contains("Python.Python.3.14 "), "{older}");
+        // Installing one isn't enough where the user's `PATH` has the old one.
+        let on_path = note(python(Some(9), true, None)).unwrap();
+        assert!(on_path.contains("PATH"), "{on_path}");
+        assert!(!on_path.contains("without a restart"), "{on_path}");
+
+        assert_eq!(note(python(Some(12), false, None)), None);
+        assert_eq!(note(python(None, true, None)), None);
+        assert_eq!(note(None), None);
+        // Nothing is looked up for other output.
+        assert_eq!(python_version_note("ok", || unreachable!()), None);
     }
 
     #[cfg(all(windows, feature = "native-sandbox"))]

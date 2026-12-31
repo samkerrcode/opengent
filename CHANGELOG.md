@@ -27,6 +27,9 @@ under *Unreleased*.
   only for you, without granting its folder. They can read it and its packages, but not its
   `pip.ini` or anything else in `AppData`. If a command finds no Python, the model is told how
   you can install one (#147).
+- **Commands**: on Windows, *Settings → Native tools* shows which Python commands use, and warns
+  when it's older than yours from the Microsoft Store, which can't run in the sandbox. When a
+  package needs a newer Python, the model is told how you can install one (#308).
 
 ### Changed
 

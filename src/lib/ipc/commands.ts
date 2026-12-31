@@ -59,6 +59,7 @@ import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSet
 import type { CommandNetwork } from "$lib/generated/bindings/CommandNetwork";
 import type { GitIdentity } from "$lib/generated/bindings/GitIdentity";
 import type { FoundGitIdentity } from "$lib/generated/bindings/FoundGitIdentity";
+import type { CommandPython } from "$lib/generated/bindings/CommandPython";
 import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
 import type { Artifact } from "$lib/generated/bindings/Artifact";
 import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
@@ -79,6 +80,7 @@ export type {
   NativeFolder,
   NativeToolsSettings,
   NativeToolsStatus,
+  CommandPython,
   SandboxStatus,
   Artifact,
   ArtifactToolsStatus,
