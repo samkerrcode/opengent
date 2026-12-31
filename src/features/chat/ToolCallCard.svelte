@@ -154,8 +154,18 @@
     }
   }
 
-  function decide(decision: "allow_once" | "always_allow" | "deny") {
-    if (runId) void mcpStore.approve(runId, segment.call.id, decision);
+  // One answer per card: it names the call by id, which a later call may reuse, so a second
+  // click must never be sent.
+  let decided = $state(false);
+  async function decide(decision: ApprovalDecision) {
+    if (!runId || decided) return;
+    decided = true;
+    try {
+      await mcpStore.approve(runId, segment.call.id, decision);
+    } catch {
+      // It never arrived, so the call still waits.
+      decided = false;
+    }
   }
 
   // A domain "always allowed" is saved to the same scope as tool permissions, by the command
@@ -205,9 +215,9 @@
   {#if awaiting}
     <div class="approve" role="group" aria-label="Approve tool call">
       <span class="q">Allow this call?</span>
-      <button class="btn-primary btn-sm" onclick={() => decide("allow_once")}>Allow</button>
-      <button class="btn-outline btn-sm" onclick={() => decide("always_allow")} title={grantHint}>{grantLabel}</button>
-      <button class="btn-ghost btn-sm" onclick={() => decide("deny")}>Deny</button>
+      <button class="btn-primary btn-sm" disabled={decided} onclick={() => decide("allow_once")}>Allow</button>
+      <button class="btn-outline btn-sm" disabled={decided} onclick={() => decide("always_allow")} title={grantHint}>{grantLabel}</button>
+      <button class="btn-ghost btn-sm" disabled={decided} onclick={() => decide("deny")}>Deny</button>
     </div>
   {/if}
 

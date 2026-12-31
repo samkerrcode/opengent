@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunEvent } from "$lib/generated/bindings/RunEvent";
 import { applyRunEvent, emptyTurn, type AssistantTurn as Turn, type ToolSegment } from "$lib/state/run-reducer";
+import { mcpStore } from "$features/mcp/mcp-store.svelte";
 import AssistantTurn from "./AssistantTurn.svelte";
 
 let app: ReturnType<typeof mount> | undefined;
@@ -97,6 +98,27 @@ describe("AssistantTurn", () => {
     const asking = [...document.querySelectorAll(".tool-card")].filter((c) => c.querySelector(".approve"));
     expect(asking).toHaveLength(1);
     expect(asking[0]?.textContent).toContain("rm -r build");
+  });
+
+  // The answer names the call by id, which a later call may reuse.
+  it("sends one answer per approval, and lets a failed one be sent again", async () => {
+    const approve = vi.spyOn(mcpStore, "approve").mockRejectedValueOnce(new Error("ipc")).mockResolvedValue(true);
+    show({ runId: "r", segments: [{ ...done, status: "pending_approval", content: null }] });
+    const buttons = () => [...document.querySelectorAll<HTMLButtonElement>(".approve button")];
+    const allow = () => buttons()[0]!;
+    allow().click();
+    allow().click();
+    expect(approve).toHaveBeenCalledTimes(1);
+    flushSync();
+    expect(allow().disabled).toBe(true);
+    await vi.waitFor(() => expect(allow().disabled).toBe(false));
+    allow().click();
+    flushSync();
+    expect(buttons().map((b) => b.disabled)).toEqual([true, true, true]);
+    buttons()[2]!.click();
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect(approve).toHaveBeenLastCalledWith("r", "c1", "allow_once");
+    approve.mockRestore();
   });
 
   it("shows neither once the reply has ended", () => {
