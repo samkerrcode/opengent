@@ -65,6 +65,9 @@ pub(crate) static DIALECT: Dialect = Dialect {
     is_reasoning_model,
     known_context_window,
     known_max_output,
+    // Sends a chat's requests to the server that holds its cached prompt. xAI takes the
+    // `x-grok-conv-id` header for the same purpose; one of them is enough.
+    takes_cache_key: |_| true,
 };
 
 /// Bare model name: aggregator-style `xai/` prefixes stripped, lowercased.
@@ -275,6 +278,7 @@ mod tests {
                 description: "Read a file".into(),
                 parameters: json!({ "type": "object", "properties": {} }),
             }],
+            cache_key: None,
         }
     }
 
@@ -297,6 +301,18 @@ mod tests {
             body.get("include").is_none() && body.get("reasoning").is_none(),
             "non-reasoning models get no reasoning options: {body}"
         );
+    }
+
+    #[test]
+    fn every_model_gets_the_chats_cache_key() {
+        for m in ["grok-4.7", "grok-3", "mystery"] {
+            let mut r = request(m, vec![Message::text(Role::User, "hi")]);
+            assert!(XAiProvider::build_body(&r)
+                .get("prompt_cache_key")
+                .is_none());
+            r.cache_key = Some("k1".into());
+            assert_eq!(XAiProvider::build_body(&r)["prompt_cache_key"], "k1", "{m}");
+        }
     }
 
     #[test]

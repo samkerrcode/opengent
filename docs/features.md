@@ -292,10 +292,18 @@ history is sent each turn and OpenAI keeps no conversation. OpenAI doesn't repor
 limits, so context windows and output caps come from a built-in table; your own setting
 always wins.
 
+OpenAI caches long prompts by itself, so the next message or tool step of a chat pays the full
+price only for what is new. For models before GPT-5.6, OpenGent also sends a random id for the
+chat, which helps OpenAI find what it cached. Newer models don't need it, and without it a new
+chat can reuse the system prompt and tools another chat had cached; OpenAI charges a quarter more
+than normal input for what they add to the cache. The token count under a reply shows how much of
+the prompt was *cached*.
+
 **Limits.** API keys only — no Azure OpenAI, organization/project headers or OAuth. OpenAI's
 built-in tools (web search, file search, code interpreter, computer use) and structured
 outputs aren't offered. Reasoning effort is the model default. A dropped connection fails the
-turn. Models newer than the built-in table use your context-window setting, or 8K.
+turn. A cache hit is never certain, and short prompts aren't cached (under 1,024 tokens for
+GPT-5.6 and later). How long OpenAI keeps the cache can't be set. Models newer than the built-in table use your context-window setting, or 8K.
 To use Chat Completions against OpenAI instead, add an *OpenAI-compatible* provider with the
 same URL.
 
@@ -366,10 +374,15 @@ the vision and reasoning flags xAI reports; context windows come from a built-in
 model family and your own setting always wins. A single request may run up to 15 minutes,
 as xAI recommends for high-effort reasoning.
 
+xAI caches prompts by itself. OpenGent sends a random id for the chat with every request, so they
+reach the server that holds the chat's cache, and the next message or tool step pays the full
+price only for what is new. The token count under a reply shows how much of the prompt was
+*cached*.
+
 **Limits.** API keys only — no management keys, OAuth or US regional endpoint preset
 (you can enter `https://us.api.x.ai/v1` as the base URL yourself). xAI's built-in tools
-(web and X search, code execution), file search, batches, prompt caching (planned for
-[Phase 6](../README.md#roadmap)) and `previous_response_id` chaining aren't offered.
+(web and X search, code execution), file search, batches and `previous_response_id` chaining
+aren't offered. A cache hit is never certain: xAI can drop what it cached at any time.
 Reasoning effort is the model default. A dropped connection fails the turn. Grok's thinking
 content stays encrypted — only its summary (when returned) is readable. Images must be JPEG
 or PNG; GIF and WebP attachments are replaced by a note telling the model they were

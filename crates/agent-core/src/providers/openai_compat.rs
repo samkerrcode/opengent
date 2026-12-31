@@ -779,6 +779,7 @@ mod tests {
             messages: vec![Message::text(Role::User, "hi")],
             max_output_tokens: Some(100),
             tools: Vec::new(),
+            cache_key: None,
         };
         let body = OpenAiCompatProvider::build_body(&req, true);
         assert_eq!(body["messages"][0]["role"], "system");
@@ -807,6 +808,7 @@ mod tests {
             }],
             max_output_tokens: None,
             tools: Vec::new(),
+            cache_key: None,
         };
         let body = OpenAiCompatProvider::build_body(&req, false);
         let parts = body["messages"][0]["content"].as_array().unwrap();
@@ -823,6 +825,7 @@ mod tests {
                 messages: vec![Message::text(Role::User, "hi")],
                 max_output_tokens: None,
                 tools: Vec::new(),
+                cache_key: None,
             },
             false,
         );
@@ -863,6 +866,7 @@ mod tests {
                 description: "List a directory".into(),
                 parameters: json!({ "type": "object" }),
             }],
+            cache_key: None,
         };
         let body = OpenAiCompatProvider::build_body(&req, false);
         assert_eq!(body["tools"][0]["type"], "function");
@@ -1003,6 +1007,7 @@ mod tests {
             ],
             max_output_tokens: None,
             tools: Vec::new(),
+            cache_key: None,
         };
         let body = OpenAiCompatProvider::build_body(&req, false).to_string();
         assert!(!body.contains("c2VjcmV0LXNpZw=="), "{body}");

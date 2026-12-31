@@ -461,6 +461,28 @@ pub fn set_native_tools(conn: &Connection, id: ChatId, config: &NativeToolsConfi
     Ok(())
 }
 
+/// The id a provider is given to recognize the chat's requests by (`CompletionRequest::cache_key`),
+/// made the first time it is asked for and kept from then on, so it stays the same after a
+/// restart and in every process. Random, never the chat's own id or anything derived from it:
+/// it goes to the provider and must not lead back to local data. Not in `ChatSummary`, which
+/// goes to the webview.
+pub fn cache_key(conn: &Connection, id: ChatId) -> Result<String> {
+    // Only a chat without one is written to, so of two processes asking at once one sets it.
+    conn.execute(
+        "UPDATE chats SET cache_key = ?2 WHERE id = ?1 AND cache_key IS NULL",
+        params![id.to_string(), uuid::Uuid::new_v4().to_string()],
+    )
+    .map_err(sql_err)?;
+    conn.query_row(
+        "SELECT cache_key FROM chats WHERE id = ?1",
+        params![id.to_string()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sql_err)?
+    .ok_or_else(|| Error::NotFound(format!("chat {id}")))
+}
+
 /// Ids of all chats, or one agent's.
 pub fn list_chat_ids(conn: &Connection, agent: Option<AgentId>) -> Result<Vec<ChatId>> {
     let mut stmt = conn
@@ -801,6 +823,21 @@ mod tests {
         c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         super::super::migrations::apply(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn a_chat_keeps_its_own_random_cache_key() {
+        let c = conn();
+        let (a, b) = (create_chat(&c, "x").unwrap(), create_chat(&c, "x").unwrap());
+        let key = cache_key(&c, a.id).unwrap();
+        assert_eq!(cache_key(&c, a.id).unwrap(), key);
+        assert_ne!(cache_key(&c, b.id).unwrap(), key);
+        assert_ne!(key, a.id.to_string());
+        assert!(uuid::Uuid::parse_str(&key).is_ok(), "{key}");
+        assert!(matches!(
+            cache_key(&c, ChatId::new()),
+            Err(Error::NotFound(_))
+        ));
     }
 
     #[test]

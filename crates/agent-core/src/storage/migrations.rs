@@ -141,6 +141,9 @@ const MIGRATIONS: &[&str] = &[
     // message (JSON `agent::run_state::SentState`, #156). NULL for older messages, for
     // replies, and for a message whose request was never sent.
     "ALTER TABLE messages ADD COLUMN run_state TEXT;",
+    // v12: a random id that tells providers which requests belong to one chat, so they reuse
+    // its cached prompt (`chats::cache_key`, #158). NULL until the chat's next run.
+    "ALTER TABLE chats ADD COLUMN cache_key TEXT;",
 ];
 
 /// The schema version this build creates and understands.
@@ -407,5 +410,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state, None);
+    }
+
+    /// A v11 database gains the chats' cache key; an existing chat gets one when it is asked for.
+    #[test]
+    fn v12_upgrades_a_database_stopped_at_v11() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(11).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        let id = crate::domain::ChatId::new();
+        conn.execute(
+            "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?1, 't', 0, 0)",
+            [id.to_string()],
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), latest());
+        let key: Option<String> = conn
+            .query_row("SELECT cache_key FROM chats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(key, None);
+        let key = crate::storage::chats::cache_key(&conn, id).unwrap();
+        assert_eq!(crate::storage::chats::cache_key(&conn, id).unwrap(), key);
     }
 }

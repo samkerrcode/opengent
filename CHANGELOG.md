@@ -20,6 +20,9 @@ under *Unreleased*.
   for 5 minutes, so the next message or tool step costs less and starts sooner. The token count
   under a reply shows how much was *cached*; its *in* number is the whole prompt, as with the
   other providers (#157).
+- **Providers**: OpenAI and xAI find a chat's cached prompt more reliably, so later messages and
+  tool steps cost less and start sooner. Each chat has a random id that is sent along for this,
+  to xAI and to OpenAI models before GPT-5.6; newer ones don't need it (#158).
 - **Agents**: scheduled runs have a time limit, 2 hours by default, so a stuck one no longer goes
   on unnoticed or holds up other replies. What it wrote is kept and you can continue it. Change
   the limit or turn it off with *Time limit for scheduled runs* in *Settings → General* (#292).
@@ -53,7 +56,7 @@ under *Unreleased*.
   reusing what they cached. The model is told about the change with your next message
   instead (#156).
 - **Platform**: the chat database is upgraded the first time this version opens it. Earlier
-  versions can't open it afterwards (#156).
+  versions can't open it afterwards (#156, #158).
 - **Tools**: when more than 32 tools are loaded on demand, the least recently used are unloaded
   down to 24 at once, instead of one with every new tool (#156).
 

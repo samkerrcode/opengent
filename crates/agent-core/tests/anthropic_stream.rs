@@ -22,6 +22,7 @@ fn request() -> CompletionRequest {
             description: "Read a file".into(),
             parameters: json!({ "type": "object" }),
         }],
+        cache_key: None,
     }
 }
 

@@ -209,7 +209,13 @@ Per provider:
 - **OpenAI.** Every request sends `store: false`, so no response or conversation item is
   stored for later retrieval. Encrypted reasoning items are returned to the app and replayed
   from local storage instead of being referenced by id, which is the pattern a ZDR
-  organization needs.
+  organization needs. OpenAI caches long prompts by itself: it keeps a processed form of the
+  prompt so the chat's next request can reuse it. According to
+  [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching#data-retention), that form
+  may be stored encrypted on its GPU servers for up to 24 hours, is not shared between
+  organizations, and is compatible with ZDR. OpenGent doesn't ask for a longer or shorter time.
+  Requests to models before GPT-5.6 also carry a random id for the chat (`prompt_cache_key`), so
+  they reach the same cache.
 - **Anthropic.** The Messages API keeps no conversation state, so there is no `store` flag to
   set; the adapter also uses none of the features that store content server-side (batches,
   file uploads, Anthropic-hosted tools). It does use prompt caching: every request asks
@@ -242,7 +248,11 @@ Per provider:
   requests and responses, encrypted at rest, for 30 days for abuse review. Only team-level
   Zero Data Retention removes that, and it applies to every key on the team. The adapter uses
   none of the features ZDR disables or that hold data server-side: files, batches,
-  Collections and xAI-hosted tools (web/X search, code execution) stay off.
+  Collections and xAI-hosted tools (web/X search, code execution) stay off. xAI caches prompts
+  by itself so the chat's next request can reuse them; its
+  [documentation](https://docs.x.ai/developers/advanced-api-usage/prompt-caching) says entries can
+  be dropped at any time, but not how long they are kept at most. Every request carries a random
+  id for the chat (`prompt_cache_key`), so they reach the server that holds its cache.
 - **OpenAI-compatible.** Stateless by protocol: the app sends only the request body. What the
   other side keeps is that server's policy. For the strongest guarantee, use a local model.
 
@@ -257,6 +267,10 @@ In every case:
   an existing chat also sends earlier messages' send times). It is produced by the app, not
   by a tool; no hostname, username or paths are included. A configured fallback provider
   receives the same data. With the setting off, nothing is collected or sent.
+- The random chat id sent to OpenAI and xAI for caching is made for that purpose only and stored
+  with the chat. It isn't the id the app uses for the chat, says nothing about you, the title or
+  the content, and is deleted with the chat. It does tell the provider which requests belong to
+  the same chat, as the repeated history already does.
 - Provider continuation state that must be replayed on the next turn (OpenAI and xAI
   encrypted reasoning items, Gemini thought signatures, Anthropic thinking signatures) is
   stored locally

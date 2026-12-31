@@ -39,6 +39,7 @@ async fn collect(
         messages: vec![Message::text(Role::User, "draw")],
         max_output_tokens: None,
         tools: Vec::new(),
+        cache_key: None,
     };
     common::collect(&*provider(format!("{}/v1", server.origin)), &request).await
 }

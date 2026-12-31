@@ -73,6 +73,9 @@ pub struct Dialect {
     /// Best-known output cap per family; the compiler's budget is clamped to it.
     /// `None` = don't clamp.
     pub known_max_output: fn(&str) -> Option<u32>,
+    /// Whether a model's requests carry the chat's `prompt_cache_key`: only where the vendor
+    /// says it helps to find the cached prompt.
+    pub takes_cache_key: fn(&str) -> bool,
 }
 
 /// The OpenAI Responses dialect.
@@ -86,6 +89,7 @@ pub static DIALECT: Dialect = Dialect {
     is_reasoning_model,
     known_context_window,
     known_max_output,
+    takes_cache_key,
 };
 
 /// Listed model families that are not text chat models on the Responses API.
@@ -216,6 +220,28 @@ pub fn known_max_output(model: &str) -> Option<u32> {
     } else {
         return None;
     })
+}
+
+/// Models before GPT-5.6 find a cached prompt better with a `prompt_cache_key`. From GPT-5.6 on
+/// OpenAI routes requests by itself, and a key only keeps the caches of different keys apart: with
+/// one per chat, a new chat would pay to cache the system prompt and tools again. So those
+/// models, and unknown (newer) ones, get none.
+fn takes_cache_key(model: &str) -> bool {
+    let m = model_name(model);
+    // "gpt-5.4-mini" -> "5.4", "gpt-4o" -> "4", "gpt-5-codex" -> "5".
+    let version = |rest: &str| -> Option<(u32, u32)> {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (major, minor) = rest[..end].split_once('.').unwrap_or((&rest[..end], "0"));
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+    ["o1", "o3", "o4", "chatgpt-4o", "codex-mini"]
+        .iter()
+        .any(|p| m.starts_with(p))
+        || m.strip_prefix("gpt-")
+            .and_then(version)
+            .is_some_and(|v| v < (5, 6))
 }
 
 /// Vision-capable OpenAI families (the small o-series minis are text-only).
@@ -401,6 +427,13 @@ impl OpenAiProvider {
                     })
                 })
                 .collect();
+        }
+        if let Some(key) = request
+            .cache_key
+            .as_deref()
+            .filter(|_| (dialect.takes_cache_key)(&request.model))
+        {
+            body["prompt_cache_key"] = json!(key);
         }
         body
     }
@@ -709,16 +742,16 @@ fn reasoning_state(item: &Value) -> Option<Value> {
     opaque_within_limit(&lean).then_some(lean)
 }
 
-/// `output_tokens` already includes reasoning tokens.
+/// `output_tokens` already includes reasoning tokens, and `input_tokens` the cached ones. Cache
+/// writes are reported from GPT-5.6 on.
 fn parse_usage(u: &Value) -> Usage {
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let cached = |k: &str| u.get("input_tokens_details").and_then(|d| n(d, k));
     Usage {
         input_tokens: n(u, "input_tokens"),
         output_tokens: n(u, "output_tokens"),
-        cache_read_tokens: u
-            .get("input_tokens_details")
-            .and_then(|d| n(d, "cached_tokens")),
-        cache_write_tokens: None,
+        cache_read_tokens: cached("cached_tokens"),
+        cache_write_tokens: cached("cache_write_tokens"),
     }
 }
 
@@ -756,7 +789,67 @@ mod tests {
                 description: "Read a file".into(),
                 parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             }],
+            cache_key: None,
         }
+    }
+
+    #[test]
+    fn only_models_that_need_a_cache_key_get_one() {
+        let sent = |model: &str, key: Option<&str>| {
+            let mut r = request(model, vec![Message::text(Role::User, "hi")]);
+            r.cache_key = key.map(str::to_owned);
+            OpenAiProvider::build_body(&DIALECT, &r)
+                .get("prompt_cache_key")
+                .cloned()
+        };
+        for m in [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-codex",
+            "gpt-5.1-codex-max",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-4.1",
+            "gpt-4o-mini",
+            "gpt-3.5-turbo",
+            "chatgpt-4o-latest",
+            "o4-mini",
+            "codex-mini-latest",
+            "openai/GPT-5.4",
+        ] {
+            assert_eq!(sent(m, Some("k1")), Some(json!("k1")), "{m}");
+            assert_eq!(sent(m, None), None, "{m}");
+        }
+        // One key per chat would stop these from sharing a cached system prompt.
+        for m in [
+            "gpt-5.6",
+            "gpt-5.6-mini",
+            "gpt-5.10",
+            "gpt-6",
+            "gpt-10",
+            "gpt-oss-120b",
+            "gpt-",
+            "mystery",
+        ] {
+            assert_eq!(sent(m, Some("k1")), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn usage_reports_cache_reads_and_writes_where_the_model_does() {
+        let details = |d: Value| {
+            let u = parse_usage(&json!({ "input_tokens": 12_000, "input_tokens_details": d }));
+            (u.input_tokens, u.cache_read_tokens, u.cache_write_tokens)
+        };
+        assert_eq!(
+            details(json!({ "cached_tokens": 4_000, "cache_write_tokens": 7_000 })),
+            (Some(12_000), Some(4_000), Some(7_000))
+        );
+        assert_eq!(
+            details(json!({ "cached_tokens": 0 })),
+            (Some(12_000), Some(0), None),
+            "not reported is unknown, not zero"
+        );
     }
 
     #[test]

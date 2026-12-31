@@ -56,6 +56,10 @@ pub struct CompletionRequest {
     pub max_output_tokens: Option<u32>,
     /// Tools offered for this request; empty = no tool calling.
     pub tools: Vec<ToolSpec>,
+    /// Random id of the chat (`storage::chats::cache_key`), the same on all its requests, for
+    /// providers that use one to find a chat's cached prompt. Sent only where the provider
+    /// documents it.
+    pub cache_key: Option<String>,
 }
 
 /// Normalized streaming events.
