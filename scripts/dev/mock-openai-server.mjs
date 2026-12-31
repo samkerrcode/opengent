@@ -26,6 +26,10 @@
 // - Replay validation: requests must use store:false, carry no item ids, replay every
 //   reasoning item this server issued unchanged, and declare tools with strict:false
 //   unless their schema is strict-compatible — otherwise the request fails with 400.
+// - Prompt caching: `cached_tokens` is the part of the prompt an earlier request to the same
+//   model started with, from 1,024 tokens on and in steps of 128. Requests with a
+//   `prompt_cache_key` share a cache only with those of the same key. Each request's counts and
+//   key are printed.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 
@@ -132,6 +136,34 @@ function validateResponsesRequest(body) {
   return null;
 }
 
+const CACHE_MS = 30 * 60_000;
+const CACHE_MIN_TOKENS = 1024;
+const CACHE_STEP = 128;
+/** Hash of a prompt's beginning -> when it expires. */
+const cache = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [hash, expires] of cache) if (expires <= now) cache.delete(hash);
+}, 60_000).unref();
+
+/** A Responses request's prompt tokens and how many of them were cached. Reads and writes the cache. */
+function promptTokens(auth, body) {
+  const now = Date.now();
+  let hash = JSON.stringify([auth, body.model, body.prompt_cache_key ?? null]);
+  let total = 0;
+  let read = 0;
+  // In the order a prompt is cached. Every item's end is a place a later request can match.
+  for (const item of [...(body.tools ?? []), body.instructions ?? "", ...(Array.isArray(body.input) ? body.input : [])]) {
+    const text = JSON.stringify(item);
+    hash = createHash("sha256").update(hash).update(text).digest("hex");
+    total += Math.ceil(text.length / 4);
+    if ((cache.get(hash) ?? 0) > now) read = total;
+    cache.set(hash, now + CACHE_MS);
+  }
+  const cached = read < CACHE_MIN_TOKENS ? 0 : read - (read % CACHE_STEP);
+  return { total, cached };
+}
+
 /** Tool arguments in pieces, sent at the model's pace: `mock-slow` leaves time to see the
  * status shown while a call is written ("use tool show_canvas"). */
 const pieces = (args) => args.match(/[^]{1,24}/g) ?? [];
@@ -139,6 +171,8 @@ const pieces = (args) => args.match(/[^]{1,24}/g) ?? [];
 async function handleResponses(req, res, body) {
   const invalid = validateResponsesRequest(body);
   if (invalid) return apiError(res, 400, invalid);
+  const prompt = promptTokens(req.headers.authorization ?? "", body);
+  console.log(`${body.model}: ${prompt.total} prompt tokens, ${prompt.cached} cached, key ${body.prompt_cache_key ?? "none"}`);
   const input = Array.isArray(body.input) ? body.input : [];
   const model = String(body.model ?? "");
   const delay = model.includes("slow") ? 60 : 12;
@@ -188,7 +222,7 @@ async function handleResponses(req, res, body) {
       item: { id: `msg_${i}`, type: "message", role: "assistant", status: "completed", phase, content: [{ type: "output_text", text, annotations: [] }] },
     });
   };
-  const usage = (output) => ({ input_tokens: 40, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: body.reasoning ? 9 : 0 }, total_tokens: 40 + output });
+  const usage = (output) => ({ input_tokens: prompt.total, input_tokens_details: { cached_tokens: prompt.cached }, output_tokens: output, output_tokens_details: { reasoning_tokens: body.reasoning ? 9 : 0 }, total_tokens: prompt.total + output });
 
   const toolCall = !lastIsResult && body.tools?.length && /use tool (\S+)/.exec(userText);
   if (toolCall) {

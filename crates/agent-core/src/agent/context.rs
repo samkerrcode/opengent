@@ -1459,6 +1459,7 @@ pub fn compile(
             // the answer starts; 256 tokens was far too small for them.
             max_output_tokens: Some(max_output.max(4096).min(cap)),
             tools: Vec::new(),
+            cache_key: None,
         },
         trimmed_messages: trimmed,
         estimated_input_tokens: u32::try_from(estimated).unwrap_or(u32::MAX),

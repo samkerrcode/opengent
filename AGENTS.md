@@ -268,6 +268,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   (≤ `MAX_OPAQUE_BYTES`, family-tagged, IPC-invisible). Adapter streaming tests reuse `tests/common`
   (`serve_once`, `collect`). The settings form is driven by `list_provider_kinds` — no per-kind Svelte.
   `Usage::input_tokens` is the whole prompt, cached or not: add the cached part if the API leaves it out (Anthropic).
+  `CompletionRequest::cache_key` (#158) is the chat's random id for provider caches (`chats::cache_key`, set by the
+  launcher; never the chat id, not in the webview). Send it only where the vendor documents one and says it helps
+  (`Dialect::takes_cache_key`): from GPT-5.6 on, OpenAI's key only separates caches, so those models get none.
 - `npm run gen:brand` – regenerate horizontal SVGs, the social preview, and desktop icons from
   `docs/assets/logo.svg` and `product.json`; requires Inkscape and Arial (see `docs/assets/README.md`).
   Normal builds use committed assets. `npm run check && npm test && npm run build` verifies frontend/branding changes.
@@ -277,12 +280,13 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `node scripts/dev/mock-openai-server.mjs` – fake OpenAI server for manual UI testing (`/v1`, models `mock-fast`, `mock-slow`,
   `mock-vision`, `mock-reasoning`; API key `bad` triggers a 401). Serves Chat Completions (OpenAI-compatible type) and the
   Responses API (OpenAI type); the latter rejects requests with `store` ≠ false, item ids, strict-incompatible tools or
-  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool show_chart" sends a valid inline
+  altered reasoning items, and reports `cached_tokens` per `prompt_cache_key` (from 1,024 tokens; printed for each
+  request). Send "use tool <name>" to exercise tool calling; "use tool show_chart" sends a valid inline
   chart and "use tool show_chart from <file> [x] [y]" charts a workspace file; "use tool run_command" sends a multi-line
   script with hidden characters (tab, no-break space, bidi override, a Cyrillic look-alike, a combining stroke) for the
   approval view. Responses round trip:
   `OPENGENT_TEST_OPENAI_API_KEY=x OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL=http://localhost:8787/v1
-  OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_lists`
+  OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_`
   (drop the base URL/model for real OpenAI). xAI speaks the same protocol, so its live test
   reuses this mock: `OPENGENT_TEST_XAI_API_KEY=x OPENGENT_TEST_XAI_BASE_URL=http://localhost:8787/v1
   OPENGENT_TEST_XAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored xai`

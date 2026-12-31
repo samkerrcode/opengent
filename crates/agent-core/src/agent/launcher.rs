@@ -26,6 +26,7 @@ use crate::mcp::{McpManager, PermissionScope, ScopePolicies};
 use crate::native::network::RunNetwork;
 use crate::native::{BuiltinHost, NativeTools};
 use crate::providers::registry::ProviderStore;
+use crate::providers::CompletionRequest;
 use crate::settings::{resolve_tool_steps, SettingsStore};
 use crate::storage::agents as agents_repo;
 use crate::storage::chats as repo;
@@ -330,6 +331,7 @@ pub async fn launch<S: RunSink>(
                     }
                 }
                 let chat = repo::get_summary(conn, chat_id)?;
+                let cache_key = repo::cache_key(conn, chat_id)?;
                 // Copied into the native tool workspace before the first request; not needed
                 // when the native tools are off for this run.
                 let inputs = if native_enabled {
@@ -337,7 +339,7 @@ pub async fn launch<S: RunSink>(
                 } else {
                     Vec::new()
                 };
-                Ok((messages, states, earlier, chat, inputs))
+                Ok((messages, states, earlier, chat, cache_key, inputs))
             };
             match load() {
                 Ok(loaded) => Ok((user_id, assistant_id, loaded)),
@@ -350,7 +352,8 @@ pub async fn launch<S: RunSink>(
             }
         })
         .await?;
-    let (user_id, assistant_id, (messages, mut states, earlier, chat, inputs)) = prepared;
+    let (user_id, assistant_id, loaded) = prepared;
+    let (messages, mut states, earlier, chat, cache_key, inputs) = loaded;
     // A failure still has to close the placeholder.
     let fail = |e: Error| {
         fail_placeholder(&services.db, &assistant_id, &e);
@@ -568,7 +571,10 @@ pub async fn launch<S: RunSink>(
         RunRequest {
             chat_id,
             provider,
-            completion: compiled.request,
+            completion: CompletionRequest {
+                cache_key: Some(cache_key),
+                ..compiled.request
+            },
             tools: run_tools,
             notices,
             fallback,

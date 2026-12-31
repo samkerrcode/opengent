@@ -8,11 +8,13 @@ use std::sync::Arc;
 
 use agent_core::agent::{context, RunCoordinator, RunRequest};
 use agent_core::config::resolve_data_root;
-use agent_core::domain::{ContentBlock, Message, Role, RunEventPayload, StopReason};
+use agent_core::domain::{ContentBlock, Message, Role, RunEventPayload, StopReason, Usage};
 use agent_core::providers::anthropic::{self, AnthropicConfig, AnthropicProvider};
 use agent_core::providers::capabilities::ImageSupport;
+use agent_core::providers::openai::{self, OpenAiConfig, OpenAiProvider};
 use agent_core::providers::registry::{ProviderInput, ProviderKind, ProviderStore, TlsMode};
-use agent_core::providers::{CompletionRequest, ProviderEvent, ToolSpec};
+use agent_core::providers::xai::{self, XAiConfig, XAiProvider};
+use agent_core::providers::{CompletionRequest, ModelProvider, ProviderEvent, ToolSpec};
 use agent_core::secrets::MemorySecretStore;
 use tokio::sync::mpsc;
 
@@ -114,10 +116,28 @@ async fn stream_blocks(
     provider: &dyn agent_core::providers::ModelProvider,
     request: &agent_core::providers::CompletionRequest,
 ) -> (Vec<ContentBlock>, Option<StopReason>) {
+    let (blocks, _, done) = drain(provider, request).await;
+    (blocks, done)
+}
+
+/// The blocks of one reply and the token counts reported with it.
+async fn stream_usage(
+    provider: &dyn ModelProvider,
+    request: &CompletionRequest,
+) -> (Vec<ContentBlock>, Usage) {
+    let (blocks, usage, done) = drain(provider, request).await;
+    assert_eq!(done, Some(StopReason::EndTurn));
+    (blocks, usage)
+}
+
+async fn drain(
+    provider: &dyn ModelProvider,
+    request: &CompletionRequest,
+) -> (Vec<ContentBlock>, Usage, Option<StopReason>) {
     let mut rx = provider
         .stream(request, tokio_util::sync::CancellationToken::new())
         .unwrap();
-    let (mut blocks, mut done) = (Vec::new(), None);
+    let (mut blocks, mut usage, mut done) = (Vec::new(), Usage::default(), None);
     while let Some(ev) = rx.recv().await {
         match ev {
             ProviderEvent::TextDelta(t) => match blocks.last_mut() {
@@ -139,12 +159,13 @@ async fn stream_blocks(
                 server: None,
                 tool: None,
             }),
+            ProviderEvent::Usage(u) => usage = u,
             ProviderEvent::Done(r) => done = Some(r),
             ProviderEvent::Error(e) => panic!("provider error: {e}"),
             _ => {}
         }
     }
-    (blocks, done)
+    (blocks, usage, done)
 }
 
 /// `OPENGENT_TEST_GEMINI_API_KEY=… cargo test -p agent-core -- --ignored gemini`
@@ -206,6 +227,84 @@ async fn xai_lists_models_and_completes_a_tool_round_trip() {
         std::env::var("OPENGENT_TEST_XAI_MODEL").unwrap_or_else(|_| "grok-4.7".into()),
     )
     .await;
+}
+
+/// A chat's later requests read its earlier ones from OpenAI's cache. Same variables as the
+/// tool round trip above; the default model is one that is sent a `prompt_cache_key`.
+#[tokio::test]
+#[ignore = "requires an OpenAI API key"]
+async fn openai_caches_a_chat() {
+    let Ok(key) = std::env::var("OPENGENT_TEST_OPENAI_API_KEY") else {
+        eprintln!("OPENGENT_TEST_OPENAI_API_KEY not set; skipping");
+        return;
+    };
+    let base_url = std::env::var("OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| openai::DEFAULT_BASE_URL.into());
+    let mut config = OpenAiConfig::new("live", base_url);
+    config.api_key = Some(key);
+    let model = std::env::var("OPENGENT_TEST_OPENAI_MODEL").unwrap_or_else(|_| "gpt-5-mini".into());
+    let provider = OpenAiProvider::new(config, agent_core::http::client().unwrap());
+    reads_its_own_cache(&provider, model).await;
+}
+
+/// The same for xAI, with the variables of its tool round trip.
+#[tokio::test]
+#[ignore = "requires an xAI API key"]
+async fn xai_caches_a_chat() {
+    let Ok(key) = std::env::var("OPENGENT_TEST_XAI_API_KEY") else {
+        eprintln!("OPENGENT_TEST_XAI_API_KEY not set; skipping");
+        return;
+    };
+    let base_url = std::env::var("OPENGENT_TEST_XAI_BASE_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| xai::DEFAULT_BASE_URL.into());
+    let mut config = XAiConfig::new("live", base_url);
+    config.api_key = Some(key);
+    let model = std::env::var("OPENGENT_TEST_XAI_MODEL").unwrap_or_else(|_| "grok-4.7".into());
+    let provider = XAiProvider::new(config, agent_core::http::client().unwrap());
+    reads_its_own_cache(&provider, model).await;
+}
+
+/// Grows a chat by a few short turns after one long message, and expects a later one to read
+/// most of its prompt from the cache. Neither vendor promises a hit, hence not only the second.
+async fn reads_its_own_cache(provider: &dyn ModelProvider, model: String) {
+    let numbers: String = (0..6_000).map(|n| format!("{n},")).collect();
+    let mut request = CompletionRequest {
+        model,
+        // New every time, so the first turn never reads.
+        system: Some(format!("Session {}. Be brief.", uuid::Uuid::new_v4())),
+        messages: vec![Message::text(
+            Role::User,
+            format!("Ignore this list: {numbers}\n\nSay hello."),
+        )],
+        max_output_tokens: Some(4_000),
+        tools: Vec::new(),
+        cache_key: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    for turn in 1..=4 {
+        let (blocks, usage) = stream_usage(provider, &request).await;
+        eprintln!("turn {turn}: {usage:?}");
+        let read = usage.cache_read_tokens.expect("cached tokens are reported");
+        let prompt = usage.input_tokens.expect("input tokens are reported");
+        assert!(read <= prompt);
+        // The vendor's own hidden prompt may be cached already, the chat can't be.
+        let hit = read > prompt / 2;
+        assert!(turn > 1 || !hit, "nothing was sent before");
+        if hit {
+            return;
+        }
+        request.messages.push(Message {
+            role: Role::Assistant,
+            blocks,
+        });
+        request
+            .messages
+            .push(Message::text(Role::User, "Say it again."));
+    }
+    panic!("no turn read the chat from the cache");
 }
 
 /// `OPENGENT_TEST_ANTHROPIC_API_KEY=… cargo test -p agent-core -- --ignored anthropic`
@@ -273,6 +372,7 @@ async fn anthropic_caches_the_prompt_and_keeps_replayed_thinking() {
             )],
             max_output_tokens: Some(16_000),
             tools: Vec::new(),
+            cache_key: None,
         };
         let (blocks, done) = stream_blocks(&provider, &request).await;
         assert_eq!(done, Some(StopReason::EndTurn));
@@ -379,6 +479,7 @@ async fn tool_round_trip(kind: ProviderKind, key: String, base_url: String, mode
         messages,
         max_output_tokens: None,
         tools: tools.clone(),
+        cache_key: None,
     };
     let (mut blocks, done) = stream_blocks(provider.as_ref(), &request(history.clone())).await;
     assert_eq!(done, Some(StopReason::ToolUse), "blocks: {blocks:?}");

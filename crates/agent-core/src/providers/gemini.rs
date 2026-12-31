@@ -925,6 +925,7 @@ mod tests {
                 description: "Read a file".into(),
                 parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
             }],
+            cache_key: None,
         }
     }
 

@@ -125,6 +125,7 @@ mod tests {
             messages: vec![Message::text(Role::User, "hello")],
             max_output_tokens: None,
             tools: Vec::new(),
+            cache_key: None,
         }
     }
 

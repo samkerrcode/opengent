@@ -3,6 +3,8 @@
 //! Each `Db::open_root` here stands in for a process — std file locks are per open file, so
 //! two opens in one test process contend like two processes would.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +16,10 @@ use agent_core::config::{product, resolve_data_root, DataRoot};
 use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunId};
 use agent_core::mcp::{McpManager, McpStore};
 use agent_core::native::NativeTools;
-use agent_core::providers::registry::{ProviderStore, SIMULATED_PROVIDER_ID};
+use agent_core::providers::capabilities::ImageSupport;
+use agent_core::providers::registry::{
+    ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
+};
 use agent_core::secrets::{MemorySecretStore, SecretStore};
 use agent_core::settings::SettingsStore;
 use agent_core::storage::chats as repo;
@@ -273,4 +278,104 @@ async fn two_launches_for_one_chat_start_one_run() {
         assert_eq!(stored.len(), 4, "{case}");
         assert!(stored.iter().all(|m| m.status == MessageStatus::Complete));
     }
+}
+
+const RESPONSES_REPLY: &str = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"Hi"}
+
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"#;
+const CHAT_REPLY: &str = r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+
+/// A chat has one cache key: the app, the CLI and the app after a restart all send it, another
+/// chat has its own, and a provider that documents none isn't sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_sends_the_same_cache_key_from_every_process() {
+    async fn turn(s: &RunServices, chat: ChatId, provider_id: &str, model: &str) {
+        let mut p = params(chat, "hello");
+        p.model = Some(ModelRef {
+            provider_id: provider_id.into(),
+            model: model.into(),
+        });
+        launch(s, p, Done::default(), |_| {}).await.unwrap();
+        let stored = finish(&s.db, chat).await;
+        assert_eq!(
+            stored.last().unwrap().status,
+            MessageStatus::Complete,
+            "{:?}",
+            stored.last().unwrap().error
+        );
+    }
+    let r = root();
+    let (origin, requests) = common::serve_many(vec![
+        RESPONSES_REPLY,
+        RESPONSES_REPLY,
+        RESPONSES_REPLY,
+        CHAT_REPLY,
+        RESPONSES_REPLY,
+    ])
+    .await;
+    let (db_a, lock_a) = Db::open_root(&r.root).unwrap();
+    let app = services(&r.root, db_a);
+    let save = |kind: ProviderKind| {
+        app.providers
+            .save(ProviderInput {
+                id: None,
+                name: kind.label().into(),
+                kind,
+                base_url: format!("{origin}/v1"),
+                default_model: None,
+                api_key: Some("x".into()),
+                include_usage: false,
+                context_window: None,
+                model_context_windows: Default::default(),
+                tls_mode: TlsMode::System,
+                tls_ca_pem: None,
+                image_support: ImageSupport::Never,
+                hidden_models: Vec::new(),
+            })
+            .unwrap()
+            .id
+    };
+    let (openai, compatible) = (
+        save(ProviderKind::OpenAi),
+        save(ProviderKind::OpenAiCompatible),
+    );
+    let new_chat = |db: &Db| db.call_blocking(|c| repo::create_chat(c, "t")).unwrap().id;
+    let chat = new_chat(&app.db);
+
+    turn(&app, chat, &openai, "gpt-5-mini").await;
+    let (db_b, lock_b) = Db::open_root(&r.root).unwrap();
+    let cli = services(&r.root, db_b);
+    turn(&cli, chat, &openai, "gpt-5-mini").await;
+    drop((app, lock_a, cli, lock_b));
+
+    let (db_c, _lock) = Db::open_root(&r.root).unwrap();
+    let app = services(&r.root, db_c);
+    turn(&app, chat, &openai, "gpt-5-mini").await;
+    turn(&app, chat, &compatible, "local").await;
+    let other = new_chat(&app.db);
+    turn(&app, other, &openai, "gpt-5-mini").await;
+
+    let sent = requests.await.unwrap();
+    let keys: Vec<Option<String>> = sent
+        .iter()
+        .map(|raw| {
+            let body = common::request_json(raw);
+            body["prompt_cache_key"].as_str().map(str::to_owned)
+        })
+        .collect();
+    let key = keys[0].clone().expect("a key");
+    assert_eq!(keys[1..4], [Some(key.clone()), Some(key.clone()), None]);
+    assert!(keys[4].as_ref().is_some_and(|k| *k != key));
+    assert!(
+        sent.iter().all(|raw| !raw.contains(&chat.to_string())),
+        "the chat's own id stays local"
+    );
 }

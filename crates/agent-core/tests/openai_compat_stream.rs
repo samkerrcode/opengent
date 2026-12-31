@@ -33,6 +33,7 @@ fn request() -> CompletionRequest {
         messages: vec![Message::text(Role::User, "hello")],
         max_output_tokens: Some(64),
         tools: Vec::new(),
+        cache_key: None,
     }
 }
 
