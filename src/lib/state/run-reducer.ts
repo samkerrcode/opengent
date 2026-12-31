@@ -75,16 +75,26 @@ function pushText(turn: AssistantTurn, kind: "text" | "thinking", delta: string)
   }
 }
 
+/** The newest call with this id, and where it is. An id is unique only within one step: some
+ * servers number each response's calls from zero. A step's calls finish before the next step's
+ * begin, so whatever names an id means the newest call that has it (as in Rust's recorder). */
+export function findCall(segments: TurnSegment[], callId: string): { idx: number; seg: ToolSegment } | null {
+  for (let idx = segments.length - 1; idx >= 0; idx--) {
+    const seg = segments[idx];
+    if (seg?.kind === "tool" && seg.call.id === callId) return { idx, seg };
+  }
+  return null;
+}
+
 function patchToolSegment(turn: AssistantTurn, callId: string, patch: Partial<ToolSegment>) {
-  const idx = turn.segments.findIndex((s) => s.kind === "tool" && s.call.id === callId);
-  const seg = idx >= 0 ? turn.segments[idx] : undefined;
-  if (!seg || seg.kind !== "tool") return;
+  const found = findCall(turn.segments, callId);
+  if (!found) return;
+  const { idx, seg } = found;
   turn.segments = [...turn.segments.slice(0, idx), { ...seg, ...patch }, ...turn.segments.slice(idx + 1)];
 }
 
 function askList(turn: AssistantTurn, callId: string): NetworkAsk[] {
-  const seg = turn.segments.find((s) => s.kind === "tool" && s.call.id === callId);
-  return seg?.kind === "tool" ? seg.asks : [];
+  return findCall(turn.segments, callId)?.seg.asks ?? [];
 }
 
 export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTurn {

@@ -92,6 +92,10 @@ under *Unreleased*.
 - **Providers**: the 4 MiB limit on one event of a streamed reply now also holds when the event
   is sent as many lines, so a misbehaving server can't make the app use more and more memory
   (#291).
+- **Chat**: with servers that reuse tool-call ids, such as some OpenAI-compatible ones, each tool
+  card now shows its own status and result. Before, a later call's went to an earlier card, and so
+  did its approval buttons: the card showed the earlier call's arguments while your answer
+  applied to the later one (#278).
 
 ## 0.5.1 — 2026-12-28
 

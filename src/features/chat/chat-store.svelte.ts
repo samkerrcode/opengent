@@ -13,7 +13,7 @@ import {
   type RunStarted,
   type StoredMessage,
 } from "$lib/ipc/commands";
-import { applyRunEvent, emptyTurn, isTerminal, type AssistantTurn, type TurnSegment } from "$lib/state/run-reducer";
+import { applyRunEvent, emptyTurn, findCall, isTerminal, type AssistantTurn, type TurnSegment } from "$lib/state/run-reducer";
 import { RunHealth } from "$lib/state/model-health";
 import type { ToolCallStatus } from "$lib/ipc/commands";
 import { providerStore } from "$features/providers/provider-store.svelte";
@@ -58,7 +58,8 @@ const SEND_DEBOUNCE_MS = 120;
  * `launcher::CONTINUE_PROMPT` (the CLI suggests it). */
 export const CONTINUE_PROMPT = "Continue the task.";
 
-function fromStored(m: StoredMessage): TurnItem {
+/** A stored message as the chat shows it. */
+export function fromStored(m: StoredMessage): TurnItem {
   if (m.role === "user") {
     const text = m.blocks
       .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
@@ -93,9 +94,7 @@ function fromStored(m: StoredMessage): TurnItem {
         asks: [],
       });
     } else if (b.type === "tool_result") {
-      const seg = segments.find(
-        (s): s is Extract<TurnSegment, { kind: "tool" }> => s.kind === "tool" && s.call.id === b.call_id,
-      );
+      const seg = findCall(segments, b.call_id)?.seg;
       if (seg) {
         seg.status = (b.status ?? (b.is_error ? "failed" : "completed")) as ToolCallStatus;
         seg.content = b.content;

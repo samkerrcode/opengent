@@ -76,6 +76,37 @@ describe("applyRunEvent", () => {
     expect(t.segments).toHaveLength(1);
   });
 
+  // Some OpenAI-compatible servers number each response's calls from zero.
+  it("applies a reused call id to the newest call", () => {
+    const call = (command: string) => ({ id: "call_0", name: "run_command", server: "Native tools", tool: "run_command", arguments: { command } });
+    const result = (text: string): RunEvent["payload"] => ({
+      type: "tool_result", call_id: "call_0", content: [{ type: "text", text }], is_error: false, status: "completed",
+    });
+    let t = emptyTurn();
+    let seq = 0;
+    const send = (payload: RunEvent["payload"]) => (t = applyRunEvent(t, ev(seq++, payload)));
+    const tools = () => t.segments.filter((s) => s.kind === "tool");
+
+    send({ type: "tool_call", call: call("ls") });
+    send(result("first"));
+    const first = tools()[0];
+    expect(first).toMatchObject({ status: "completed", content: [{ text: "first" }] });
+
+    send({ type: "tool_call", call: call("curl example.com") });
+    send({ type: "tool_status", call_id: "call_0", status: "pending_approval" });
+    expect(tools()[1]).toMatchObject({ status: "pending_approval", call: { arguments: { command: "curl example.com" } } });
+    send({ type: "tool_status", call_id: "call_0", status: "running" });
+    send({ type: "network_ask", call_id: "call_0", id: "a1", host: "example.com", port: 443 });
+    send({ type: "network_ask", call_id: "call_0", id: "a2", host: "cdn.example.com", port: 443 });
+    expect(tools()[1]?.asks.map((a) => a.id)).toEqual(["a1", "a2"]);
+    send({ type: "ask_closed", call_id: "call_0", id: "a1", decision: "allow_once" });
+    expect(tools()[1]?.asks.map((a) => a.id)).toEqual(["a2"]);
+    send(result("second"));
+    expect(tools()[1]).toMatchObject({ status: "completed", content: [{ text: "second" }], asks: [] });
+    // Untouched, not only equal: a new object would render the first card again.
+    expect(tools()[0]).toBe(first);
+  });
+
   it("keeps thinking around tool calls in separate segments", () => {
     let t = emptyTurn();
     t = applyRunEvent(t, ev(0, { type: "thinking_delta", text: "Plan" }));

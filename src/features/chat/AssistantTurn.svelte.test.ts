@@ -85,6 +85,20 @@ describe("AssistantTurn", () => {
     expect([thinking().open, status(), dots(), cards()]).toEqual([false, null, false, 1]);
   });
 
+  it("asks for approval on the call it is for when a server reuses call ids", () => {
+    const call = (command: string) => ({ id: "call_0", name: "sh__run", server: "sh", tool: "run", arguments: { command } });
+    const events: RunEvent["payload"][] = [
+      { type: "tool_call", call: call("ls") },
+      { type: "tool_result", call_id: "call_0", content: [], is_error: false, status: "completed" },
+      { type: "tool_call", call: call("rm -r build") },
+      { type: "tool_status", call_id: "call_0", status: "pending_approval" },
+    ];
+    show(events.reduce((t, payload, seq) => applyRunEvent(t, { schema: 2, chat_id: "c", run_id: "r", seq, payload }), emptyTurn()));
+    const asking = [...document.querySelectorAll(".tool-card")].filter((c) => c.querySelector(".approve"));
+    expect(asking).toHaveLength(1);
+    expect(asking[0]?.textContent).toContain("rm -r build");
+  });
+
   it("shows neither once the reply has ended", () => {
     show({ phase: "cancelled", segments: [...plan, done], writing });
     expect(status()).toBeNull();
