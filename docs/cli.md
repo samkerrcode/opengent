@@ -171,7 +171,8 @@ The command line has no permission settings of its own. It applies what the app 
 
 "On a terminal" means stdin and stderr are both terminals and `--json` isn't used. A prompt
 shows the server, the tool and its arguments with control characters removed; if the
-arguments are too long to show in full, it says how much is hidden. A `run_command` call is
+arguments are too long to show in full, it says how much is hidden. A chart made from a file
+also names the file on a line of its own. A `run_command` call is
 always shown in full, since a hidden part of a command could do anything; one whose
 arguments are longer than 20,000 characters is denied without a prompt. A prompt left
 unanswered is denied after 15 minutes.
@@ -297,7 +298,7 @@ incompatibly. New event types can appear without that, so skip any you don't kno
 | `model_switched` | `provider_id`, `model`, `reason` | An agent fell back to its second model |
 | `tool_call_started` | `name`, `server`, `tool` | The model is writing a tool call. Only a status, without a call id: a later one replaces it (the name can arrive in pieces), and a `tool_call` may never follow. Track calls by `tool_call` and `tool_result` |
 | `tool_call` | `call` | The model asked for a tool: id, server, tool, arguments |
-| `tool_status` | `call_id`, `status` | The call is `pending_approval` or running |
+| `tool_status` | `call_id`, `status`, `approval` | The call is `pending_approval` or running. `approval` is there only when a call that needs approval also reads a file for another tool (a chart from a file): `reads` is the file, `tools` the tools set to *Ask* |
 | `tool_result` | `call_id`, `content`, `is_error`, `status` | How the call ended |
 | `completed` | `stop_reason` | Last event of a finished run |
 | `cancelled` | — | Last event of a cancelled run |

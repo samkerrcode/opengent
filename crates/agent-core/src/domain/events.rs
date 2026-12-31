@@ -104,6 +104,17 @@ pub struct RunEvent {
     pub payload: RunEventPayload,
 }
 
+/// What is being approved when a call involves more than its own tool: a chart from a file is
+/// also the read `preview_data` does, and asks when either tool is set to Ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovalDetails {
+    /// The file the call reads, as the model wrote it: never a resolved host path.
+    pub reads: String,
+    /// The tools set to Ask, which is what `AlwaysAllow` changes. May leave out the called one.
+    pub tools: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
@@ -149,6 +160,10 @@ pub enum RunEventPayload {
     ToolStatus {
         call_id: String,
         status: ToolCallStatus,
+        /// With `PendingApproval`, for a call that reads a file as another tool would.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        approval: Option<ApprovalDetails>,
     },
     ToolResult {
         call_id: String,

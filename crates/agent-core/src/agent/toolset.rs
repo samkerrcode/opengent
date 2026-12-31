@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 use super::context::{server_instructions, tools_prompt, OfferedTools};
 use super::run_state::ToolState;
 use super::tools::{
-    resolve_on_demand, RunTools, ToolFuture, ToolHost, ToolNamer, ToolOutput, LOADED_TOOLS_PART,
+    resolve_on_demand, CallPolicy, RunTools, ToolFuture, ToolHost, ToolNamer, ToolOutput,
+    LOADED_TOOLS_PART,
 };
 use crate::domain::{Message, ToolPolicy};
 use crate::mcp::{McpManager, PermissionScope};
@@ -112,6 +113,13 @@ impl ToolHost for CompositeHost {
     fn policy(&self, server_id: &str, tool: &str) -> ToolPolicy {
         self.route(server_id)
             .map_or(ToolPolicy::Block, |h| h.policy(server_id, tool))
+    }
+
+    fn policy_for_call(&self, server_id: &str, tool: &str, arguments: &Value) -> CallPolicy {
+        match self.route(server_id) {
+            Some(h) => h.policy_for_call(server_id, tool, arguments),
+            None => CallPolicy::of_tool(server_id, tool, ToolPolicy::Block),
+        }
     }
 
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy) {

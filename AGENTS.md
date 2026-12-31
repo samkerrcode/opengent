@@ -181,6 +181,9 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
   (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
   `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
+  Dispatch goes by `ToolHost::policy_for_call` (#77), never `policy`: a call that does what another
+  built-in does (`show_chart` with `data_file` = `preview_data`'s read) gets the stricter of the two,
+  `CallPolicy::asking` is what "always allow" changes, and `ApprovalDetails` tells the prompt.
   `ToolHost::refusal` (default none; cheap, no I/O or blocking: it runs on the coordinator's task) ends a
   call with an error before approval is asked. The built-in host refuses a `run_command` with invalid
   arguments (`command::parse`) or whose text names a granted folder as `@name` (#247: the shell can't use

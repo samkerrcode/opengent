@@ -1369,10 +1369,10 @@ the lists; only you can, in Settings, in the ⚒ Tools menu or by answering a qu
 line, bar, area, scatter or pie, with a title, axis labels and a unit. It uses the values
 the model passes or, with [native tools](#native-tools--workspace) on, a CSV, TSV, JSON
 array or JSON Lines file from the chat's workspace or a granted folder. The data in a file
-never has to pass through the conversation. Charts from a file need `preview_data` set to
-*Allow*: a chart reads the file without asking, so while `preview_data` is set to *Ask* or
-*Disable* the model can only chart values it passes itself. Choosing *Always allow* once
-when it asks turns file charts on for that chat's later turns.
+never has to pass through the conversation. A chart from a file is also the read
+`preview_data` does, so the stricter of the two tools' permissions applies: it asks first if
+either `show_chart` or `preview_data` is set to *Ask*, and while `preview_data` is set to
+*Disable* the model can only chart values it passes itself.
 
 **How to use.**
 
@@ -1664,10 +1664,13 @@ remaining tool calls all require approval.
 **What.** When a tool set to *Ask* is called, the reply pauses on an approval card showing
 the tool, its arguments and its badge. A `run_command` call shows its command formatted and
 highlighted, with a **Formatted / Raw** switch for the JSON arguments (see
-[Commands](#commands)); other tools show their arguments as JSON.
+[Commands](#commands)); other tools show their arguments as JSON. A [chart](#charts) made
+from a file names the file it reads.
 
 **How to use.** Choose **Allow once**, **Always allow**, or **Deny**. *Always allow* is saved
-for the current chat or agent only — never to the global defaults.
+for the current chat or agent only — never to the global defaults. A chart from a file can ask
+because of `show_chart`, `preview_data` or both; the button names the tools it will allow, and
+no other permission changes.
 
 **How it works.** A denial is reported back to the model so it can continue without the
 tool. Calls with malformed arguments are rejected before you are asked.

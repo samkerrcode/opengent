@@ -18,6 +18,8 @@ pub(crate) const DEFAULT_READ_LINES: usize = 2_000;
 /// The tools whose permissions `search_files` follows (`super::policy_fallback`).
 pub(crate) const READ_FILE: &str = "read_file";
 pub(crate) const LIST_FILES: &str = "list_files";
+/// Its permission also covers the `data_file` of a chart (`BuiltinHost::policy_for_call`).
+pub(super) const PREVIEW_DATA: &str = "preview_data";
 /// Files `read_file` and `edit_file` will open (and `search_files` searches).
 pub(crate) const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest file `write_file` writes and `edit_file` edits.
@@ -78,7 +80,7 @@ pub(crate) const TOOLS: [ToolDef; 5] = [
         },
     },
     ToolDef {
-        name: "preview_data",
+        name: PREVIEW_DATA,
         title: "Preview data",
         description: "Summarize a CSV, TSV, JSON array or JSON Lines file (up to 5 MB): columns \
             with inferred types, the row count and the first 5 rows.",
@@ -148,7 +150,7 @@ pub(crate) fn run(
         READ_FILE => read_file(roots, args, result_cap, cancel),
         super::search::SEARCH_FILES => super::search::run(roots, args, result_cap, cancel),
         LIST_FILES => list_files(roots, args, cancel),
-        "preview_data" => preview_data(roots, args),
+        PREVIEW_DATA => preview_data(roots, args),
         "write_file" => write_file(roots, args, cancel),
         "edit_file" => edit_file(roots, args, cancel),
         other => Err(format!("unknown native tool `{other}`")),

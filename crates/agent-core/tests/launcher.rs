@@ -14,13 +14,16 @@ use agent_core::artifacts::ArtifactPayload;
 use agent_core::config::{product, resolve_data_root};
 use agent_core::domain::ArtifactId;
 use agent_core::domain::{
-    ChatId, ContentBlock, Role, RunEvent, RunEventPayload, StopReason, ToolCallStatus, ToolPolicy,
+    ApprovalDecision, ApprovalDetails, ChatId, ContentBlock, Role, RunEvent, RunEventPayload,
+    StopReason, ToolCallStatus, ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerInput, McpStore, McpTransport, PermissionScope,
+    ScopePolicies,
 };
 use agent_core::native::{
-    git, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID, NATIVE_SERVER_ID,
+    git, scoped_views, store_config, NativeTools, NativeToolsConfig, ARTIFACTS_SERVER_ID,
+    NATIVE_SERVER_ID,
 };
 use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
@@ -1752,7 +1755,6 @@ async fn commit_in_a_command(h: &Harness, read: Option<PathBuf>) -> String {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_asks_to_reach_a_domain_and_gets_the_answer() {
-    use agent_core::domain::ApprovalDecision;
     let h = harness();
     enable_native(&h);
     h.services
@@ -2286,64 +2288,234 @@ async fn charts_from_a_file_are_snapshots() {
     assert!(requests[1].contains("3 rows"), "{}", requests[1]);
 }
 
-/// `data_file` stands in for `preview_data`, so it is offered and accepted only when that
-/// tool runs without asking: under Ask or Block a file call is refused at dispatch, even
-/// though `show_chart` itself is allowed, and the file is never read.
-#[tokio::test(flavor = "multi_thread")]
-async fn file_charts_follow_the_preview_data_policy() {
-    for (policy, needle) in [("ask", "asks before reading"), ("block", "disabled")] {
-        let h = harness();
-        h.services
-            .settings
-            .update(&serde_json::json!({ "native_tools": {
-                "enabled": true,
-                "tool_policies": { "preview_data": policy }
-            } }))
-            .unwrap();
-        let db = h.services.db.clone();
-        let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
-        let ws = h.services.native.workspace_path(chat.id);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("d.csv"), "day,visits\nMon,10\nTue,12\n").unwrap();
-        // The model names the file anyway.
-        let (model, requests) = scripted(&h, vec![CHART_FILE_CALL, DONE_TEXT]).await;
-        let sink = Collector::default();
-        launch(
-            &h.services,
-            params(chat.id, Some(model), "chart d.csv"),
-            sink.clone(),
-            |_| {},
-        )
+/// A chat with `d.csv` in its workspace, and these permissions as the app's defaults. What is
+/// always allowed is saved as the app does it.
+async fn chart_chat(h: &Harness, chart: &str, preview: &str) -> ChatId {
+    let db = h.services.db.clone();
+    h.services.mcp.set_grant_hook(move |scope, policies| {
+        let (PermissionScope::Chat(id), ScopePolicies::Chat(o)) = (scope, policies) else {
+            panic!("a chat's grant")
+        };
+        db.spawn_job(move |c| repo::set_tool_overrides(c, id, &o));
+    });
+    h.services
+        .settings
+        .update(&serde_json::json!({
+            "native_tools": { "enabled": true, "tool_policies": { "preview_data": preview } },
+            "artifacts": { "tool_policies": { "show_chart": chart } }
+        }))
+        .unwrap();
+    let chat = h
+        .services
+        .db
+        .call(|c| repo::create_chat(c, "t"))
         .await
         .unwrap();
-        sink.wait().await;
+    let ws = h.services.native.workspace_path(chat.id);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("d.csv"), "day,visits\nMon,10\nTue,12\n").unwrap();
+    chat.id
+}
 
-        let requests = requests.await.unwrap();
-        let first = common::request_json(&requests[0]);
-        let chart = first["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["function"]["name"] == "show_chart")
-            .expect("show_chart offered");
-        assert!(
-            chart["function"]["parameters"]["properties"]
-                .get("data_file")
-                .is_none(),
-            "{policy}: data_file not offered"
-        );
-        let (content, is_error) = tool_result(&db, chat.id).await;
-        assert!(is_error, "{policy}: {content}");
-        assert!(content.to_string().contains(needle), "{policy}: {content}");
-        let none = db
-            .call(move |c| {
-                c.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get::<_, i64>(0))
-                    .map_err(|e| agent_core::Error::Internal(e.to_string()))
-            })
-            .await
-            .unwrap();
-        assert_eq!(none, 0, "{policy}: nothing stored");
+/// Runs one turn with `call`; `answer` is given what each approval prompt says beyond the
+/// call, and answers it. Returns the first request, the prompts and the call's result.
+async fn chart_turn(
+    h: &Harness,
+    chat: ChatId,
+    call: &'static str,
+    answer: impl Fn() -> ApprovalDecision,
+) -> (
+    serde_json::Value,
+    Vec<Option<ApprovalDetails>>,
+    (serde_json::Value, bool),
+) {
+    let (model, requests) = scripted(h, vec![call, DONE_TEXT]).await;
+    let sink = Collector::default();
+    let started = launch(
+        &h.services,
+        params(chat, Some(model), "chart d.csv"),
+        sink.clone(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let mut prompts = Vec::new();
+    let mut seen = 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let mut ended = false;
+            let mut open = Vec::new();
+            for e in &sink.log.lock().unwrap()[seen..] {
+                seen += 1;
+                let Entry::Event(e) = e else { continue };
+                ended |= e.is_terminal();
+                if let RunEventPayload::ToolStatus {
+                    call_id,
+                    status: ToolCallStatus::PendingApproval,
+                    approval,
+                } = e
+                {
+                    open.push((call_id.clone(), approval.clone()));
+                }
+            }
+            for (call_id, approval) in open {
+                prompts.push(approval);
+                assert!(h.services.coordinator.resolve_approval(
+                    started.run_id,
+                    &call_id,
+                    answer()
+                ));
+            }
+            if ended {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("run did not finish");
+    while h.services.coordinator.active_run(chat).is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let first = common::request_json(&requests.await.unwrap()[0]);
+    let result = tool_results(&h.services.db, chat).await.pop().unwrap();
+    (first, prompts, result)
+}
+
+fn offers_data_file(request: &serde_json::Value) -> bool {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "show_chart")
+        .is_some_and(|t| t["function"]["parameters"]["properties"]["data_file"].is_object())
+}
+
+async fn chart_count(h: &Harness) -> i64 {
+    h.services
+        .db
+        .call(|c| {
+            c.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
+                .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await
+        .unwrap()
+}
+
+/// `show_chart`'s and `preview_data`'s permission in the chat.
+fn chart_policies(h: &Harness, chat: ChatId) -> (ToolPolicy, ToolPolicy) {
+    let s = &h.services;
+    let views = scoped_views(&s.native, &s.mcp, &PermissionScope::Chat(chat), &s.settings);
+    let policy = |tool: &str| {
+        let mut tools = views.iter().flat_map(|v| &v.tools);
+        tools.find(|t| t.name == tool).unwrap().policy
+    };
+    (policy("show_chart"), policy("preview_data"))
+}
+
+/// A chart from a file is also the read `preview_data` does: it asks when either tool asks,
+/// says which file it reads, and "always allow" changes only the tools that asked (#77).
+#[tokio::test(flavor = "multi_thread")]
+async fn file_charts_ask_when_either_tool_does() {
+    use ToolPolicy::{AlwaysAllow, Ask};
+    for (chart, preview, asking) in [
+        ("always_allow", "ask", vec!["preview_data"]),
+        ("ask", "always_allow", vec!["show_chart"]),
+        ("ask", "ask", vec!["show_chart", "preview_data"]),
+    ] {
+        let case = format!("show_chart {chart}, preview_data {preview}");
+        let h = harness();
+        let chat = chart_chat(&h, chart, preview).await;
+        let details = Some(ApprovalDetails {
+            reads: "d.csv".into(),
+            tools: asking.iter().map(|t| t.to_string()).collect(),
+        });
+
+        let (request, prompts, (content, is_error)) =
+            chart_turn(&h, chat, CHART_FILE_CALL, || ApprovalDecision::Deny).await;
+        assert!(offers_data_file(&request), "{case}");
+        assert_eq!(prompts, std::slice::from_ref(&details), "{case}");
+        assert!(is_error, "{case}: {content}");
+        assert_eq!(chart_count(&h).await, 0, "{case}: denied");
+        // A chat's permissions are loaded by its first run.
+        let before = chart_policies(&h, chat);
+        assert_ne!(before, (AlwaysAllow, AlwaysAllow), "{case}");
+
+        let allow = || ApprovalDecision::AllowOnce;
+        let (_, prompts, (content, is_error)) = chart_turn(&h, chat, CHART_FILE_CALL, allow).await;
+        assert_eq!(prompts, std::slice::from_ref(&details), "{case}");
+        assert!(!is_error, "{case}: {content}");
+        assert_eq!(chart_count(&h).await, 1, "{case}");
+        assert_eq!(chart_policies(&h, chat), before, "{case}: allowed once");
+
+        let always = || ApprovalDecision::AlwaysAllow;
+        let (_, prompts, _) = chart_turn(&h, chat, CHART_FILE_CALL, always).await;
+        assert_eq!(prompts, [details], "{case}");
+        assert_eq!(
+            chart_policies(&h, chat),
+            (AlwaysAllow, AlwaysAllow),
+            "{case}"
+        );
+        let (_, prompts, _) = chart_turn(&h, chat, CHART_FILE_CALL, always).await;
+        assert!(prompts.is_empty(), "{case}: {prompts:?}");
+        assert_eq!(chart_count(&h).await, 3, "{case}");
+    }
+
+    // A chart of inline values reads nothing, so `preview_data` has no say and isn't changed.
+    let h = harness();
+    let chat = chart_chat(&h, "always_allow", "ask").await;
+    let deny = || ApprovalDecision::Deny;
+    let (_, prompts, (content, is_error)) = chart_turn(&h, chat, CHART_INLINE_CALL, deny).await;
+    assert!(prompts.is_empty() && !is_error, "{prompts:?} {content}");
+    let h = harness();
+    let chat = chart_chat(&h, "ask", "ask").await;
+    let always = || ApprovalDecision::AlwaysAllow;
+    let (_, prompts, _) = chart_turn(&h, chat, CHART_INLINE_CALL, always).await;
+    assert_eq!(prompts, [None]);
+    assert_eq!(chart_policies(&h, chat), (AlwaysAllow, Ask));
+}
+
+/// With either tool disabled the file is never read, whatever the other is set to, nor when
+/// `preview_data` is disabled while the approval is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_charts_are_refused_when_either_tool_is_disabled() {
+    for (chart, preview, needle) in [
+        ("always_allow", "block", "`preview_data` is disabled"),
+        ("ask", "block", "`preview_data` is disabled"),
+        ("block", "always_allow", "disabled by the user"),
+    ] {
+        let case = format!("show_chart {chart}, preview_data {preview}");
+        let h = harness();
+        let chat = chart_chat(&h, chart, preview).await;
+        // The model names the file anyway.
+        let (request, prompts, (content, is_error)) =
+            chart_turn(&h, chat, CHART_FILE_CALL, || ApprovalDecision::AllowOnce).await;
+        assert!(!offers_data_file(&request), "{case}");
+        assert!(prompts.is_empty(), "{case}: {prompts:?}");
+        assert!(is_error, "{case}: {content}");
+        assert!(content.to_string().contains(needle), "{case}: {content}");
+        assert_eq!(chart_count(&h).await, 0, "{case}");
+    }
+
+    let h = harness();
+    let chat = chart_chat(&h, "always_allow", "ask").await;
+    let settings = h.services.settings.clone();
+    let (_, prompts, (content, is_error)) = chart_turn(&h, chat, CHART_FILE_CALL, move || {
+        settings
+            .update(&serde_json::json!({ "native_tools": {
+                "tool_policies": { "preview_data": "block" }
+            } }))
+            .unwrap();
+        ApprovalDecision::AllowOnce
+    })
+    .await;
+    assert_eq!(prompts.len(), 1);
+    assert!(is_error, "{content}");
+    assert!(
+        content.to_string().contains("`preview_data` is disabled"),
+        "{content}"
+    );
+    assert_eq!(chart_count(&h).await, 0);
 }
 
 /// A turn starts with exactly what the run before it last sent (#155): several calls in one

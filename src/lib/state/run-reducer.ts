@@ -1,5 +1,6 @@
 // Pure reducer applying ordered RunEvents to an assistant turn. Kept free of Svelte so it is
 // unit-testable and reusable by any view.
+import type { ApprovalDetails } from "$lib/generated/bindings/ApprovalDetails";
 import type { RunEvent } from "$lib/generated/bindings/RunEvent";
 import type { RunPhase } from "$lib/generated/bindings/RunPhase";
 import type { StopReason } from "$lib/generated/bindings/StopReason";
@@ -25,6 +26,8 @@ export interface ToolSegment {
   isError: boolean;
   /** Questions open while the call runs, oldest first. */
   asks: NetworkAsk[];
+  /** What an approval covers beyond the call's own tool, while it is asked for. */
+  approval?: ApprovalDetails | undefined;
 }
 export type TurnSegment = { kind: "text"; text: string } | { kind: "thinking"; text: string } | ToolSegment;
 
@@ -125,7 +128,7 @@ export function applyRunEvent(turn: AssistantTurn, event: RunEvent): AssistantTu
       next.segments = [...turn.segments, { kind: "tool", call: p.call, status: "running", content: null, isError: false, asks: [] }];
       break;
     case "tool_status":
-      patchToolSegment(next, p.call_id, { status: p.status });
+      patchToolSegment(next, p.call_id, { status: p.status, approval: p.approval });
       break;
     case "tool_result":
       // Rust closes every question before the result; cleared here all the same.

@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
 use super::context::estimate_tokens;
-use crate::domain::{ContentBlock, Message, ToolPolicy};
+use crate::domain::{ApprovalDetails, ContentBlock, Message, ToolPolicy};
 use crate::native::{is_reserved_server, RESERVED_TOOL_NAMES};
 use crate::providers::{ToolSpec, MAX_TOOL_NAME};
 
@@ -100,10 +100,53 @@ impl ToolOutput {
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = ToolOutput> + Send>>;
 
+/// What one call may do, decided from its arguments as well as its tool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallPolicy {
+    /// The strictest policy of the tools the call involves.
+    pub policy: ToolPolicy,
+    /// `(server id, tool)` of the involved tools set to Ask: what an "always allow" answer
+    /// changes, and nothing else.
+    pub asking: Vec<(String, String)>,
+    /// The file the call reads on another tool's behalf, as the model wrote it.
+    pub reads: Option<String>,
+    /// What the model is told under `Block`, when "this tool is disabled" would be wrong.
+    pub blocked: Option<String>,
+}
+
+impl CallPolicy {
+    /// The policy of a call that involves only its own tool.
+    pub fn of_tool(server_id: &str, tool: &str, policy: ToolPolicy) -> Self {
+        Self {
+            policy,
+            asking: (policy == ToolPolicy::Ask)
+                .then(|| (server_id.to_owned(), tool.to_owned()))
+                .into_iter()
+                .collect(),
+            reads: None,
+            blocked: None,
+        }
+    }
+
+    /// What the approval prompt must say beyond the call itself.
+    pub fn approval(&self) -> Option<ApprovalDetails> {
+        self.reads.as_ref().map(|reads| ApprovalDetails {
+            reads: reads.clone(),
+            tools: self.asking.iter().map(|(_, tool)| tool.clone()).collect(),
+        })
+    }
+}
+
 /// Executes tools and owns their permissions. Policies are read at dispatch time so a change
 /// made mid-run (e.g. "Always allow" on an earlier call) applies to later calls.
 pub trait ToolHost: Send + Sync + 'static {
     fn policy(&self, server_id: &str, tool: &str) -> ToolPolicy;
+    /// The policy of this very call, which is what dispatch goes by. A host overrides it when
+    /// a call can do what another of its tools does: it must then never run under a weaker
+    /// policy than that tool. A host that wraps others must pass it on. Cheap, as `refusal`.
+    fn policy_for_call(&self, server_id: &str, tool: &str, _arguments: &Value) -> CallPolicy {
+        CallPolicy::of_tool(server_id, tool, self.policy(server_id, tool))
+    }
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy);
     /// Why this call can't work as written, checked before the user is asked to approve
     /// it: the text is the call's error result and the call never runs. `None` (the

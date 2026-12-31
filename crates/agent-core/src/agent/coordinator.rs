@@ -18,7 +18,8 @@ use crate::{Error, Result};
 use super::asks::{Ask, AskInbox, Question};
 use super::context::{render_turn, AttachmentContents};
 use super::tools::{
-    cap_result_with, search, RunTools, ToolFuture, ToolOutput, FIND_TOOLS, LOADED_TOOLS_PART,
+    cap_result_with, search, CallPolicy, RunTools, ToolFuture, ToolOutput, FIND_TOOLS,
+    LOADED_TOOLS_PART,
 };
 use super::{EmitterConfig, RunEmitter, ToolHost};
 
@@ -105,8 +106,8 @@ struct PendingApproval {
     tx: oneshot::Sender<ApprovalDecision>,
     /// Needed to persist an `AlwaysAllow` decision as a policy change.
     host: Arc<dyn ToolHost>,
-    server_id: String,
-    tool: String,
+    /// The `(server id, tool)` policies it changes (`CallPolicy::asking`).
+    asking: Vec<(String, String)>,
 }
 
 type Approvals = Arc<Mutex<HashMap<String, PendingApproval>>>;
@@ -225,7 +226,7 @@ impl RunCoordinator {
 
     /// Resolves a tool call waiting on user approval. Returns `false` when no matching
     /// approval is pending (unknown id, already answered, or run finished). An
-    /// `AlwaysAllow` decision also writes the tool's policy before the call proceeds.
+    /// `AlwaysAllow` decision also writes the policy that asked before the call proceeds.
     pub fn resolve_approval(
         &self,
         run_id: RunId,
@@ -242,8 +243,9 @@ impl RunCoordinator {
         match approval {
             Some(a) => {
                 if decision == ApprovalDecision::AlwaysAllow {
-                    a.host
-                        .set_policy(&a.server_id, &a.tool, ToolPolicy::AlwaysAllow);
+                    for (server_id, tool) in &a.asking {
+                        a.host.set_policy(server_id, tool, ToolPolicy::AlwaysAllow);
+                    }
                 }
                 a.tx.send(decision).is_ok()
             }
@@ -865,6 +867,7 @@ async fn execute_call<S: RunSink>(
             emitter.emit(RunEventPayload::ToolStatus {
                 call_id: call.id.clone(),
                 status: $status,
+                approval: None,
             })
         };
     }
@@ -974,8 +977,16 @@ async fn execute_call<S: RunSink>(
     let result_cap = run_tools.result_cap;
     let host = run_tools.host.clone();
     let (server_id, tool_name) = (entry.server_id.clone(), entry.tool.clone());
-    let policy = host.policy(&server_id, &tool_name);
-    if policy != ToolPolicy::Block {
+    let permission = host.policy_for_call(&server_id, &tool_name, &parsed);
+    let blocked = |p: CallPolicy| CallEnd::Emit {
+        content: serde_json::json!([{
+            "type": "text",
+            "text": p.blocked.as_deref().unwrap_or(DISABLED_TOOL_MSG),
+        }]),
+        is_error: true,
+        status: ToolCallStatus::Blocked,
+    };
+    if permission.policy != ToolPolicy::Block {
         if let Some(refusal) = host.refusal(&server_id, &tool_name, &parsed) {
             // Capped like any result: a refusal can quote the model's own arguments.
             return CallEnd::Refused {
@@ -986,14 +997,8 @@ async fn execute_call<S: RunSink>(
             };
         }
     }
-    match policy {
-        ToolPolicy::Block => {
-            return CallEnd::Emit {
-                content: serde_json::json!([{ "type": "text", "text": DISABLED_TOOL_MSG }]),
-                is_error: true,
-                status: ToolCallStatus::Blocked,
-            };
-        }
+    match permission.policy {
+        ToolPolicy::Block => return blocked(permission),
         ToolPolicy::Ask => {
             // Registered before the prompt is announced, so a host may answer as soon as it
             // sees `PendingApproval` (the CLI denies at once when nobody can answer).
@@ -1003,14 +1008,17 @@ async fn execute_call<S: RunSink>(
                 PendingApproval {
                     tx,
                     host: host.clone(),
-                    server_id: server_id.clone(),
-                    tool: tool_name.clone(),
+                    asking: permission.asking.clone(),
                 },
             );
             emitter.emit(RunEventPayload::Phase {
                 phase: RunPhase::AwaitingApproval,
             });
-            emit_now!(ToolCallStatus::PendingApproval);
+            emitter.emit(RunEventPayload::ToolStatus {
+                call_id: call.id.clone(),
+                status: ToolCallStatus::PendingApproval,
+                approval: permission.approval(),
+            });
             if emitter.is_disconnected() {
                 approvals.lock().expect("approvals lock").remove(&call.id);
                 cancel.cancel();
@@ -1078,12 +1086,9 @@ async fn execute_call<S: RunSink>(
 
     // Permission state is live, and an approval can sit open while the user turns a tool
     // off. An allow-once answer authorizes the call only if it is still permitted now.
-    if host.policy(&server_id, &tool_name) == ToolPolicy::Block {
-        return CallEnd::Emit {
-            content: serde_json::json!([{ "type": "text", "text": DISABLED_TOOL_MSG }]),
-            is_error: true,
-            status: ToolCallStatus::Blocked,
-        };
+    let now = host.policy_for_call(&server_id, &tool_name, &parsed);
+    if now.policy == ToolPolicy::Block {
+        return blocked(now);
     }
 
     if *first_execute {
