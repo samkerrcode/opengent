@@ -57,6 +57,9 @@ under *Unreleased*.
   instead (#156).
 - **Platform**: the chat database is upgraded the first time this version opens it. Earlier
   versions can't open it afterwards (#156).
+- **Tools**: models can chart a file while `preview_data` is set to *Ask*. The chart asks first,
+  names the file it reads, and *Always allow* says which tools it will allow. Before, file
+  charts needed `preview_data` set to *Allow* (#77).
 - **Tools**: when more than 32 tools are loaded on demand, the least recently used are unloaded
   down to 24 at once, instead of one with every new tool (#156).
 

@@ -4,7 +4,7 @@
   import { hostLabel, isBuiltinCall, unsandboxedCall, writtenPath } from "$features/native/native";
   import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
   import CommandArgs from "$features/native/CommandArgs.svelte";
-  import { commandArgs } from "$features/native/command-view";
+  import { commandArgs, commandView } from "$features/native/command-view";
   import { nativeStore } from "$features/native/native-store.svelte";
   import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
@@ -97,9 +97,17 @@
   // "Always allow" is saved to the run's scope: the agent for agent chats, else this chat.
   const agent = $derived(chatStore.active ? chatStore.agentFor(chatStore.active) : null);
   const grantLabel = $derived(agent ? "Always allow for this agent" : "Always allow in this chat");
+  // A chart from a file asks when `show_chart` or `preview_data` does, and the answer is saved
+  // to whichever asked: the button names them, so nobody allows a tool unknowingly.
+  const approval = $derived(awaiting ? segment.approval : undefined);
+  const callGrantLabel = $derived(
+    approval ? `Always allow ${approval.tools.join(" and ")} ${agent ? "for this agent" : "in this chat"}` : grantLabel,
+  );
   const grantHint = $derived(
     agent
       ? `Saved to ${agent.name}'s tool permissions (change it in the agent editor or the ⚒ Tools menu).`
+      : approval
+        ? "Saved for this chat only (change it in the ⚒ Tools menu)."
       : isBuiltinCall(segment.call, nativeStore.status)
         ? "Saved for this chat only. The default for every chat is set in Settings → Native tools."
         : builtinArtifacts
@@ -204,9 +212,15 @@
 
   {#if awaiting}
     <div class="approve" role="group" aria-label="Approve tool call">
-      <span class="q">Allow this call?</span>
+      <span class="q">
+        {#if approval}
+          Create a chart from <code class="host file selectable" {@attach commandView(approval.reads, null)}></code>?
+        {:else}
+          Allow this call?
+        {/if}
+      </span>
       <button class="btn-primary btn-sm" onclick={() => decide("allow_once")}>Allow</button>
-      <button class="btn-outline btn-sm" onclick={() => decide("always_allow")} title={grantHint}>{grantLabel}</button>
+      <button class="btn-outline btn-sm" onclick={() => decide("always_allow")} title={grantHint}>{callGrantLabel}</button>
       <button class="btn-ghost btn-sm" onclick={() => decide("deny")}>Deny</button>
     </div>
   {/if}
@@ -347,6 +361,25 @@
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--fg);
+  }
+  /* A path is the model's text: a very long one scrolls instead of pushing the buttons away. */
+  .file {
+    display: inline-block;
+    max-width: 100%;
+    max-height: 5em;
+    overflow-y: auto;
+    vertical-align: bottom;
+  }
+  /* As in `CommandArgs`: characters that would disguise the path. */
+  .file :global(.mark) {
+    padding: 0 2px;
+    border: 1px solid var(--warning);
+    border-radius: 3px;
+    color: var(--warning);
+    font-size: 10.5px;
+  }
+  .file :global(.mixed) {
+    text-decoration: underline wavy var(--warning);
   }
   .location {
     display: flex;

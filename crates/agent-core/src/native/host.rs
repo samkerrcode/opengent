@@ -8,14 +8,16 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::command::{self, NetworkUse, RUN_COMMAND};
-use super::files::{self, ToolDef};
+use super::files::{self, ToolDef, PREVIEW_DATA};
 use super::network::RunNetwork;
 use super::paths::{Root, Roots};
 use super::search::SEARCH_FILES;
 use super::workspace::{input_path, Workspace};
 use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
 use crate::agent::context::InputPaths;
-use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
+use crate::agent::tools::{
+    definitions_tokens, CallPolicy, ToolEntry, ToolFuture, ToolHost, ToolOutput,
+};
 use crate::artifacts::{
     self, canvas, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME, SHOW_CANVAS,
     SHOW_CHART,
@@ -66,7 +68,7 @@ pub struct NetworkBrief {
 pub struct ArtifactsBrief {
     /// `show_chart` is offered.
     pub chart: bool,
-    /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
+    /// It accepts `data_file` (native tools are on for the run and `preview_data` isn't disabled).
     pub data_file: bool,
     /// `show_canvas` is offered.
     pub canvas: bool,
@@ -413,8 +415,7 @@ impl BuiltinHost {
 
     /// Why `show_chart` can't read a `data_file` in this run, or `None` when it can: the
     /// native tools are on for the run and `preview_data` (the read the file input stands in
-    /// for) runs without asking. Approval is per tool, so a chart call can't ask on
-    /// `preview_data`'s behalf: under `Ask` the file input is refused, not read unasked.
+    /// for) isn't disabled. Whether the call asks first is `policy_for_call`'s to say.
     fn file_refusal(&self) -> Option<&'static str> {
         if !self.inner.native_ready {
             return Some(
@@ -422,13 +423,8 @@ impl BuiltinHost {
                  values as inline `series`",
             );
         }
-        match self.policy(NATIVE_SERVER_ID, "preview_data") {
-            ToolPolicy::AlwaysAllow => None,
-            ToolPolicy::Ask => Some(
-                "`data_file` is off because `preview_data` asks before reading files; pass \
-                 the values as inline `series` (file charts work once the user always allows \
-                 preview_data)",
-            ),
+        match self.policy(NATIVE_SERVER_ID, PREVIEW_DATA) {
+            ToolPolicy::AlwaysAllow | ToolPolicy::Ask => None,
             ToolPolicy::Block => Some(
                 "`data_file` is off because `preview_data` is disabled; pass the values as \
                  inline `series`",
@@ -522,9 +518,7 @@ impl BuiltinHost {
         let server_id = group.server_id();
         let needs_workspace = match group {
             Group::Native => true,
-            Group::Artifacts => {
-                tool == SHOW_CHART && arguments.get("data_file").is_some_and(|v| !v.is_null())
-            }
+            Group::Artifacts => chart_file(group, &tool, &arguments).is_some(),
         };
         Box::pin(async move {
             let native = inner.native.clone();
@@ -696,6 +690,14 @@ fn store_artifact(inner: &Inner, payload: ArtifactPayload, summary: String) -> R
     ])))
 }
 
+/// The `data_file` of a `show_chart` call, whatever its type: a call that names one needs the
+/// workspace and `preview_data`'s permission.
+fn chart_file<'a>(group: Group, tool: &str, arguments: &'a Value) -> Option<&'a Value> {
+    (group == Group::Artifacts && tool == SHOW_CHART)
+        .then(|| arguments.get("data_file").filter(|v| !v.is_null()))
+        .flatten()
+}
+
 impl ToolHost for BuiltinHost {
     fn policy(&self, server_id: &str, tool: &str) -> ToolPolicy {
         let Some(group) = Group::of(server_id) else {
@@ -713,6 +715,31 @@ impl ToolHost for BuiltinHost {
             .scope_policies(&self.scope)
             .resolve(server_id, tool, global)
             .map_or(ToolPolicy::Block, |r| r.policy)
+    }
+
+    /// A chart from a file is also the read `preview_data` does: the stricter of the two
+    /// policies holds, and only the tools that ask are changed by "always allow" (#77).
+    fn policy_for_call(&self, server_id: &str, tool: &str, arguments: &Value) -> CallPolicy {
+        let mut call = CallPolicy::of_tool(server_id, tool, self.policy(server_id, tool));
+        let file = Group::of(server_id).and_then(|g| chart_file(g, tool, arguments));
+        let (Some(file), true) = (file, call.policy != ToolPolicy::Block) else {
+            return call;
+        };
+        if let Some(refusal) = self.file_refusal() {
+            call.policy = ToolPolicy::Block;
+            call.blocked = Some(refusal.into());
+            return call;
+        }
+        if self.policy(NATIVE_SERVER_ID, PREVIEW_DATA) == ToolPolicy::Ask {
+            call.policy = ToolPolicy::Ask;
+            call.asking
+                .push((NATIVE_SERVER_ID.into(), PREVIEW_DATA.into()));
+        }
+        call.reads = Some(
+            file.as_str()
+                .map_or_else(|| file.to_string(), str::to_owned),
+        );
+        call
     }
 
     fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy) {

@@ -8,6 +8,8 @@ use std::io::{IsTerminal, Write};
 
 /// Longest argument preview shown in an approval prompt.
 const MAX_ARGS_PREVIEW: usize = 2_000;
+/// Longest file path shown on its own line in one.
+const MAX_PATH_PREVIEW: usize = 300;
 /// Longest arguments shown whole: a call that must be seen in full (`run_command`) and is
 /// longer than this can't be approved on a terminal.
 pub const MAX_ARGS_WHOLE: usize = 20_000;
@@ -60,12 +62,14 @@ pub fn tool_label(server: Option<&str>, tool: &str) -> String {
 /// shown as compact JSON (strings stay escaped) and truncated, saying how much is hidden so
 /// nobody approves a call believing they saw all of it. With `whole` (a shell command, where
 /// a hidden tail could be anything) nothing is truncated: arguments longer than
-/// `MAX_ARGS_WHOLE` characters give `Err(length)`, and the caller denies the call.
+/// `MAX_ARGS_WHOLE` characters give `Err(length)`, and the caller denies the call. `reads` is a
+/// file the call reads for another tool: named on its own line, as the arguments may be cut.
 pub fn approval_prompt(
     server: Option<&str>,
     tool: &str,
     arguments: &serde_json::Value,
     whole: bool,
+    reads: Option<&str>,
 ) -> Result<String, usize> {
     let args = serde_json::to_string(arguments).unwrap_or_default();
     let mut preview = sanitize(&args, false);
@@ -73,17 +77,33 @@ pub fn approval_prompt(
     if whole && total > MAX_ARGS_WHOLE {
         return Err(total);
     }
-    if !whole && total > MAX_ARGS_PREVIEW {
-        preview = format!(
-            "{}… ({} more characters not shown)",
-            preview.chars().take(MAX_ARGS_PREVIEW).collect::<String>(),
-            total - MAX_ARGS_PREVIEW
-        );
+    if !whole {
+        preview = cut(preview, MAX_ARGS_PREVIEW);
     }
+    let reads = reads.map_or_else(String::new, |path| {
+        let path = serde_json::to_string(path).unwrap_or_default();
+        format!(
+            "\n  reads: {}",
+            cut(sanitize(&path, false), MAX_PATH_PREVIEW)
+        )
+    });
     Ok(format!(
-        "\nAllow tool {}?\n  arguments: {preview}\n  [y] allow once   [N] deny: ",
+        "\nAllow tool {}?{reads}\n  arguments: {preview}\n  [y] allow once   [N] deny: ",
         tool_label(server, tool)
     ))
+}
+
+/// `text`, or its first `max` characters and how many more there are.
+fn cut(text: String, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text;
+    }
+    format!(
+        "{}… ({} more characters not shown)",
+        text.chars().take(max).collect::<String>(),
+        total - max
+    )
 }
 
 /// Whether both stdin and stderr are terminals, i.e. someone can answer a prompt.
@@ -147,6 +167,7 @@ mod tests {
             "rm\r\u{1b}[2Kread",
             &args,
             false,
+            None,
         )
         .unwrap();
         assert!(!prompt.contains('\u{1b}') && !prompt.contains('\r') && !prompt.contains('\u{7}'));
@@ -157,7 +178,7 @@ mod tests {
         // JSON keeps the escape visible as text rather than executing it.
         assert!(prompt.contains("\\u001b[8m hidden"), "{prompt}");
         let long = serde_json::json!({ "x": "a".repeat(5_000) });
-        let prompt = approval_prompt(None, "t", &long, false).unwrap();
+        let prompt = approval_prompt(None, "t", &long, false, None).unwrap();
         assert!(prompt.chars().count() < MAX_ARGS_PREVIEW + 150);
         // `{"x":"` + 5000 + `"}` = 5008 characters.
         assert!(
@@ -167,17 +188,34 @@ mod tests {
     }
 
     #[test]
+    fn a_file_read_for_another_tool_is_named_even_when_the_arguments_are_cut() {
+        let args = serde_json::json!({ "title": "a".repeat(5_000), "z_file": "d.csv" });
+        let prompt = approval_prompt(
+            None,
+            "show_chart",
+            &args,
+            false,
+            Some("d\u{1b}[2K\u{202e}.csv"),
+        )
+        .unwrap();
+        assert!(prompt.contains("\n  reads: \"d"), "{prompt}");
+        assert!(!prompt.contains('\u{1b}') && !prompt.contains('\u{202e}'));
+        let long = approval_prompt(None, "t", &args, false, Some(&"p".repeat(5_000))).unwrap();
+        assert!(long.chars().count() < MAX_ARGS_PREVIEW + MAX_PATH_PREVIEW + 200);
+    }
+
+    #[test]
     fn whole_prompts_never_hide_part_of_the_call() {
         // A command whose dangerous part sits past the usual preview is shown in full.
         let cmd = format!("echo {}; rm -rf ~/important", "a".repeat(3_000));
         let args = serde_json::json!({ "command": cmd });
-        let prompt = approval_prompt(None, "run_command", &args, true).unwrap();
+        let prompt = approval_prompt(None, "run_command", &args, true, None).unwrap();
         assert!(prompt.contains("rm -rf ~/important"), "shown whole");
         assert!(!prompt.contains("not shown"));
         // Too long to show in full (`{"command":""}` adds 14): no prompt, so no blind approval.
         let huge = serde_json::json!({ "command": "a".repeat(MAX_ARGS_WHOLE) });
         assert_eq!(
-            approval_prompt(None, "run_command", &huge, true),
+            approval_prompt(None, "run_command", &huge, true, None),
             Err(MAX_ARGS_WHOLE + 14)
         );
     }

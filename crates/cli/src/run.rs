@@ -20,8 +20,8 @@ use agent_core::agent::{RunCoordinator, RunSink};
 use agent_core::agents::{Agent, ModelRef};
 use agent_core::config::{product, resolve_data_root, DataRoot};
 use agent_core::domain::{
-    ApprovalDecision, ChatId, RunEvent, RunEventPayload, StopReason, ToolCallInfo, ToolCallStatus,
-    ToolPolicy,
+    ApprovalDecision, ApprovalDetails, ChatId, RunEvent, RunEventPayload, StopReason, ToolCallInfo,
+    ToolCallStatus, ToolPolicy,
 };
 use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerConfig, McpServerStatus, McpStore, PermissionScope,
@@ -897,7 +897,8 @@ impl Writer {
             RunEventPayload::ToolStatus {
                 call_id,
                 status: ToolCallStatus::PendingApproval,
-            } => self.approve(event.run_id, &call_id),
+                approval,
+            } => self.approve(event.run_id, &call_id, approval),
             RunEventPayload::NetworkAsk { id, host, port, .. } => {
                 self.answer_network(event.run_id, &id, &host, port)
             }
@@ -1009,7 +1010,12 @@ impl Writer {
             .contains(&(server.to_owned(), tool.to_owned()))
     }
 
-    fn approve(&mut self, run_id: agent_core::domain::RunId, call_id: &str) {
+    fn approve(
+        &mut self,
+        run_id: agent_core::domain::RunId,
+        call_id: &str,
+        approval: Option<ApprovalDetails>,
+    ) {
         // A call this process never saw announced can't be shown, so it can't be approved.
         let Some(call) = self.calls.get(call_id).cloned() else {
             note("denied a tool call that was never announced");
@@ -1030,7 +1036,8 @@ impl Writer {
         }
         // A shell command is shown whole: a hidden tail could be anything.
         let whole = tool == RUN_COMMAND;
-        let prompt = term::approval_prompt(server.as_deref(), &tool, &arguments, whole);
+        let reads = approval.as_ref().map(|a| a.reads.as_str());
+        let prompt = term::approval_prompt(server.as_deref(), &tool, &arguments, whole, reads);
         let decision = if let (true, Err(len)) = (self.interactive, &prompt) {
             note(&format!(
                 "denied {label}: its arguments are {len} characters, too long to review in \
@@ -1051,9 +1058,11 @@ impl Writer {
                 _ => ApprovalDecision::Deny,
             }
         } else {
+            // A chart from a file may ask only because `preview_data` does.
+            let asking = approval.map_or_else(|| "it".to_owned(), |a| a.tools.join(" and "));
             note(&format!(
                 "denied {label}: it needs approval and nobody can answer here (run it in a \
-                 terminal without --json to be asked, or set it to Allow in the app)"
+                 terminal without --json to be asked, or set {asking} to Allow in the app)"
             ));
             ApprovalDecision::Deny
         };
