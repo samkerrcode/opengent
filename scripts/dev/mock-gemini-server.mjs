@@ -9,6 +9,9 @@
 //   status requires_action; the follow-up must carry a function_result for every call.
 // - Replay validation: every thought / function_call signature this server issued must come
 //   back unchanged and in place, or the request fails with 400 (catches replay bugs).
+// - Implicit prompt caching: tracks prefix hashes (tools, system_instruction, input steps)
+//   with a 1,024-token floor and 5-minute TTL, reporting total_cached_tokens when a turn
+//   extends a previously seen prefix.
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 
@@ -23,6 +26,50 @@ const SECRET = "mock-gemini";
 const sign = (kind, payload) => createHash("sha256").update(`${SECRET}:${kind}:${payload}`).digest("base64");
 /** Thought signatures this server issued (process lifetime). */
 const issuedThoughts = new Set();
+
+const CACHE_MS = 5 * 60_000;
+const CACHE_MIN_TOKENS = 1024;
+/** Prefix hash -> expiry timestamp (ms). */
+const cache = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [hash, expires] of cache) if (expires <= now) cache.delete(hash);
+}, 60_000).unref();
+
+/** Computes input and implicit cached token counts for a request and stores new prefixes. */
+function implicitCacheUsage(key, body) {
+  const blocks = [
+    ...(body.tools ?? []).map((block) => ({ at: "tools", block })),
+    ...(body.system_instruction ? [{ at: "system", block: body.system_instruction }] : []),
+    ...(Array.isArray(body.input) ? body.input : []).map((block) => ({ at: "input", block })),
+  ];
+  let hash = JSON.stringify([key, body.model]);
+  let tokens = 0;
+  const prefixes = blocks.map(({ at, block }) => {
+    const text = JSON.stringify([at, block]);
+    hash = createHash("sha256").update(hash).update(text).digest("hex");
+    tokens += Math.ceil(text.length / 4);
+    return { hash, tokens };
+  });
+
+  const now = Date.now();
+  let cached = 0;
+  for (let i = prefixes.length - 1; i >= 0; i--) {
+    if ((cache.get(prefixes[i].hash) ?? 0) <= now) continue;
+    cache.set(prefixes[i].hash, now + CACHE_MS);
+    cached = prefixes[i].tokens;
+    break;
+  }
+  for (const p of prefixes) {
+    if (p.tokens >= CACHE_MIN_TOKENS) {
+      cache.set(p.hash, now + CACHE_MS);
+    }
+  }
+  return {
+    total_input_tokens: Math.max(tokens, 1),
+    total_cached_tokens: cached,
+  };
+}
 
 const json = (res, status, body) => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -81,6 +128,11 @@ createServer(async (req, res) => {
   const invalid = validateReplay(input);
   if (invalid) return googleError(res, 400, "INVALID_ARGUMENT", `replay check failed: ${invalid}`);
 
+  const inputUsage = implicitCacheUsage(key, body);
+  console.log(
+    `${body.model}: ${inputUsage.total_input_tokens} input, ${inputUsage.total_cached_tokens} cached`,
+  );
+
   const model = String(body.model ?? "");
   const delay = model.includes("slow") ? 60 : 12;
   const lastUser = [...input].reverse().find((s) => s.type === "user_input");
@@ -133,7 +185,9 @@ createServer(async (req, res) => {
     send("step.delta", { index: i, delta: { type: "arguments_delta", arguments: args.slice(0, 10) } });
     send("step.delta", { index: i, delta: { type: "arguments_delta", arguments: args.slice(10), signature: sign("call", `${id}:${name}`) } });
     send("step.stop", { index: i });
-    send("interaction.completed", { interaction: { status: "requires_action", usage: { total_input_tokens: 50, total_output_tokens: 12 } } });
+    send("interaction.completed", {
+      interaction: { status: "requires_action", usage: { ...inputUsage, total_output_tokens: 12 } },
+    });
     return res.end();
   }
 
@@ -147,9 +201,13 @@ createServer(async (req, res) => {
     `Replayed ${replayed} thought step(s) and ${input.filter((s) => s.type === "function_call").length} call(s) — all signatures valid.`;
   await streamText(reply);
   send("interaction.completed", {
-    interaction: { status: "completed", usage: { total_input_tokens: 40, total_output_tokens: words(reply).length, total_thought_tokens: 9 } },
+    interaction: {
+      status: "completed",
+      usage: { ...inputUsage, total_output_tokens: words(reply).length, total_thought_tokens: 9 },
+    },
   });
   res.end();
 }).listen(port, "127.0.0.1", () =>
   console.log(`mock Gemini server on http://localhost:${port}/v1 (models: ${models.map((m) => m.name.slice(7)).join(", ")}; key "bad" is rejected)`),
 );
+

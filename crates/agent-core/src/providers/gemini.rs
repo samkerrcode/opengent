@@ -1384,4 +1384,30 @@ mod tests {
         assert_eq!(next.as_deref(), Some("p2"));
         assert_eq!(parse_models_page(&json!({ "models": [] })).1, None);
     }
+
+    #[test]
+    fn prefix_remains_byte_stable_across_turns() {
+        let turn1 = GeminiProvider::build_body(&request(vec![Message::text(Role::User, "turn 1")]));
+        let turn2 = GeminiProvider::build_body(&request(vec![
+            Message::text(Role::User, "turn 1"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![ContentBlock::Text {
+                    text: "reply 1".into(),
+                }],
+            },
+            Message::text(Role::User, "turn 2"),
+        ]));
+
+        assert_eq!(turn1["system_instruction"], turn2["system_instruction"]);
+        assert_eq!(turn1["tools"], turn2["tools"]);
+        assert_eq!(turn1["generation_config"], turn2["generation_config"]);
+        assert_eq!(
+            serde_json::to_string(&turn1["tools"]).unwrap(),
+            serde_json::to_string(&turn2["tools"]).unwrap()
+        );
+        let in1 = turn1["input"].as_array().unwrap();
+        let in2 = turn2["input"].as_array().unwrap();
+        assert_eq!(in1[0], in2[0]);
+    }
 }
